@@ -73,6 +73,9 @@ namespace socmulator::npu
 
         std::size_t outstanding() const;
 
+        // Requests submitted but not yet taken by the backend.
+        std::size_t queued() const;
+
     private:
         enum class State : uint8_t
         {

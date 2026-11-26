@@ -179,4 +179,9 @@ namespace socmulator::npu
     return _pending.size();
   }
 
+  std::size_t MemoryPort::queued() const
+  {
+    return _requests.size();
+  }
+
 } // namespace socmulator::npu
