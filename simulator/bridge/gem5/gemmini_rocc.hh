@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -80,6 +81,7 @@ class GemminiRocc : public ClockedObject,
     std::unordered_map<uint32_t, ThreadContext *> harts;
     std::vector<ThreadContext *> fenced;
 
+    std::set<Tick> wakeTicks;
     EventFunctionWrapper wakeEvent;
     EventFunctionWrapper retryEvent;
 

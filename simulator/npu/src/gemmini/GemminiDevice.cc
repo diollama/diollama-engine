@@ -13,6 +13,8 @@
 #include "npu/gemmini/GemminiDevice.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace socmulator::npu::gemmini
@@ -382,12 +384,14 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
 
     if (!fits(src, 1, available))
         return reject("MVOUT shape or range outside local memory");
-    if (from_acc && !full) {
-        if (store_.acc_scale_bits != FP32_ONE)
-            return reject("MVOUT ACC scale other than 1.0 not modeled yet");
-        if (store_.activation > 1)
-            return reject("MVOUT activation other than none/ReLU not modeled");
-    }
+    if (from_acc && !full && store_.activation > 1)
+        return reject("MVOUT activation other than none/ReLU not modeled");
+
+    /* Float acc_scale_t (gemmini_params.h ACC_SCALE): round half to even of
+     * float(acc) * scale. A CONFIG_ST that never set a scale means 1.0. */
+    const uint32_t scale_bits = store_.acc_scale_bits.value_or(FP32_ONE);
+    float scale;
+    std::memcpy(&scale, &scale_bits, sizeof scale);
 
     const uint32_t elem_bits = full ? config_.accumulator_bits : config_.input_bits;
     std::vector<int64_t> values(config_.dim);
@@ -402,6 +406,8 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
             mem_.read_acc(row, values.data());
             if (!full)
                 for (auto &v : values) {
+                    if (scale_bits != FP32_ONE)
+                        v = int64_t(std::nearbyint(float(v) * scale));
                     if (store_.activation == 1)
                         v = std::max<int64_t>(v, 0);
                     v = saturate_signed(v, config_.input_bits);
@@ -541,8 +547,9 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
     const auto d = isa::decode_matrix_operand(cmd.rs2, layout_);
     const uint32_t dim = config_.dim;
 
-    if (!d.address.garbage)
-        return fault("bias operand D not modeled yet");
+    if (!d.address.garbage &&
+        (d.address.is_acc || d.cols > dim || !fits(d, 1, mem_.spad_rows())))
+        return fault("COMPUTE bias D must be a SPAD tile");
     if (a.address.garbage || a.address.is_acc)
         return fault("COMPUTE A operand must be in SPAD");
     if (a.cols > dim || !fits(a, exec_.a_stride, mem_.spad_rows()))
@@ -550,16 +557,24 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
     if (p.c.address.garbage)
         return;                                /* result discarded */
 
-    std::vector<int64_t> a_row(dim), out(dim);
+    std::vector<int64_t> a_row(dim), d_row(dim), out(dim);
     const uint32_t rows = std::min(a.rows, p.c.rows);
 
     for (uint32_t i = 0; i < rows; ++i) {
         mem_.read_spad(a.address.row + uint64_t(i) * exec_.a_stride, a_row.data());
 
+        /* WS bias: D row i enters the array with the partial sums; rows and
+         * columns past the D tile contribute 0. */
+        std::fill(d_row.begin(), d_row.end(), 0);
+        if (!d.address.garbage && i < d.rows) {
+            mem_.read_spad(d.address.row + i, d_row.data());
+            std::fill(d_row.begin() + d.cols, d_row.end(), 0);
+        }
+
         for (uint32_t j = 0; j < p.c.cols; ++j) {
             /* Modulo 2^64, exact before the array_output_bits (<= 64) wrap,
              * so wide inputs never overflow signed arithmetic. */
-            uint64_t sum = 0;
+            uint64_t sum = uint64_t(d_row[j]);
             for (uint32_t k = 0; k < a.cols; ++k)
                 sum += uint64_t(a_row[k]) * uint64_t(weights_[std::size_t(k) * dim + j]);
             out[j] = wrap_signed(int64_t(sum), config_.array_output_bits);

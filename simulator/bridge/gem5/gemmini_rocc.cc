@@ -61,7 +61,11 @@ GemminiRocc::GemminiRocc(const Params &p)
       device(*this, gemminiDefaultConfig(), timingFrom(p, clockPeriod())),
       stopOnFault(p.stop_on_fault),
       wakeEvent([this] {
+                    wakeTicks.erase(wakeTicks.begin(),
+                                    wakeTicks.upper_bound(curTick()));
                     device.run_until(curTick());
+                    if (!wakeTicks.empty() && !wakeEvent.scheduled())
+                        schedule(wakeEvent, *wakeTicks.begin());
                     wakeIdleHarts();
                 }, name() + ".wake"),
       retryEvent([this] {
@@ -152,9 +156,14 @@ GemminiRocc::wakeIdleHarts()
 
 /* ---- DeviceHost --------------------------------------------------------- */
 
+/*
+ * Every requested tick is kept: the device does not repeat a wakeup it has
+ * already sent, so dropping a later one would leave it waiting forever.
+ */
 void
 GemminiRocc::schedule_wakeup(npu::Tick when)
 {
+    wakeTicks.insert(when);
     if (!wakeEvent.scheduled())
         schedule(wakeEvent, when);
     else if (when < wakeEvent.when())

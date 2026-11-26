@@ -17,7 +17,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--cpu", choices=["minor", "timing"], default="minor")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--caches", action="store_true",
-                    help="private L1I/L1D + shared L2; DMA joins the L2 bus")
+                    help="private L1I/L1D + shared L2; DMA via an IOCache on the "
+                         "memory bus")
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
@@ -48,7 +49,14 @@ if args.caches:
     system.cpu.dcache_port = system.cpu.dcache.cpu_side
     system.cpu.icache.mem_side = system.l2bus.cpu_side_ports
     system.cpu.dcache.mem_side = system.l2bus.cpu_side_ports
-    system.gemmini.dma = system.l2bus.cpu_side_ports
+    # Partial-line DMA writes must enter coherence through a cache (as
+    # gem5's own IOCache does); a bare requestor on the L2 bus trips the
+    # classic-cache check on Modified L1 lines.
+    system.iocache = Cache(size="1KiB", assoc=8, tag_latency=50,
+                           data_latency=50, response_latency=50,
+                           mshrs=20, tgts_per_mshr=12)
+    system.gemmini.dma = system.iocache.cpu_side
+    system.iocache.mem_side = system.membus.cpu_side_ports
     system.l2cache.cpu_side = system.l2bus.mem_side_ports
     system.l2cache.mem_side = system.membus.cpu_side_ports
 else:
