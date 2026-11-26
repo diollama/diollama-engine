@@ -143,7 +143,7 @@ private:
     void start_mvin(const RawCommand &cmd, const LoadState &ld);
     void start_mvout(const RawCommand &cmd);
     void apply_mvin();
-    void plan_transfer(MemoryOp op, uint64_t base, uint64_t stride);
+    bool plan_transfer(MemoryOp op, uint64_t base, uint64_t stride);
     void submit_chunks();
 
     void do_config(const RawCommand &cmd);

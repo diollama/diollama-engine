@@ -29,6 +29,15 @@ namespace
 constexpr uint32_t FP32_ONE     = 0x3f800000u;   /* 1.0f: the only scale modeled */
 constexpr uint32_t SCALE_KEEP   = 0xffffffffu;   /* CONFIG_ST: keep previous scale */
 
+/* Chisel log2Up: bits needed to index @n entries (at least 1). */
+uint32_t log2_up(uint64_t n)
+{
+    uint32_t bits = 1;
+    while ((uint64_t{1} << bits) < n)
+        ++bits;
+    return bits;
+}
+
 const char *decode_reason(DecodeStatus status)
 {
     switch (status) {
@@ -234,18 +243,29 @@ uint32_t GemminiDevice::max_blocks(uint32_t elem_bits) const
  * plan_transfer - split current_.rows into DMA requests.
  * Row r lives at @base + r * @stride; each request is at most dma_max_bytes.
  */
-void GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride)
+bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride)
 {
     current_.op = op;
     for (uint32_t r = 0; r < current_.rows.size(); ++r) {
         const auto bytes = uint32_t(current_.rows[r].size());
+
+        /* The whole row, last byte included, must sit below 2^64. */
+        uint64_t row_base;
+        if (__builtin_mul_overflow(uint64_t(r), stride, &row_base) ||
+            __builtin_add_overflow(row_base, base, &row_base) ||
+            bytes - 1 > UINT64_MAX - row_base) {
+            current_.to_submit.clear();
+            return false;
+        }
+
         for (uint32_t off = 0; off < bytes; off += config_.dma_max_bytes) {
             const uint32_t size = std::min(config_.dma_max_bytes, bytes - off);
-            current_.to_submit.push_back({base + r * stride + off, r, off, size});
+            current_.to_submit.push_back({row_base + off, r, off, size});
         }
     }
     current_.remaining = current_.to_submit.size();
     submit_chunks();
+    return true;
 }
 
 /* Submit as many planned requests as the MemoryPort accepts right now. */
@@ -255,6 +275,8 @@ void GemminiDevice::submit_chunks()
         const Chunk &c = current_.to_submit.front();
 
         MemoryRequest request{current_.op, c.address, c.size, {}};
+        request.command_id = queue_.front().command.command_id;
+        request.hart_id    = queue_.front().command.hart_id;
         if (current_.op == MemoryOp::Write) {
             const auto &row = current_.rows[c.row];
             request.data.assign(row.begin() + c.offset, row.begin() + c.offset + c.size);
@@ -309,7 +331,8 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
         return schedule_finish(0);
     }
 
-    plan_transfer(MemoryOp::Read, cmd.rs1, ld.stride);
+    if (!plan_transfer(MemoryOp::Read, cmd.rs1, ld.stride))
+        return reject("MVIN DRAM range wraps past 2^64");
     phase_ = Phase::Memory;
 }
 
@@ -387,7 +410,8 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
         pack_elements(current_.rows[r].data(), values.data(), src.cols, elem_bits);
     }
 
-    plan_transfer(MemoryOp::Write, cmd.rs1, store_.stride);
+    if (!plan_transfer(MemoryOp::Write, cmd.rs1, store_.stride))
+        return reject("MVOUT DRAM range wraps past 2^64");
     phase_ = Phase::Memory;
 }
 
@@ -415,7 +439,12 @@ void GemminiDevice::do_config(const RawCommand &cmd)
             return fault("MVIN scale other than 1.0 not modeled yet");
         if (f.pixel_repeats > 1)
             return fault("pixel repeats need first-layer support");
-        load_[f.state_id] = {true, f.shrink, f.block_stride, f.dram_stride_bytes};
+        /* RTL keeps block_stride_bits = min(16, max(log2Up ACC rows,
+         * log2Up SPAD rows)) bits (GemminiConfigs.scala:166); 14 on D16. */
+        const uint32_t bits = std::min<uint32_t>(
+            16, std::max(log2_up(mem_.acc_rows()), log2_up(mem_.spad_rows())));
+        const auto block_stride = uint16_t(f.block_stride & ((1u << bits) - 1));
+        load_[f.state_id] = {true, f.shrink, block_stride, f.dram_stride_bytes};
         return;
     }
     case ConfigKind::Store: {
@@ -528,10 +557,12 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
         mem_.read_spad(a.address.row + uint64_t(i) * exec_.a_stride, a_row.data());
 
         for (uint32_t j = 0; j < p.c.cols; ++j) {
-            int64_t sum = 0;
+            /* Modulo 2^64, exact before the array_output_bits (<= 64) wrap,
+             * so wide inputs never overflow signed arithmetic. */
+            uint64_t sum = 0;
             for (uint32_t k = 0; k < a.cols; ++k)
-                sum += a_row[k] * weights_[std::size_t(k) * dim + j];
-            out[j] = wrap_signed(sum, config_.array_output_bits);
+                sum += uint64_t(a_row[k]) * uint64_t(weights_[std::size_t(k) * dim + j]);
+            out[j] = wrap_signed(int64_t(sum), config_.array_output_bits);
         }
         mem_.write_acc(p.c.address.row + uint64_t(i) * exec_.c_stride,
                        out.data(), p.c.cols, p.c.address.accumulate);

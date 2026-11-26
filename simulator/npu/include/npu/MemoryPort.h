@@ -30,6 +30,11 @@ namespace socmulator::npu
         // Empty for reads.
         // Contains exactly size bytes for writes.
         std::vector<uint8_t> data;
+
+        // Issuing command and hart. The host needs them to translate
+        // addresses in the right context and to attribute traffic.
+        uint64_t command_id = 0;
+        uint32_t hart_id = 0;
     };
 
     struct IssuedMemoryRequest

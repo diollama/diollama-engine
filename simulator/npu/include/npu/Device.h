@@ -16,6 +16,13 @@
  *      waiting for memory. on_memory_response() wakes it, not polling.
  *   5. A Stall from try_accept() is always followed, later, by exactly one
  *      command_unstalled(). The host retries then, never by polling.
+ *   6. Several entry points at the same tick are delivered in one fixed
+ *      order that the host documents (StandaloneHost: scheduling order).
+ *      Results may depend on it, so a new host is checked against
+ *      StandaloneHost on the same command trace.
+ *   7. Device state (local memory, configuration, queues) is not
+ *      serialized. A host must not checkpoint, restore or switch CPUs
+ *      in a run that contains a Device.
  *
  * Device implements 1-3 once for every model (non-virtual entry points that
  * call protected hooks), so a Gemmini or PoTAL model only describes its own

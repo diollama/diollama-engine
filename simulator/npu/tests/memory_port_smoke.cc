@@ -18,12 +18,14 @@ int main() {
 
   std::array<uint8_t, 16> memory{};
 
-  const MemoryRequest write{
+  MemoryRequest write{
       MemoryOp::Write,
       0,
       4,
       {10, 20, 30, 40}
   };
+  write.command_id = 7;
+  write.hart_id = 1;
 
   const MemoryRequest read{
       MemoryOp::Read,
@@ -52,6 +54,8 @@ int main() {
   const auto req2 = port.take_request();
 
   check(req1 && req2, "Missing request");
+  check(req1->request.command_id == 7 && req1->request.hart_id == 1,
+        "Request provenance lost");
   check(!port.take_request(), "Unexpected request");
 
   // Simulate write completion.

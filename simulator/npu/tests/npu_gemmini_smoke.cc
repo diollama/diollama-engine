@@ -82,8 +82,8 @@ struct Rig
     GemminiDevice  device;
     uint64_t       next_id = 1;
 
-    explicit Rig(uint32_t dma_in_flight = 16)
-        : host(1 << 20, 100), device(host, gemmini_d16(), timing(dma_in_flight))
+    explicit Rig(uint32_t dma_in_flight = 16, const NpuConfig &config = gemmini_d16())
+        : host(1 << 20, 100), device(host, config, timing(dma_in_flight))
     {
         host.attach(device);
     }
@@ -439,6 +439,77 @@ static void faults_do_not_stop_the_model()
     CHECK(rig.device.quiescent());
 }
 
+/*
+ * Widest legal precision: INT32 inputs, 64-bit array output, DIM 2. Each
+ * product is 2^62 and their sum 2^63, which wraps to INT64_MIN. Signed
+ * int64 accumulation would overflow here (caught by UBSan).
+ */
+static void wide_precision_wraps()
+{
+    NpuConfig c         = gemmini_d16();
+    c.input_bits        = 32;
+    c.array_output_bits = 64;
+    c.accumulator_bits  = 64;
+    c.dim               = 2;
+    c.spad_banks        = 2;
+    c.spad_bank_rows    = 2;
+    c.acc_banks         = 2;
+    c.acc_rows          = 4;
+    c.dma_bus_bits      = 64;
+    Rig rig(16, c);
+
+    const Matrix m(2, std::vector<int64_t>(2, INT32_MIN));
+    store(rig.host, 0x1000, 8, m, 4);
+    store(rig.host, 0x1100, 8, m, 4);
+
+    rig.config_ex();
+    rig.config_ld(0, 8);
+    rig.config_st(16);
+    rig.mvin(0x1000, spad(0), 2, 2);
+    rig.mvin(0x1100, spad(2), 2, 2);
+    rig.preload(spad(2), 2, 2, acc(0), 2, 2);
+    rig.compute(true, spad(0), 2, 2);
+    rig.mvout(0x2000, acc(0, false, true), 2, 2);
+    rig.run_clean();
+
+    const Matrix out = load(rig.host, 0x2000, 16, 2, 2, 8);
+    for (const auto &row : out)
+        for (int64_t v : row)
+            CHECK(v == INT64_MIN);
+}
+
+/* A DMA range that crosses 2^64 is rejected, not wrapped to address 0. */
+static void dma_range_wrap_faults()
+{
+    Rig rig;
+    rig.config_ld(0, 4096);
+    rig.mvin(0xfffffffffffff000ull, spad(0), 16, 2);   /* row 1 would be 0 */
+    rig.host.run();
+
+    CHECK(rig.host.faults.size() == 1);
+    CHECK(rig.host.faults[0].reason == std::string("MVIN DRAM range wraps past 2^64"));
+    CHECK(rig.device.quiescent());
+}
+
+/* D16 keeps 14 block-stride bits: 0x4010 behaves as 16 (bit 14 dropped). */
+static void block_stride_narrowed()
+{
+    Rig rig;
+    const Matrix b = random_matrix(16, 32, 15, -128, 127);
+    store(rig.host, 0x2000, 32, b, 1);
+
+    rig.config_ld(0, 32, 0x4000 | 16);
+    rig.mvin(0x2000, spad(100), 32, 16);
+    rig.run_clean();
+
+    std::vector<int64_t> row(16);
+    for (uint32_t r = 0; r < 16; ++r) {
+        rig.device.local_memory().read_spad(116 + r, row.data());
+        for (uint32_t c = 0; c < 16; ++c)
+            CHECK(row[c] == b[r][16 + c]);
+    }
+}
+
 int main()
 {
     round_trip_and_timing();
@@ -449,6 +520,9 @@ int main()
     gemm_weight_reuse();
     gemm_sub_dim();
     faults_do_not_stop_the_model();
+    wide_precision_wraps();
+    dma_range_wrap_faults();
+    block_stride_narrowed();
     std::cout << "NPU_GEMMINI_PASS\n";
     return 0;
 }
