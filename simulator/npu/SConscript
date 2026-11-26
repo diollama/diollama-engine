@@ -1,0 +1,11 @@
+Import('*')
+
+# Built into gem5 when SoCmulator/simulator is passed as EXTRAS.
+if not env['CONF']['USE_RISCV_ISA']:
+    Return()
+
+env.Append(CPPPATH=[Dir('include').srcnode()])
+
+for src in ['Device.cc', 'LocalMemory.cc', 'MemoryPort.cc',
+            'gemmini/GemminiDevice.cc', 'isa/Decoder.cc']:
+    Source('src/' + src, tags='riscv isa')

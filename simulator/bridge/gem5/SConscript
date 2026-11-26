@@ -1,0 +1,9 @@
+Import('*')
+
+if not env['CONF']['USE_RISCV_ISA']:
+    Return()
+
+SimObject('GemminiRocc.py', sim_objects=['GemminiRocc'], tags='riscv isa')
+Source('gemmini_rocc.cc', tags='riscv isa')
+
+DebugFlag('GemminiRocc')

@@ -1,0 +1,281 @@
+#include "bridge/gem5/gemmini_rocc.hh"
+
+#include <algorithm>
+
+#include "base/logging.hh"
+#include "base/trace.hh"
+#include "cpu/thread_context.hh"
+#include "debug/GemminiRocc.hh"
+#include "mem/page_table.hh"
+#include "sim/process.hh"
+#include "sim/sim_exit.hh"
+#include "sim/system.hh"
+
+namespace gem5
+{
+
+namespace npu = socmulator::npu;
+
+namespace
+{
+
+/* Gemmini defaultConfig geometry (RTL 185293e, gemmini_params.h D16). */
+npu::NpuConfig
+gemminiDefaultConfig()
+{
+    npu::NpuConfig c;
+    c.isa_revision      = npu::IsaRevision::GemminiAisaV1;
+    c.input_bits        = 8;
+    c.array_output_bits = 20;
+    c.accumulator_bits  = 32;
+    c.dim               = 16;
+    c.spad_banks        = 4;
+    c.spad_bank_rows    = 4096;
+    c.acc_banks         = 2;
+    c.acc_rows          = 1024;
+    c.dma_max_bytes     = 64;
+    c.dma_bus_bits      = 128;
+    return c;
+}
+
+npu::gemmini::GemminiTiming
+timingFrom(const GemminiRoccParams &p, Tick period)
+{
+    npu::gemmini::GemminiTiming t;
+    t.clock                  = npu::Clock{period};
+    t.command_queue_depth    = p.command_queue_depth;
+    t.dma_requests_in_flight = p.dma_requests_in_flight;
+    t.config_cycles          = p.config_cycles;
+    t.preload_cycles_per_row = p.preload_cycles_per_row;
+    t.compute_fixed_cycles   = p.compute_fixed_cycles;
+    t.compute_cycles_per_row = p.compute_cycles_per_row;
+    return t;
+}
+
+} // anonymous namespace
+
+GemminiRocc::GemminiRocc(const Params &p)
+    : ClockedObject(p),
+      system(p.system),
+      dmaPort(this, p.system),
+      device(*this, gemminiDefaultConfig(), timingFrom(p, clockPeriod())),
+      stopOnFault(p.stop_on_fault),
+      wakeEvent([this] {
+                    device.run_until(curTick());
+                    wakeIdleHarts();
+                }, name() + ".wake"),
+      retryEvent([this] {
+                     stalled = false;
+                     offerCommands();
+                 }, name() + ".retry"),
+      stats(this)
+{
+    RiscvISA::registerRocc(system, this);
+}
+
+Port &
+GemminiRocc::getPort(const std::string &if_name, PortID idx)
+{
+    if (if_name == "dma")
+        return dmaPort;
+    return ClockedObject::getPort(if_name, idx);
+}
+
+void
+GemminiRocc::init()
+{
+    ClockedObject::init();
+    fatal_if(!dmaPort.isConnected(), "%s: dma port not connected", name());
+}
+
+/* ---- RoCC side ---------------------------------------------------------- */
+
+uint64_t
+GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
+                   uint64_t rs1, uint64_t rs2)
+{
+    npu::RawCommand command;
+    command.command_id  = nextCommandId++;
+    command.hart_id     = tc->contextId();
+    command.instruction = inst;
+    command.rs1         = rs1;
+    command.rs2         = rs2;
+
+    harts[command.hart_id] = tc;
+    pending.push_back(command);
+    ++stats.commands;
+    DPRINTF(GemminiRocc, "cmd %d funct %d rs1 %#x rs2 %#x\n",
+            command.command_id, command.funct7(), rs1, rs2);
+
+    if (!stalled && !retryEvent.scheduled())
+        offerCommands();
+    return 0;
+}
+
+bool
+GemminiRocc::busy() const
+{
+    return !pending.empty() || !device.quiescent();
+}
+
+void
+GemminiRocc::suspendUntilIdle(ThreadContext *tc)
+{
+    ++stats.fences;
+    fenced.push_back(tc);
+    tc->quiesce();
+}
+
+void
+GemminiRocc::offerCommands()
+{
+    while (!stalled && !pending.empty()) {
+        if (device.try_accept(pending.front(), curTick()) ==
+            npu::Accept::Stall) {
+            stalled = true;
+            break;
+        }
+        pending.pop_front();
+    }
+    wakeIdleHarts();
+}
+
+void
+GemminiRocc::wakeIdleHarts()
+{
+    if (fenced.empty() || busy())
+        return;
+    for (ThreadContext *tc : fenced)
+        tc->activate();
+    fenced.clear();
+}
+
+/* ---- DeviceHost --------------------------------------------------------- */
+
+void
+GemminiRocc::schedule_wakeup(npu::Tick when)
+{
+    if (!wakeEvent.scheduled())
+        schedule(wakeEvent, when);
+    else if (when < wakeEvent.when())
+        reschedule(wakeEvent, when);
+}
+
+void
+GemminiRocc::memory_requests_pending(npu::Tick)
+{
+    while (auto issued = device.memory_port().take_request())
+        startTransfer(std::move(*issued));
+}
+
+/* Called inside a device entry point: retry later, never re-enter now. */
+void
+GemminiRocc::command_unstalled(npu::Tick now)
+{
+    if (!retryEvent.scheduled())
+        schedule(retryEvent, now);
+}
+
+void
+GemminiRocc::response_ready(npu::Tick, uint64_t, uint64_t)
+{
+}
+
+void
+GemminiRocc::model_fault(npu::Tick, uint64_t command_id, const char *reason)
+{
+    ++stats.modelFaults;
+    warn("%s: model fault on command %d: %s", name(), command_id, reason);
+    if (stopOnFault)
+        exitSimLoop("gemmini model fault", 1);
+}
+
+/* ---- DMA ------------------------------------------------------------------ */
+
+/*
+ * One MemoryRequest may cross a page; each page-contiguous piece is
+ * translated on its own through the issuing hart's SE page table and sent
+ * as one DmaPort action. The request completes when every piece has.
+ */
+void
+GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
+{
+    const npu::MemoryRequest &req = issued.request;
+    const bool write = req.op == npu::MemoryOp::Write;
+    auto data = std::make_shared<std::vector<uint8_t>>(
+        write ? req.data : std::vector<uint8_t>(req.size));
+
+    auto hart = harts.find(req.hart_id);
+    panic_if(hart == harts.end(), "%s: DMA for unknown hart %d",
+             name(), req.hart_id);
+    Process *process = hart->second->getProcessPtr();
+    fatal_if(!process, "%s: SE mode required (no process)", name());
+
+    struct Piece { Addr paddr; uint32_t offset; uint32_t size; };
+    std::vector<Piece> pieces;
+    const Addr page = process->pTable->pageSize();
+    for (uint32_t off = 0; off < req.size; ) {
+        const Addr vaddr = req.address + off;
+        const uint32_t size = std::min<uint64_t>(req.size - off,
+                                                 page - vaddr % page);
+        Addr paddr;
+        if (!process->pTable->translate(vaddr, paddr)) {
+            warn("%s: DMA to unmapped address %#x", name(), vaddr);
+            const uint64_t id = issued.id;
+            schedule(new EventFunctionWrapper(
+                         [this, id, op = req.op, data] {
+                             finishTransfer(id, op, data, false);
+                         }, name() + ".dmaFault", true),
+                     curTick());
+            return;
+        }
+        pieces.push_back({paddr, off, size});
+        off += size;
+    }
+
+    auto remaining = std::make_shared<size_t>(pieces.size());
+    const auto cmd = write ? MemCmd::WriteReq : MemCmd::ReadReq;
+    for (const Piece &piece : pieces) {
+        auto *done = new EventFunctionWrapper(
+            [this, id = issued.id, op = req.op, data, remaining] {
+                if (--*remaining == 0)
+                    finishTransfer(id, op, data, true);
+            }, name() + ".dmaDone", true);
+        dmaPort.dmaAction(cmd, piece.paddr, piece.size, done,
+                          data->data() + piece.offset, 0);
+    }
+    (write ? stats.dmaWriteBytes : stats.dmaReadBytes) += req.size;
+}
+
+void
+GemminiRocc::finishTransfer(uint64_t id, npu::MemoryOp op,
+                            std::shared_ptr<std::vector<uint8_t>> data,
+                            bool ok)
+{
+    npu::MemoryResponse response{id, npu::MemoryStatus::Ok, {}};
+    if (!ok)
+        response.status = npu::MemoryStatus::Error;
+    else if (op == npu::MemoryOp::Read)
+        response.data = *data;
+
+    device.memory_port().complete(std::move(response));
+    device.on_memory_response(curTick());
+    wakeIdleHarts();
+}
+
+GemminiRocc::GemminiRoccStats::GemminiRoccStats(statistics::Group *parent)
+    : statistics::Group(parent),
+      ADD_STAT(commands, statistics::units::Count::get(),
+               "RoCC commands issued by the cores"),
+      ADD_STAT(fences, statistics::units::Count::get(),
+               "Fences that waited for the accelerator"),
+      ADD_STAT(dmaReadBytes, statistics::units::Byte::get(),
+               "Bytes read by accelerator DMA"),
+      ADD_STAT(dmaWriteBytes, statistics::units::Byte::get(),
+               "Bytes written by accelerator DMA"),
+      ADD_STAT(modelFaults, statistics::units::Count::get(),
+               "Commands the model could not simulate faithfully")
+{
+}
+
+} // namespace gem5

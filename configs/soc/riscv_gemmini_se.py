@@ -1,0 +1,76 @@
+"""RISC-V core + Gemmini (RoCC) SoC in gem5 SE mode.
+
+    gem5.opt configs/soc/riscv_gemmini_se.py [--cpu minor|timing]
+             [--caches] <static riscv64 binary> [args...]
+
+The exit code of the simulated program becomes gem5's exit code; a
+Gemmini model fault ends the run with code 1.
+"""
+
+import argparse
+import sys
+
+import m5
+from m5.objects import *
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--cpu", choices=["minor", "timing"], default="minor")
+parser.add_argument("--clock", default="1GHz")
+parser.add_argument("--caches", action="store_true",
+                    help="private L1I/L1D + shared L2; DMA joins the L2 bus")
+parser.add_argument("binary")
+parser.add_argument("args", nargs=argparse.REMAINDER)
+args = parser.parse_args()
+
+system = System()
+system.clk_domain = SrcClockDomain(clock=args.clock,
+                                   voltage_domain=VoltageDomain())
+system.mem_mode = "timing"
+system.mem_ranges = [AddrRange("2GiB")]
+
+cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU}
+system.cpu = cpu_class[args.cpu]()
+system.membus = SystemXBar()
+system.gemmini = GemminiRocc()
+
+if args.caches:
+    system.cpu.icache = Cache(size="32KiB", assoc=8, tag_latency=1,
+                              data_latency=1, response_latency=1,
+                              mshrs=8, tgts_per_mshr=16)
+    system.cpu.dcache = Cache(size="32KiB", assoc=8, tag_latency=1,
+                              data_latency=1, response_latency=1,
+                              mshrs=8, tgts_per_mshr=16)
+    system.l2bus = L2XBar()
+    system.l2cache = Cache(size="512KiB", assoc=8, tag_latency=10,
+                           data_latency=10, response_latency=10,
+                           mshrs=32, tgts_per_mshr=16)
+    system.cpu.icache_port = system.cpu.icache.cpu_side
+    system.cpu.dcache_port = system.cpu.dcache.cpu_side
+    system.cpu.icache.mem_side = system.l2bus.cpu_side_ports
+    system.cpu.dcache.mem_side = system.l2bus.cpu_side_ports
+    system.gemmini.dma = system.l2bus.cpu_side_ports
+    system.l2cache.cpu_side = system.l2bus.mem_side_ports
+    system.l2cache.mem_side = system.membus.cpu_side_ports
+else:
+    system.cpu.icache_port = system.membus.cpu_side_ports
+    system.cpu.dcache_port = system.membus.cpu_side_ports
+    system.gemmini.dma = system.membus.cpu_side_ports
+
+system.cpu.createInterruptController()
+
+system.mem_ctrl = MemCtrl()
+system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
+system.mem_ctrl.port = system.membus.mem_side_ports
+system.system_port = system.membus.cpu_side_ports
+
+system.workload = SEWorkload.init_compatible(args.binary)
+process = Process(cmd=[args.binary] + args.args)
+system.cpu.workload = process
+system.cpu.createThreads()
+
+root = Root(full_system=False, system=system)
+m5.instantiate()
+event = m5.simulate()
+print(f"Exiting @ tick {m5.curTick()} because {event.getCause()} "
+      f"(code {event.getCode()})")
+sys.exit(event.getCode())
