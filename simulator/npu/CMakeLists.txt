@@ -5,6 +5,7 @@ project(socmulator_npu LANGUAGES CXX)
 # so it can be linked into gem5 or built standalone.
 add_library(socmulator_npu STATIC
     src/Device.cc
+    src/LocalMemory.cc
     src/MemoryPort.cc
     src/StandaloneHost.cc
     src/isa/Decoder.cc
@@ -28,7 +29,7 @@ if(SOCMULATOR_NPU_BUILD_TESTS)
 
     # Self-contained tests: one executable per file, run by ctest.
     foreach(test_name memory_port_smoke npu_config_smoke npu_decoder_smoke
-                     npu_time_smoke)
+                     npu_time_smoke npu_local_memory_smoke)
         add_executable(${test_name} tests/${test_name}.cc)
         target_link_libraries(${test_name} PRIVATE socmulator_npu)
         add_test(NAME ${test_name} COMMAND ${test_name})
