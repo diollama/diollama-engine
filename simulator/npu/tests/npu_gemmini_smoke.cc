@@ -1,0 +1,454 @@
+/*
+ * npu_gemmini_smoke.cc - Gemmini model end to end under StandaloneHost.
+ *
+ * Commands are encoded by hand from the RTL bit layout (isa-contract.md),
+ * data moves through real DRAM bytes, and every matrix result is compared
+ * with an independent triple-loop integer oracle written here.
+ */
+#include "npu/StandaloneHost.h"
+#include "npu/gemmini/GemminiDevice.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace socmulator::npu;
+using namespace socmulator::npu::gemmini;
+
+[[noreturn]] static void fail(int line, const char *expr)
+{
+    std::cerr << "FAIL line " << line << ": " << expr << "\n";
+    std::exit(1);
+}
+
+#define CHECK(cond) \
+    do { if (!(cond)) fail(__LINE__, #cond); } while (0)
+
+/* ---- hand encoding of local addresses and operands ------------------------ */
+
+constexpr uint32_t GARBAGE  = 0xffffffffu;
+constexpr uint64_t FP32_ONE = 0x3f800000u;
+
+static uint32_t spad(uint32_t row) { return row; }
+
+static uint32_t acc(uint32_t row, bool accumulate = false, bool full = false)
+{
+    return 1u << 31 | uint32_t(accumulate) << 30 | uint32_t(full) << 29 | row;
+}
+
+/* T(local, cols, rows): rows [63:48], cols [47:32], local [31:0]. */
+static uint64_t T(uint32_t local, uint64_t cols, uint64_t rows)
+{
+    return rows << 48 | cols << 32 | local;
+}
+
+/* ---- a Gemmini D16 INT8 device under a standalone host ------------------- */
+
+static NpuConfig gemmini_d16()
+{
+    NpuConfig c;
+    c.isa_revision      = IsaRevision::GemminiAisaV1;
+    c.input_bits        = 8;
+    c.array_output_bits = 20;
+    c.accumulator_bits  = 32;
+    c.dim               = 16;
+    c.spad_banks        = 4;
+    c.spad_bank_rows    = 4096;
+    c.acc_banks         = 2;
+    c.acc_rows          = 1024;
+    c.dma_max_bytes     = 64;
+    c.dma_bus_bits      = 128;
+    return c;
+}
+
+static GemminiTiming timing(uint32_t dma_in_flight)
+{
+    GemminiTiming t;
+    t.clock                  = Clock{1000};
+    t.command_queue_depth    = 4;
+    t.dma_requests_in_flight = dma_in_flight;
+    t.config_cycles          = 1;
+    t.preload_cycles_per_row = 1;
+    t.compute_fixed_cycles   = 4;
+    t.compute_cycles_per_row = 1;
+    return t;
+}
+
+struct Rig
+{
+    StandaloneHost host;
+    GemminiDevice  device;
+    uint64_t       next_id = 1;
+
+    explicit Rig(uint32_t dma_in_flight = 16)
+        : host(1 << 20, 100), device(host, gemmini_d16(), timing(dma_in_flight))
+    {
+        host.attach(device);
+    }
+
+    /* Issue one command at t=0 (program order; Stall is handled by the host). */
+    void cmd(uint32_t funct, uint64_t rs1, uint64_t rs2, bool xd = false, uint32_t rd = 0)
+    {
+        RawCommand c;
+        c.command_id  = next_id++;
+        c.instruction = funct << 25 | uint32_t(xd) << 14 | 1u << 13 | 1u << 12 | rd << 7 | 0x7b;
+        c.rs1         = rs1;
+        c.rs2         = rs2;
+        host.issue(c, 0);
+    }
+
+    void config_ex(uint16_t a_stride = 1, uint16_t c_stride = 1)
+    {
+        cmd(0, 0 | 1u << 2 | uint64_t(a_stride) << 16 | FP32_ONE << 32,
+            uint64_t(c_stride) << 48);
+    }
+    void config_ld(uint32_t state, uint64_t stride, uint16_t block_stride = 0, bool shrink = false)
+    {
+        cmd(0, 1 | uint64_t(shrink) << 2 | uint64_t(state) << 3 | 1u << 8 |
+                   uint64_t(block_stride) << 16 | FP32_ONE << 32,
+            stride);
+    }
+    void config_st(uint32_t stride, uint32_t activation = 0)
+    {
+        cmd(0, 2 | uint64_t(activation) << 2, stride | FP32_ONE << 32);
+    }
+    void mvin(uint64_t dram, uint32_t local, uint16_t cols, uint16_t rows, uint32_t funct = 2)
+    {
+        cmd(funct, dram, T(local, cols, rows));
+    }
+    void mvout(uint64_t dram, uint32_t local, uint16_t cols, uint16_t rows)
+    {
+        cmd(3, dram, T(local, cols, rows));
+    }
+    void preload(uint32_t b, uint16_t b_cols, uint16_t b_rows,
+                 uint32_t c, uint16_t c_cols, uint16_t c_rows)
+    {
+        cmd(6, T(b, b_cols, b_rows), T(c, c_cols, c_rows));
+    }
+    void compute(bool flip, uint32_t a, uint16_t a_cols, uint16_t a_rows)
+    {
+        cmd(flip ? 4 : 5, T(a, a_cols, a_rows), T(GARBAGE, 0, 0));
+    }
+
+    void run_clean()
+    {
+        host.run();
+        for (const auto &f : host.faults)
+            std::cerr << "unexpected fault: " << f.reason << "\n";
+        CHECK(host.faults.empty());
+        CHECK(device.quiescent());
+    }
+};
+
+/* ---- data helpers ---------------------------------------------------------- */
+
+using Matrix = std::vector<std::vector<int64_t>>;
+
+static Matrix random_matrix(uint32_t rows, uint32_t cols, uint32_t seed, int64_t lo, int64_t hi)
+{
+    Matrix   m(rows, std::vector<int64_t>(cols));
+    uint32_t x = seed * 2654435761u + 1u;
+    for (auto &row : m)
+        for (auto &v : row) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v = lo + int64_t(x % uint32_t(hi - lo + 1));
+        }
+    return m;
+}
+
+/* Little-endian elements of @bytes_per bytes, row r at @addr + r * @stride. */
+static void store(StandaloneHost &host, uint64_t addr, uint64_t stride, const Matrix &m,
+                  uint32_t bytes_per)
+{
+    for (std::size_t r = 0; r < m.size(); ++r) {
+        std::vector<uint8_t> bytes;
+        for (int64_t v : m[r])
+            for (uint32_t b = 0; b < bytes_per; ++b)
+                bytes.push_back(uint8_t(uint64_t(v) >> (8 * b)));
+        host.write_bytes(addr + r * stride, bytes);
+    }
+}
+
+static Matrix load(const StandaloneHost &host, uint64_t addr, uint64_t stride,
+                   uint32_t rows, uint32_t cols, uint32_t bytes_per)
+{
+    Matrix m(rows, std::vector<int64_t>(cols));
+    for (uint32_t r = 0; r < rows; ++r) {
+        const auto bytes = host.read_bytes(addr + r * stride, std::size_t(cols) * bytes_per);
+        for (uint32_t c = 0; c < cols; ++c) {
+            uint64_t raw = 0;
+            for (uint32_t b = 0; b < bytes_per; ++b)
+                raw |= uint64_t(bytes[c * bytes_per + b]) << (8 * b);
+            m[r][c] = wrap_signed(int64_t(raw), 8 * bytes_per);
+        }
+    }
+    return m;
+}
+
+/* Independent oracle: C = A x B with plain integers. */
+static Matrix gemm(const Matrix &a, const Matrix &b)
+{
+    Matrix c(a.size(), std::vector<int64_t>(b[0].size(), 0));
+    for (std::size_t i = 0; i < a.size(); ++i)
+        for (std::size_t j = 0; j < b[0].size(); ++j)
+            for (std::size_t k = 0; k < b.size(); ++k)
+                c[i][j] += a[i][k] * b[k][j];
+    return c;
+}
+
+/* ---- tests ------------------------------------------------------------------- */
+
+/*
+ * Serial timing with clock 1000 and memory latency 100:
+ *   CONFIG_LD  0 -> 1000;  CONFIG_ST 1000 -> 2000
+ *   MVIN       start 2000, reads back at 2100, finish edge(2100) = 3000
+ *   MVOUT      start 3000, writes acked at 3100, finish edge(3100) = 4000
+ */
+static void round_trip_and_timing()
+{
+    Rig rig;
+    const Matrix a = random_matrix(16, 16, 1, -128, 127);
+    store(rig.host, 0x1000, 16, a, 1);
+
+    rig.config_ld(0, 16);
+    rig.config_st(16);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    rig.mvout(0x8000, spad(0), 16, 16);
+    rig.run_clean();
+
+    CHECK(load(rig.host, 0x8000, 16, 16, 16, 1) == a);
+    CHECK(rig.host.now() == 4000);
+
+    /* Partial MVOUT writes only 7 columns of 5 rows; other bytes untouched. */
+    rig.host.write_bytes(0x9000, std::vector<uint8_t>(16 * 16, 0xee));
+    rig.mvout(0x9000, spad(0), 7, 5);
+    rig.run_clean();
+    const auto out = rig.host.read_bytes(0x9000, 16 * 16);
+    for (uint32_t r = 0; r < 16; ++r)
+        for (uint32_t c = 0; c < 16; ++c) {
+            const bool written = r < 5 && c < 7;
+            CHECK(out[r * 16 + c] == (written ? uint8_t(a[r][c]) : 0xee));
+        }
+}
+
+/* 40 columns -> blocks of 16, 16, 8 at local rows base, base+16, base+32. */
+static void multi_block_mvin()
+{
+    Rig rig;
+    const Matrix b = random_matrix(16, 40, 2, -128, 127);
+    store(rig.host, 0x2000, 40, b, 1);
+
+    rig.config_ld(0, 40, 16);
+    rig.mvin(0x2000, spad(100), 40, 16);
+    rig.run_clean();
+
+    std::vector<int64_t> row(16);
+    for (uint32_t r = 0; r < 16; ++r)
+        for (uint32_t blk = 0; blk < 3; ++blk) {
+            rig.device.local_memory().read_spad(100 + blk * 16 + r, row.data());
+            const uint32_t count = blk < 2 ? 16 : 8;
+            for (uint32_t c = 0; c < count; ++c)
+                CHECK(row[c] == b[r][blk * 16 + c]);
+        }
+}
+
+/* ACC: 32-bit MVIN, accumulate, full-width and narrowed (clip, ReLU) MVOUT. */
+static void accumulator_paths()
+{
+    Rig rig;
+    Matrix v = random_matrix(16, 16, 3, -1000, 1000);
+    v[0][0] = 300;  v[0][1] = -300;  v[0][2] = 127;  v[0][3] = -128;
+    store(rig.host, 0x3000, 64, v, 4);
+
+    rig.config_ld(0, 64);                       /* shrink = 0: 32-bit elements */
+    rig.mvin(0x3000, acc(0), 16, 16);
+    rig.config_st(64);
+    rig.mvout(0x4000, acc(0, false, true), 16, 16);
+    rig.config_st(16, 1);                       /* ReLU */
+    rig.mvout(0x5000, acc(0), 16, 16);
+    rig.config_st(16, 0);
+    rig.mvout(0x6000, acc(0), 16, 16);
+    rig.mvin(0x3000, acc(0, true), 16, 16);     /* add the same values again */
+    rig.run_clean();
+
+    CHECK(load(rig.host, 0x4000, 64, 16, 16, 4) == v);
+
+    const Matrix relu = load(rig.host, 0x5000, 16, 16, 16, 1);
+    const Matrix none = load(rig.host, 0x6000, 16, 16, 16, 1);
+    for (uint32_t r = 0; r < 16; ++r)
+        for (uint32_t c = 0; c < 16; ++c) {
+            CHECK(none[r][c] == saturate_signed(v[r][c], 8));
+            CHECK(relu[r][c] == saturate_signed(std::max<int64_t>(v[r][c], 0), 8));
+        }
+    CHECK(none[0][0] == 127 && none[0][1] == -128 && relu[0][1] == 0);
+
+    std::vector<int64_t> row(16);
+    rig.device.local_memory().read_acc(5, row.data());
+    for (uint32_t c = 0; c < 16; ++c)
+        CHECK(row[c] == 2 * v[5][c]);
+}
+
+/* One 16x16x16 tile, with a DMA port of 2 so requests must wait their turn. */
+static void gemm_single_tile()
+{
+    Rig rig(2);
+    const Matrix a = random_matrix(16, 16, 4, -128, 127);
+    const Matrix b = random_matrix(16, 16, 5, -128, 127);
+    store(rig.host, 0x1000, 16, a, 1);
+    store(rig.host, 0x1100, 16, b, 1);
+
+    rig.config_ex();
+    rig.config_ld(0, 16);
+    rig.config_st(64);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    rig.mvin(0x1100, spad(16), 16, 16);
+    rig.preload(spad(16), 16, 16, acc(0), 16, 16);
+    rig.compute(true, spad(0), 16, 16);
+    rig.mvout(0x7000, acc(0, false, true), 16, 16);
+    rig.run_clean();
+
+    CHECK(load(rig.host, 0x7000, 64, 16, 16, 4) == gemm(a, b));
+    CHECK(rig.host.accepts.size() == 8 && !rig.host.unstalls.empty());   /* queue of 4 */
+}
+
+/*
+ * K = 32 in two K tiles, accumulated in ACC:
+ *   A (16x32) arrives as two 16-column blocks at SPAD 0 and 16 (one MVIN);
+ *   B (32x16) arrives as two 16-row tiles at SPAD 32 and 48 (MVIN2, own stride).
+ */
+static void gemm_multi_k()
+{
+    Rig rig;
+    const Matrix a = random_matrix(16, 32, 6, -128, 127);
+    const Matrix b = random_matrix(32, 16, 7, -128, 127);
+    store(rig.host, 0x10000, 32, a, 1);
+    store(rig.host, 0x11000, 16, b, 1);
+
+    rig.config_ex();
+    rig.config_ld(0, 32, 16);
+    rig.config_ld(1, 16);
+    rig.config_st(64);
+    rig.mvin(0x10000, spad(0), 32, 16);
+    rig.mvin(0x11000, spad(32), 16, 16, 1);
+    rig.mvin(0x11000 + 16 * 16, spad(48), 16, 16, 1);
+    rig.preload(spad(32), 16, 16, acc(0), 16, 16);
+    rig.compute(true, spad(0), 16, 16);
+    rig.preload(spad(48), 16, 16, acc(0, true), 16, 16);
+    rig.compute(true, spad(16), 16, 16);
+    rig.mvout(0x12000, acc(0, false, true), 16, 16);
+    rig.run_clean();
+
+    CHECK(load(rig.host, 0x12000, 64, 16, 16, 4) == gemm(a, b));
+}
+
+/* Weight reuse: PRELOAD garbage + COMPUTE_ACCUMULATE keeps B in the array. */
+static void gemm_weight_reuse()
+{
+    Rig rig;
+    const Matrix a0 = random_matrix(16, 16, 8, -128, 127);
+    const Matrix a1 = random_matrix(16, 16, 9, -128, 127);
+    const Matrix b  = random_matrix(16, 16, 10, -128, 127);
+    store(rig.host, 0x1000, 16, a0, 1);
+    store(rig.host, 0x1100, 16, a1, 1);
+    store(rig.host, 0x1200, 16, b, 1);
+
+    rig.config_ex();
+    rig.config_ld(0, 16);
+    rig.config_st(64);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    rig.mvin(0x1100, spad(16), 16, 16);
+    rig.mvin(0x1200, spad(32), 16, 16);
+    rig.preload(spad(32), 16, 16, acc(0), 16, 16);
+    rig.compute(true, spad(0), 16, 16);
+    rig.preload(GARBAGE, 0, 0, acc(16), 16, 16);
+    rig.compute(false, spad(16), 16, 16);
+    rig.mvout(0x2000, acc(0, false, true), 16, 16);
+    rig.mvout(0x3000, acc(16, false, true), 16, 16);
+    rig.run_clean();
+
+    CHECK(load(rig.host, 0x2000, 64, 16, 16, 4) == gemm(a0, b));
+    CHECK(load(rig.host, 0x3000, 64, 16, 16, 4) == gemm(a1, b));
+}
+
+/*
+ * I=3, K=7, J=5 on DIM 16, over SPAD rows first filled with junk and with
+ * junk weights already in the array: only the stated rows/columns may take
+ * part (weights past B rows/cols count as 0, not as the previous weights).
+ */
+static void gemm_sub_dim()
+{
+    Rig rig;
+    const Matrix junk = random_matrix(16, 16, 11, -128, 127);
+    const Matrix a    = random_matrix(3, 7, 12, -128, 127);
+    const Matrix b    = random_matrix(7, 5, 13, -128, 127);
+    store(rig.host, 0x1000, 16, junk, 1);
+    store(rig.host, 0x2000, 7, a, 1);
+    store(rig.host, 0x3000, 5, b, 1);
+
+    rig.config_ex();
+    rig.config_ld(0, 16);
+    rig.config_ld(1, 7);
+    rig.config_ld(2, 5);
+    rig.config_st(20);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    rig.mvin(0x1000, spad(16), 16, 16);
+    rig.preload(spad(16), 16, 16, acc(100), 16, 16);   /* junk weights in the array */
+    rig.compute(true, spad(0), 16, 16);
+    rig.mvin(0x2000, spad(0), 7, 3, 1);
+    rig.mvin(0x3000, spad(16), 5, 7, 14);
+    rig.preload(spad(16), 5, 7, acc(0), 5, 3);
+    rig.compute(true, spad(0), 7, 3);
+    rig.mvout(0x4000, acc(0, false, true), 5, 3);
+
+    /* A read as 16 columns (junk past column 7): weight rows 7..15 must be 0. */
+    rig.preload(spad(16), 5, 7, acc(200), 5, 3);
+    rig.compute(true, spad(0), 16, 3);
+    rig.mvout(0x5000, acc(200, false, true), 5, 3);
+    rig.run_clean();
+
+    CHECK(load(rig.host, 0x4000, 20, 3, 5, 4) == gemm(a, b));
+    CHECK(load(rig.host, 0x5000, 20, 3, 5, 4) == gemm(a, b));
+}
+
+/* Unmodeled or malformed commands fault and are dropped; the rest still runs. */
+static void faults_do_not_stop_the_model()
+{
+    Rig rig;
+    const Matrix a = random_matrix(4, 16, 14, -128, 127);
+    store(rig.host, 0x1000, 16, a, 1);
+
+    rig.cmd(126, 0, 0, true, 5);                /* COUNTER: not modeled yet   */
+    rig.mvin(0x1000, spad(0), 16, 4);           /* before any CONFIG_LD       */
+    rig.cmd(8, 0, 0);                           /* LOOP_WS: not modeled yet   */
+    rig.cmd(2, 0x1000, T(0, 16, 4), true, 5);   /* MVIN framed with xd=1      */
+    rig.config_ld(0, 16);
+    rig.config_st(16);
+    rig.mvin(0x1000, spad(0), 16, 4);
+    rig.mvout(0x8000, spad(0), 16, 4);
+    rig.host.run();
+
+    CHECK(rig.host.faults.size() == 4);
+    CHECK(rig.host.faults[0].command_id == 1);
+    CHECK(rig.host.faults[1].reason == std::string("MVIN before its CONFIG_LD"));
+    CHECK(rig.host.faults[3].reason == std::string("non-canonical xd/xs1/xs2/rd framing"));
+    CHECK(load(rig.host, 0x8000, 16, 4, 16, 1) == a);
+    CHECK(rig.device.quiescent());
+}
+
+int main()
+{
+    round_trip_and_timing();
+    multi_block_mvin();
+    accumulator_paths();
+    gemm_single_tile();
+    gemm_multi_k();
+    gemm_weight_reuse();
+    gemm_sub_dim();
+    faults_do_not_stop_the_model();
+    std::cout << "NPU_GEMMINI_PASS\n";
+    return 0;
+}
