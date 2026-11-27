@@ -54,7 +54,17 @@ args = parser.parse_args()
 
 def guest_script(binaries):
     m5 = "M5=$(command -v m5 || command -v gem5-bridge)"
-    lines = ["#!/bin/bash", m5]
+    # Linux >= 6.6 traps user-mode rdcycle (SIGILL) unless perf_user_access
+    # is 2 (legacy direct access); the tests time themselves with rdcycle.
+    # The script runs as user gem5, so sudo reads the image's default
+    # password (12345) from stdin instead of waiting on the console.
+    counters = [
+        "echo 2 > /proc/sys/kernel/perf_user_access 2>/dev/null || "
+        "echo 12345 | sudo -S -p '' "
+        "sh -c 'echo 2 > /proc/sys/kernel/perf_user_access'",
+        'echo "SOCM perf_user_access=$(cat /proc/sys/kernel/perf_user_access)"',
+    ]
+    lines = ["#!/bin/bash", m5] + counters
     for path in binaries:
         payload = base64.b64encode(path.read_bytes()).decode()
         lines += [

@@ -355,7 +355,6 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
             vaddr, size, 0, Request::funcRequestorId, 0, tc->contextId());
         const Fault fault =
             tc->getMMUPtr()->translateFunctional(translation, tc, mode);
-        const Addr paddr = translation->getPaddr();
         if (fault != NoFault) {
             warn("%s: DMA to unmapped address %#x", name(), vaddr);
             const uint64_t id = issued.id;
@@ -366,7 +365,7 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
                      curTick());
             return;
         }
-        pieces.push_back({paddr, off, size});
+        pieces.push_back({translation->getPaddr(), off, size});
         off += size;
     }
 
