@@ -100,9 +100,19 @@ GemminiRocc::init()
         fatal_if(!traceFile, "%s: cannot open trace file", name());
         tracer = std::make_unique<npu::ChromeTraceWriter>(
             traceFile, double(sim_clock::as_int::us));
-        device.set_trace(tracer.get());
+        traceSinks.add(tracer.get());
         registerExitCallback([this] { tracer->finish(); });
     }
+    if (!params().togsim_trace_file.empty()) {
+        togsimFile.open(simout.resolve(params().togsim_trace_file));
+        fatal_if(!togsimFile, "%s: cannot open TOGSim trace file", name());
+        togsimTracer = std::make_unique<npu::TogsimTraceWriter>(
+            togsimFile, clockPeriod());
+        traceSinks.add(togsimTracer.get());
+        registerExitCallback([this] { togsimFile.flush(); });
+    }
+    if (!traceSinks.empty())
+        device.set_trace(&traceSinks);
 }
 
 /* ---- RoCC side ---------------------------------------------------------- */

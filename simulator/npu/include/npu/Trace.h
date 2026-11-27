@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "npu/MemoryPort.h"
 #include "npu/Time.h"
@@ -68,6 +69,28 @@ public:
 
 protected:
     ~TraceSink() = default;
+};
+
+/* Forwards every event to several sinks (e.g. Perfetto and TOGSim). */
+class TraceFanout final : public TraceSink
+{
+public:
+    void add(TraceSink *sink) { sinks_.push_back(sink); }
+    bool empty() const noexcept { return sinks_.empty(); }
+
+    void command(const CommandEvent &event) override
+    {
+        for (TraceSink *sink : sinks_)
+            sink->command(event);
+    }
+    void memory(const MemoryEvent &event) override
+    {
+        for (TraceSink *sink : sinks_)
+            sink->memory(event);
+    }
+
+private:
+    std::vector<TraceSink *> sinks_;
 };
 
 } /* namespace socmulator::npu */

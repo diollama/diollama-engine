@@ -32,6 +32,7 @@
 #include "dev/dma_device.hh"
 #include "npu/ChromeTrace.h"
 #include "npu/Device.h"
+#include "npu/TogsimTrace.h"
 #include "npu/gemmini/GemminiDevice.h"
 #include "params/GemminiRocc.hh"
 #include "sim/clocked_object.hh"
@@ -84,7 +85,10 @@ class GemminiRocc : public ClockedObject,
     std::vector<std::pair<ThreadContext *, Tick>> fenced;   /* hart, since */
 
     std::ofstream traceFile;
+    std::ofstream togsimFile;
     std::unique_ptr<socmulator::npu::ChromeTraceWriter> tracer;
+    std::unique_ptr<socmulator::npu::TogsimTraceWriter> togsimTracer;
+    socmulator::npu::TraceFanout traceSinks;
 
     std::set<Tick> wakeTicks;
     EventFunctionWrapper wakeEvent;

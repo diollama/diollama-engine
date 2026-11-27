@@ -9,6 +9,7 @@ add_library(socmulator_npu STATIC
     src/LocalMemory.cc
     src/MemoryPort.cc
     src/StandaloneHost.cc
+    src/TogsimTrace.cc
     src/gemmini/GemminiDevice.cc
     src/isa/Decoder.cc
 )

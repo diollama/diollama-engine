@@ -23,6 +23,9 @@ class GemminiRocc(ClockedObject):
     trace_file = Param.String(
         "", "Chrome/Perfetto trace JSON in the output dir ('' = off)"
     )
+    togsim_trace_file = Param.String(
+        "", "TOGSim-format instruction trace in the output dir ('' = off)"
+    )
     stop_on_fault = Param.Bool(
         True, "End the simulation on a model fault (run is invalid)"
     )

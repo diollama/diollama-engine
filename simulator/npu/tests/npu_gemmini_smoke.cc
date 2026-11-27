@@ -7,6 +7,7 @@
  */
 #include "npu/ChromeTrace.h"
 #include "npu/StandaloneHost.h"
+#include "npu/TogsimTrace.h"
 #include "npu/gemmini/GemminiDevice.h"
 
 #include <cstdlib>
@@ -662,6 +663,19 @@ static void trace_lifecycle_and_dma()
     CHECK(count(text, "\"ph\":\"X\"") == n_commands);
     CHECK(count(text, "\"ph\":\"b\"") == handled);
     CHECK(count(text, "\"ph\":\"e\"") == handled);
+
+    /* TOGSim lines: one INST_ISSUED and one INST_FINISHED per command. */
+    std::ostringstream log;
+    TogsimTraceWriter togsim(log, 100);
+    TraceFanout fanout;
+    fanout.add(&togsim);
+    for (const auto &e : rec.commands)
+        fanout.command(e);
+    const std::string lines = log.str();
+    CHECK(count(lines, "][INST_ISSUED][INST_ID=") == n_commands);
+    CHECK(count(lines, "][INST_FINISHED][INST_ID=") == n_commands);
+    CHECK(count(lines, "\n") == 2 * n_commands);
+    CHECK(lines.find("[Core 0][INST_ISSUED][INST_ID=3] MVIN\n") != std::string::npos);
 }
 
 int main()

@@ -22,6 +22,9 @@ parser.add_argument("--caches", action="store_true",
 parser.add_argument("--trace", default="",
                     help="write a Chrome/Perfetto trace JSON to this file "
                          "in the output directory")
+parser.add_argument("--togsim-trace", default="",
+                    help="write a TOGSim-format instruction trace to this "
+                         "file in the output directory")
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
@@ -35,7 +38,8 @@ system.mem_ranges = [AddrRange("2GiB")]
 cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU}
 system.cpu = cpu_class[args.cpu]()
 system.membus = SystemXBar()
-system.gemmini = GemminiRocc(trace_file=args.trace)
+system.gemmini = GemminiRocc(trace_file=args.trace,
+                             togsim_trace_file=args.togsim_trace)
 
 if args.caches:
     system.cpu.icache = Cache(size="32KiB", assoc=8, tag_latency=1,
