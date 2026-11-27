@@ -2,6 +2,11 @@
 """SoC breakdown of one SoCmulator gem5 run.
 
     analyze.py <gem5 outdir> [--trace trace.json] [--stats stats.txt] [--json]
+               [--block N]
+
+The window is the chosen stats dump, [finalTick - simTicks, finalTick]:
+the whole run in SE / bare metal, one test in an FS run that resets and
+dumps stats around each binary (--block 0 is the first test).
 
 Reads the Chrome/Perfetto trace written with --trace and gem5's stats.txt
 and reports, over the simulated time:
@@ -93,35 +98,79 @@ def load_trace(path):
 
 
 def load_stats(path):
-    stats = {}
+    """One dict per stats dump (a run with m5 dumpstats has several)."""
+    blocks, stats = [], None
     for line in Path(path).read_text().splitlines():
+        if "Begin Simulation Statistics" in line:
+            stats = {}
+            blocks.append(stats)
+            continue
         parts = line.split()
-        if len(parts) >= 2 and not line.startswith("-"):
+        if stats is not None and len(parts) >= 2 and not line.startswith("-"):
             try:
                 stats[parts[0]] = float(parts[1])
             except ValueError:
                 pass
-    return stats
+    if not blocks:                                   # no dump header: one block
+        stats = {}
+        for line in Path(path).read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    stats[parts[0]] = float(parts[1])
+                except ValueError:
+                    pass
+        blocks.append(stats)
+    return blocks
 
 
-def analyze(trace_path, stats_path):
+def stat(stats, suffix):
+    """Value of the stat named @suffix under any root (system., board.)."""
+    for key, value in stats.items():
+        if key == suffix or key.endswith("." + suffix):
+            return value
+    return 0.0
+
+
+def busiest_core(stats):
+    """(cycles, ipc) of the core with the most cycles (FS has a boot core)."""
+    cores = [(v, k) for k, v in stats.items() if k.endswith(".numCycles")]
+    if not cores:
+        return 0.0, 0.0
+    cycles, key = max(cores)
+    return cycles, stats.get(key[: -len("numCycles")] + "ipc", 0.0)
+
+
+def analyze(trace_path, stats_path, block=-1):
     units, loops, waits, dma = load_trace(trace_path)
-    stats = load_stats(stats_path)
-    freq = stats.get("simFreq", 0.0)                 # ticks per second
-    sim_us = stats.get("simTicks", 0.0) / freq * 1e6 if freq else 0.0
-    window = [[0.0, sim_us]]
+    stats = load_stats(stats_path)[block]
+    freq = stat(stats, "simFreq")                    # ticks per second
+    to_us = 1e6 / freq if freq else 0.0
+    end_us = stat(stats, "finalTick") * to_us        # dumps cover
+    sim_us = stat(stats, "simTicks") * to_us         # [final - sim, final]
+    start_us = end_us - sim_us
+    window = [[start_us, end_us]]
+
+    def inside(span):
+        return span[0] < end_us and span[1] > start_us
+
+    units = {n: [(sp, a) for sp, a in sl if inside(sp)] for n, sl in units.items()}
+    loops = [sp for sp in loops if inside(sp)]
+    waits = [w for w in waits if inside(w[2])]
+    dma = [d for d in dma if inside((d[1], d[2]))]
 
     every = [span for name, slices in units.items() if name != "CONFIG"
              for span, _ in slices]
     every += [(start, end) for _, start, end, _ in dma]
-    active = (max(e for _, e in every) - min(s for s, _ in every)) if every else 0.0
+    active = (min(end_us, max(e for _, e in every)) -
+              max(start_us, min(s for s, _ in every))) if every else 0.0
 
     unit_report = {}
     npu_spans = []
     for name, slices in units.items():
         spans = [span for span, _ in slices]
         npu_spans += spans
-        busy = length(union(spans))
+        busy = length(intersect(union(spans), window))
         queue = [a.get("queue_wait_us", 0.0) for _, a in slices]
         unit_report[name] = {
             "commands": len(slices),
@@ -134,7 +183,7 @@ def analyze(trace_path, stats_path):
     npu_busy = intersect(union(npu_spans), window)
 
     parked = intersect(union([span for _, _, span in waits]), window)
-    core_running = intersect(window, complement(parked, sim_us))
+    core_running = complement(parked, start_us, end_us)
     both = length(intersect(core_running, npu_busy))
     npu_only = length(intersect(parked, npu_busy))
     time = {
@@ -147,40 +196,41 @@ def analyze(trace_path, stats_path):
     }
 
     wait_report = {}
-    for _, kind, (start, end) in waits:
+    for _, kind, span in waits:
         entry = wait_report.setdefault(kind, {"count": 0, "us": 0.0})
         entry["count"] += 1
-        entry["us"] += end - start
+        entry["us"] += length(intersect([list(span)], window))
 
     dma_report = {}
     for op in ("DMA_READ", "DMA_WRITE"):
         reqs = [(s, e, b) for name, s, e, b in dma if name == op]
         total = sum(b for _, _, b in reqs)
         lat = [e - s for s, e, _ in reqs]
-        active = length(union([(s, e) for s, e, _ in reqs]))
+        busy = length(union([(s, e) for s, e, _ in reqs]))
         dma_report[op] = {
             "requests": len(reqs),
             "bytes": total,
             "bandwidth_gbps_over_sim": total / sim_us / 1e3 if sim_us else 0.0,
-            "bandwidth_gbps_while_active": total / active / 1e3 if active else 0.0,
+            "bandwidth_gbps_while_active": total / busy / 1e3 if busy else 0.0,
             "mean_latency_ns": 1e3 * sum(lat) / len(lat) if lat else 0.0,
             "p95_latency_ns": 1e3 * percentile(lat, 95),
         }
 
+    cycles, ipc = busiest_core(stats)
     core = {
-        "cycles": stats.get("system.cpu.numCycles", 0.0),
-        "ipc": stats.get("system.cpu.ipc", 0.0),
-        "gemmini_commands": stats.get("system.gemmini.commands", 0.0),
+        "cycles": cycles,
+        "ipc": ipc,
+        "gemmini_commands": stat(stats, "gemmini.commands"),
         "loops": len(loops),
-        "model_faults": stats.get("system.gemmini.modelFaults", 0.0),
+        "model_faults": stat(stats, "gemmini.modelFaults"),
     }
     return {"core": core, "time": time, "units": unit_report,
             "dma": dma_report, "waits": wait_report}
 
 
-def complement(intervals, end):
-    """[0, end) minus a disjoint sorted interval list."""
-    out, cursor = [], 0.0
+def complement(intervals, start, end):
+    """[start, end) minus a disjoint sorted interval list."""
+    out, cursor = [], start
     for s, e in intervals:
         if s > cursor:
             out.append([cursor, s])
@@ -244,9 +294,11 @@ def main(argv):
     p.add_argument("--trace", default="trace.json")
     p.add_argument("--stats", default="stats.txt")
     p.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
+    p.add_argument("--block", type=int, default=-1,
+                   help="stats dump to analyze (FS runs dump one per test; default last)")
     args = p.parse_args(argv)
 
-    report = analyze(args.outdir / args.trace, args.outdir / args.stats)
+    report = analyze(args.outdir / args.trace, args.outdir / args.stats, args.block)
     print(json.dumps(report, indent=2) if args.json else markdown(report), end="")
     return 0
 
