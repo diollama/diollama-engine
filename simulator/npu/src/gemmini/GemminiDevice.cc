@@ -431,7 +431,7 @@ void GemminiDevice::feed()
             });
             if (ld != generated_.end()) {
                 const auto e = make_entry(*ld);
-                bool future_store_config = false;
+                std::optional<isa::ConfigStFields> future_store_config;
                 const bool hazard = std::any_of(grant, ld, [&](const Queued &older) {
                     // LoopConv.scala:1243-1267: the next context's LD
                     // producer is independent of the store producer. A
@@ -441,13 +441,25 @@ void GemminiDevice::feed()
                     if (older.funct == Funct::Config) {
                         if (isa::decode_config_kind(older.command.rs1) != ConfigKind::Store)
                             return true;
-                        future_store_config = true;
+                        future_store_config = isa::decode_config_st(older.command.rs1,
+                                                                    older.command.rs2);
                         return false;
                     }
                     auto o = make_entry(older);
                     if (future_store_config && older.funct == Funct::Mvout) {
-                        o.opa.start = 0;
-                        o.opa.end = o.opa.acc ? mem_.acc_rows() : mem_.spad_rows();
+                        // ReservationStation.scala:237-249: a pooled store
+                        // reads from its base through the end of its ACC
+                        // bank, not through the other loop context's bank.
+                        const auto &st = *future_store_config;
+                        const auto bank_rows = mem_.acc_rows() / config_.acc_banks;
+                        const auto end = (o.opa.start / bank_rows + 1) * bank_rows;
+                        if (o.opa.acc && st.pool_stride &&
+                            o.opa.start + st.orows * st.ocols <= end) {
+                            o.opa.end = end;
+                        } else {
+                            o.opa.start = 0;
+                            o.opa.end = o.opa.acc ? mem_.acc_rows() : mem_.spad_rows();
+                        }
                         o.opa.valid = true;
                     }
                     return conflicts(e, o);
