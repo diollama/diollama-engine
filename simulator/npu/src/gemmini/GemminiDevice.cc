@@ -63,6 +63,15 @@ uint32_t log2_up(uint64_t n)
     return bits;
 }
 
+/* RTL keeps block_stride_bits = min(16, max(log2Up ACC rows, log2Up SPAD
+ * rows)) bits of CONFIG_LD's block stride (GemminiConfigs.scala:166). */
+uint16_t narrow_block_stride(uint16_t stride, const LocalMemory &mem)
+{
+    const uint32_t bits = std::min<uint32_t>(
+        16, std::max(log2_up(mem.acc_rows()), log2_up(mem.spad_rows())));
+    return uint16_t(stride & ((1u << bits) - 1));
+}
+
 const char *decode_reason(DecodeStatus status)
 {
     switch (status) {
@@ -93,92 +102,307 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
 {
     if (config.architecture() != Architecture::Gemmini)
         throw std::invalid_argument("GemminiDevice needs a Gemmini configuration");
-    if (timing.command_queue_depth == 0 || timing.dma_requests_in_flight == 0)
+    if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
+        timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0)
         throw std::invalid_argument("GemminiTiming queue sizes must be positive");
 }
 
 /* ---- Device hooks -------------------------------------------------------- */
 
+/*
+ * A command enters the RS queue of its unit, or Stalls when that queue is
+ * full. FLUSH has no unit (no TLB is modeled) and retires at once.
+ */
 Accept GemminiDevice::accept(const RawCommand &command)
 {
-    if (queue_.size() >= timing_.command_queue_depth)
-        return Accept::Stall;
-
     const auto decoded = isa::decode_command(command, Architecture::Gemmini);
     if (decoded.status != DecodeStatus::Ok) {
         raise_fault(command.command_id, decode_reason(decoded.status));
         return Accept::Accepted;           /* dropped: no hardware reaction modeled */
     }
 
-    queue_.push_back({command, decoded.funct});
-    trace_command(queue_.back(), Stage::Accepted);
-    if (phase_ == Phase::Idle) {
-        phase_ = Phase::Start;
-        event_ = edge_after_cycles(0);
+    const Queued q{command, decoded.funct};
+    if (q.funct == Funct::Flush) {
+        trace_command(q, Stage::Accepted);
+        trace_command(q, Stage::Issued);
+        trace_command(q, Stage::Retired);
+        return Accept::Accepted;
     }
+
+    Entry e = make_entry(q);
+    const auto used = std::count_if(rs_.begin(), rs_.end(),
+                                    [&](const Entry &o) { return o.queue == e.queue; });
+    if (uint32_t(used) >= capacity(e.queue))
+        return Accept::Stall;
+
+    /* Later operand ranges see this CONFIG's strides (RTL: config regs). */
+    if (q.funct == Funct::Config) {
+        switch (isa::decode_config_kind(command.rs1)) {
+        case ConfigKind::Execute: {
+            const auto f = isa::decode_config_ex(command.rs1, command.rs2);
+            alloc_a_stride_ = f.a_stride;
+            alloc_c_stride_ = f.c_stride;
+            break;
+        }
+        case ConfigKind::Load: {
+            const auto f = isa::decode_config_ld(command.rs1, command.rs2);
+            if (f.state_id <= 2)
+                alloc_block_stride_[f.state_id] = narrow_block_stride(f.block_stride, mem_);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    e.seq = next_seq_++;
+    rs_.push_back(e);
+    trace_command(q, Stage::Accepted);
+    try_issue();
     return Accept::Accepted;
 }
 
+/* Earliest Start/Finish of any unit; units waiting on DMA have none. */
 std::optional<Tick> GemminiDevice::next_event() const
 {
-    if (phase_ == Phase::Start || phase_ == Phase::Finish)
-        return event_;
-    return std::nullopt;                   /* Idle, or waiting for DMA */
+    std::optional<Tick> next;
+    for (const Unit &u : units_)
+        if (u.phase == Phase::Start || u.phase == Phase::Finish)
+            if (!next || u.event < *next)
+                next = u.event;
+    return next;
 }
 
+/* Run one unit's event; equal ticks go LD, EX, ST (a fixed order). */
 void GemminiDevice::process_event()
 {
-    if (phase_ == Phase::Start)
-        start_front();
+    Unit *next = nullptr;
+    for (Unit &u : units_)
+        if ((u.phase == Phase::Start || u.phase == Phase::Finish) &&
+            (!next || u.event < next->event))
+            next = &u;
+
+    if (next->phase == Phase::Start)
+        start_unit(*next);
     else
-        finish_front();
+        finish_unit(*next);
 }
 
-/* Drain every DMA response; when the last one is in, finish the command. */
+/*
+ * Route each DMA response to the unit that issued it. Then every unit
+ * waiting on memory submits what the port now accepts, and a unit whose
+ * last response is in moves on to Finish.
+ */
 void GemminiDevice::memory_responded()
 {
     while (auto response = memory_port().poll_response()) {
-        const auto it = current_.in_flight.find(response->id);
-        if (it == current_.in_flight.end())
+        active_ = nullptr;
+        for (Unit &u : units_)
+            if (u.busy && u.cur.in_flight.count(response->id))
+                active_ = &u;
+        if (!active_)
             throw std::logic_error("GemminiDevice: response for unknown request");
 
+        const auto it = cur().in_flight.find(response->id);
         const Chunk chunk = it->second;
-        current_.in_flight.erase(it);
-        --current_.remaining;
-        trace(MemoryEvent{0, response->id, queue_.front().command.command_id,
-                          current_.op, chunk.address, chunk.size, true});
+        cur().in_flight.erase(it);
+        --cur().remaining;
+        trace(MemoryEvent{0, response->id, front().command.command_id,
+                          cur().op, chunk.address, chunk.size, true});
 
         if (response->status != MemoryStatus::Ok) {
-            if (!current_.faulted)
+            if (!cur().faulted)
                 fault("DMA request failed");
             continue;
         }
-        if (current_.op == MemoryOp::Read)
+        if (cur().op == MemoryOp::Read)
             std::copy(response->data.begin(), response->data.end(),
-                      current_.rows[chunk.row].begin() + chunk.offset);
+                      cur().rows[chunk.row].begin() + chunk.offset);
     }
 
-    submit_chunks();
-    if (current_.remaining > 0)
-        return;
+    for (Unit &u : units_) {
+        if (u.phase != Phase::Memory)
+            continue;
+        active_ = &u;
+        submit_chunks();
+        if (cur().remaining > 0)
+            continue;
+        if (!cur().faulted && cur().op == MemoryOp::Read)
+            apply_mvin();
+        schedule_finish(0);
+    }
+}
 
-    if (!current_.faulted && current_.op == MemoryOp::Read)
-        apply_mvin();
-    schedule_finish(0);
+/* ---- reservation station --------------------------------------------------- */
+
+uint32_t GemminiDevice::capacity(Queue queue) const
+{
+    switch (queue) {
+    case Queue::Load:    return timing_.rs_entries_load;
+    case Queue::Execute: return timing_.rs_entries_execute;
+    case Queue::Store:   return timing_.rs_entries_store;
+    }
+    return 0;
+}
+
+/*
+ * Queue and local-memory operand ranges of a command (RTL
+ * ReservationStation.scala: op1 / op2 / dst, then opa / opb):
+ *
+ *   MVINx    opa = dst rows: (blocks - 1) * block_stride + rows
+ *   MVOUT    opa = source rows
+ *   PRELOAD  opa = C rows * c_stride (dst), opb = B rows
+ *   COMPUTE  opa = A rows * a_stride,       opb = D rows
+ *   CONFIG   no operand; queue by kind (EX, LD, ST/NORM)
+ *
+ * A garbage operand has no range and never conflicts.
+ */
+GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
+{
+    Entry e{0, q, Queue::Execute, {}, {}, false, false, false};
+    const RawCommand &c = q.command;
+
+    auto range = [&](uint64_t reg, uint64_t rows) {
+        const auto m = isa::decode_matrix_operand(reg, layout_);
+        Range r;
+        r.valid = !m.address.garbage && rows > 0;
+        r.acc   = m.address.is_acc;
+        r.start = m.address.row;
+        r.end   = m.address.row + rows;
+        return r;
+    };
+    auto operand = [&](uint64_t reg) { return isa::decode_matrix_operand(reg, layout_); };
+
+    switch (q.funct) {
+    case Funct::Mvin:
+    case Funct::Mvin2:
+    case Funct::Mvin3: {
+        const uint32_t id     = q.funct == Funct::Mvin ? 0 : q.funct == Funct::Mvin2 ? 1 : 2;
+        const auto     m      = operand(c.rs2);
+        const uint64_t blocks = blocks_for(m.cols, config_.dim);
+        e.queue      = Queue::Load;
+        e.opa        = range(c.rs2, (blocks ? blocks - 1 : 0) * alloc_block_stride_[id] + m.rows);
+        e.opa_is_dst = true;
+        break;
+    }
+    case Funct::Mvout:
+        e.queue = Queue::Store;
+        e.opa   = range(c.rs2, operand(c.rs2).rows);
+        break;
+    case Funct::Preload:
+        e.opa        = range(c.rs2, uint64_t(operand(c.rs2).rows) * alloc_c_stride_);
+        e.opb        = range(c.rs1, operand(c.rs1).rows);
+        e.opa_is_dst = true;
+        break;
+    case Funct::ComputePreloaded:
+    case Funct::ComputeAccumulate:
+        e.opa = range(c.rs1, uint64_t(operand(c.rs1).rows) * alloc_a_stride_);
+        e.opb = range(c.rs2, operand(c.rs2).rows);
+        break;
+    case Funct::Config:
+        switch (isa::decode_config_kind(c.rs1)) {
+        case ConfigKind::Execute: e.queue = Queue::Execute; break;
+        case ConfigKind::Load:    e.queue = Queue::Load;    break;
+        default:                  e.queue = Queue::Store;   break;
+        }
+        break;
+    default:
+        break;                             /* faulted when started */
+    }
+    return e;
+}
+
+/*
+ * Must @newer wait for @older (older in program order, not completed)?
+ * Same queue: no; issue order alone serializes it. Across queues the RTL
+ * hazards (RAW / WAR / WAW on local rows):
+ *
+ *   newer LD  vs EX: dst overlaps EX opa or opb    vs ST: dst overlaps ST src
+ *   newer EX  vs LD: opa or opb overlaps LD dst    vs ST: EX dst overlaps ST src
+ *   newer ST  vs LD: src overlaps LD dst           vs EX: src overlaps EX dst
+ */
+bool GemminiDevice::conflicts(const Entry &newer, const Entry &older) const
+{
+    if (timing_.serial)
+        return true;
+    if (newer.queue == older.queue)
+        return false;
+
+    switch (newer.queue) {
+    case Queue::Load:
+        return older.queue == Queue::Execute
+                   ? newer.opa.overlaps(older.opa) || newer.opa.overlaps(older.opb)
+                   : newer.opa.overlaps(older.opa);
+    case Queue::Execute:
+        return older.queue == Queue::Load
+                   ? newer.opa.overlaps(older.opa) || newer.opb.overlaps(older.opa)
+                   : newer.opa_is_dst && newer.opa.overlaps(older.opa);
+    case Queue::Store:
+        return older.queue == Queue::Load
+                   ? newer.opa.overlaps(older.opa)
+                   : older.opa_is_dst && newer.opa.overlaps(older.opa);
+    }
+    return false;
+}
+
+/* Give each idle unit the oldest unissued command of its queue, if free of hazards. */
+void GemminiDevice::try_issue()
+{
+    for (Queue queue : {Queue::Load, Queue::Execute, Queue::Store}) {
+        Unit &unit = units_[int(queue)];
+        if (unit.busy)
+            continue;
+
+        for (auto it = rs_.begin(); it != rs_.end(); ++it) {
+            if (it->queue != queue || it->issued)
+                continue;
+            const bool blocked = std::any_of(rs_.begin(), it,
+                                             [&](const Entry &o) { return conflicts(*it, o); });
+            if (!blocked) {
+                it->issued = true;
+                unit.busy  = true;
+                unit.seq   = it->seq;
+                unit.q     = it->q;
+                unit.phase = Phase::Start;
+                unit.event = edge_after_cycles(0);
+            }
+            break;                         /* only the oldest may issue */
+        }
+    }
+}
+
+GemminiDevice::Entry *GemminiDevice::find(uint64_t seq)
+{
+    for (Entry &e : rs_)
+        if (e.seq == seq)
+            return &e;
+    throw std::logic_error("GemminiDevice: unknown RS entry");
+}
+
+/* Retire an entry: its hazards clear and its RS slot frees. */
+void GemminiDevice::complete(uint64_t seq)
+{
+    const auto it = std::find_if(rs_.begin(), rs_.end(),
+                                 [&](const Entry &e) { return e.seq == seq; });
+    if (it == rs_.end())
+        throw std::logic_error("GemminiDevice: unknown RS entry");
+    trace_command(it->q, Stage::Retired, it->faulted);
+    rs_.erase(it);
+    unstall();
 }
 
 /* ---- command lifecycle ----------------------------------------------------- */
 
 void GemminiDevice::schedule_finish(uint64_t cycles)
 {
-    phase_ = Phase::Finish;
-    event_ = edge_after_cycles(cycles);
+    active_->phase = Phase::Finish;
+    active_->event = edge_after_cycles(cycles);
 }
 
 void GemminiDevice::fault(const char *reason)
 {
-    current_.faulted = true;
-    raise_fault(queue_.front().command.command_id, reason);
+    cur().faulted = true;
+    raise_fault(front().command.command_id, reason);
 }
 
 /* Fault while starting a command: it retires at once with no effect. */
@@ -188,10 +412,11 @@ void GemminiDevice::reject(const char *reason)
     schedule_finish(0);
 }
 
-void GemminiDevice::start_front()
+void GemminiDevice::start_unit(Unit &unit)
 {
-    current_ = Current{};
-    const Queued &q = queue_.front();
+    active_  = &unit;
+    unit.cur = Current{};
+    const Queued &q = unit.q;
     trace_command(q, Stage::Issued);
 
     switch (q.funct) {
@@ -216,27 +441,31 @@ void GemminiDevice::start_front()
                         uint64_t(timing_.compute_cycles_per_row) * a.rows);
         return;
     }
-    case Funct::Flush:
-        schedule_finish(0);
-        return;
     default:
         reject("command not modeled yet");
         return;
     }
 }
 
-void GemminiDevice::trace_command(const Queued &q, Stage stage) const
+void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted) const
 {
     const TraceId id = trace_id(q.funct);
     trace(CommandEvent{0, q.command.command_id, q.command.hart_id, id.name,
-                       id.unit, stage, stage == Stage::Retired && current_.faulted});
+                       id.unit, stage, faulted});
 }
 
-void GemminiDevice::finish_front()
+/*
+ * Apply the command's effect, free the unit, retire. A PRELOAD stays in
+ * the RS until the COMPUTE that consumes it finishes (outside serial
+ * mode), because a MVOUT of C depends on the PRELOAD entry.
+ */
+void GemminiDevice::finish_unit(Unit &unit)
 {
-    const Queued q = queue_.front();
+    active_ = &unit;
+    const Queued   q   = unit.q;
+    const uint64_t seq = unit.seq;
 
-    if (!current_.faulted) {
+    if (!cur().faulted) {
         switch (q.funct) {
         case Funct::Config:            do_config(q.command);         break;
         case Funct::Preload:           do_preload(q.command);        break;
@@ -245,17 +474,24 @@ void GemminiDevice::finish_front()
         default:                       break;   /* effect already applied */
         }
     }
+    find(seq)->faulted = cur().faulted;
+    unit = Unit{};
+    active_ = nullptr;
 
-    trace_command(q, Stage::Retired);
-    queue_.pop_front();
-    unstall();
-
-    if (queue_.empty()) {
-        phase_ = Phase::Idle;
-        return;
+    const bool compute = q.funct == Funct::ComputePreloaded ||
+                         q.funct == Funct::ComputeAccumulate;
+    if (q.funct == Funct::Preload && !timing_.serial) {
+        if (pending_preload_)
+            complete(*pending_preload_);
+        pending_preload_ = seq;
+    } else {
+        if (compute && pending_preload_) {
+            complete(*pending_preload_);
+            pending_preload_.reset();
+        }
+        complete(seq);
     }
-    phase_ = Phase::Start;
-    event_ = edge_after_cycles(0);
+    try_issue();
 }
 
 /* ---- helpers ------------------------------------------------------------------ */
@@ -277,30 +513,30 @@ uint32_t GemminiDevice::max_blocks(uint32_t elem_bits) const
 }
 
 /*
- * plan_transfer - split current_.rows into DMA requests.
+ * plan_transfer - split cur().rows into DMA requests.
  * Row r lives at @base + r * @stride; each request is at most dma_max_bytes.
  */
 bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride)
 {
-    current_.op = op;
-    for (uint32_t r = 0; r < current_.rows.size(); ++r) {
-        const auto bytes = uint32_t(current_.rows[r].size());
+    cur().op = op;
+    for (uint32_t r = 0; r < cur().rows.size(); ++r) {
+        const auto bytes = uint32_t(cur().rows[r].size());
 
         /* The whole row, last byte included, must sit below 2^64. */
         uint64_t row_base;
         if (__builtin_mul_overflow(uint64_t(r), stride, &row_base) ||
             __builtin_add_overflow(row_base, base, &row_base) ||
             bytes - 1 > UINT64_MAX - row_base) {
-            current_.to_submit.clear();
+            cur().to_submit.clear();
             return false;
         }
 
         for (uint32_t off = 0; off < bytes; off += config_.dma_max_bytes) {
             const uint32_t size = std::min(config_.dma_max_bytes, bytes - off);
-            current_.to_submit.push_back({row_base + off, r, off, size});
+            cur().to_submit.push_back({row_base + off, r, off, size});
         }
     }
-    current_.remaining = current_.to_submit.size();
+    cur().remaining = cur().to_submit.size();
     submit_chunks();
     return true;
 }
@@ -308,23 +544,23 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride)
 /* Submit as many planned requests as the MemoryPort accepts right now. */
 void GemminiDevice::submit_chunks()
 {
-    while (!current_.to_submit.empty()) {
-        const Chunk &c = current_.to_submit.front();
+    while (!cur().to_submit.empty()) {
+        const Chunk &c = cur().to_submit.front();
 
-        MemoryRequest request{current_.op, c.address, c.size, {}};
-        request.command_id = queue_.front().command.command_id;
-        request.hart_id    = queue_.front().command.hart_id;
-        if (current_.op == MemoryOp::Write) {
-            const auto &row = current_.rows[c.row];
+        MemoryRequest request{cur().op, c.address, c.size, {}};
+        request.command_id = front().command.command_id;
+        request.hart_id    = front().command.hart_id;
+        if (cur().op == MemoryOp::Write) {
+            const auto &row = cur().rows[c.row];
             request.data.assign(row.begin() + c.offset, row.begin() + c.offset + c.size);
         }
 
         const auto id = memory_port().try_submit(request);
         if (!id)
             return;                            /* port full: resume on a response */
-        current_.in_flight.emplace(*id, c);
-        trace(MemoryEvent{0, *id, request.command_id, current_.op, c.address, c.size, false});
-        current_.to_submit.pop_front();
+        cur().in_flight.emplace(*id, c);
+        trace(MemoryEvent{0, *id, request.command_id, cur().op, c.address, c.size, false});
+        cur().to_submit.pop_front();
     }
 }
 
@@ -359,10 +595,10 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
     if (dst.address.row + uint64_t(blocks - 1) * ld.block_stride + dst.rows > available)
         return reject("MVIN past the end of local memory");
 
-    current_.dst          = dst;
-    current_.elem_bits    = elem_bits;
-    current_.block_stride = ld.block_stride;
-    current_.rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
+    cur().dst          = dst;
+    cur().elem_bits    = elem_bits;
+    cur().block_stride = ld.block_stride;
+    cur().rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
 
     if (cmd.rs1 == 0) {                        /* zero-fill: no memory access */
         apply_mvin();
@@ -371,22 +607,22 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
 
     if (!plan_transfer(MemoryOp::Read, cmd.rs1, ld.stride))
         return reject("MVIN DRAM range wraps past 2^64");
-    phase_ = Phase::Memory;
+    active_->phase = Phase::Memory;
 }
 
 /* Write the staged MVIN rows into SPAD/ACC, block by block. */
 void GemminiDevice::apply_mvin()
 {
-    const MatrixOperand &dst  = current_.dst;
+    const MatrixOperand &dst  = cur().dst;
     const uint32_t       dim  = config_.dim;
     std::vector<int64_t> elems(dst.cols);
 
     for (uint32_t r = 0; r < dst.rows; ++r) {
-        unpack_elements(current_.rows[r].data(), elems.data(), dst.cols, current_.elem_bits);
+        unpack_elements(cur().rows[r].data(), elems.data(), dst.cols, cur().elem_bits);
 
         for (uint32_t b = 0; b * dim < dst.cols; ++b) {
             const uint32_t count = std::min(dim, uint32_t(dst.cols) - b * dim);
-            const uint64_t row   = dst.address.row + uint64_t(b) * current_.block_stride + r;
+            const uint64_t row   = dst.address.row + uint64_t(b) * cur().block_stride + r;
             const int64_t *src   = elems.data() + b * dim;
 
             if (dst.address.is_acc)
@@ -432,7 +668,7 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
     const uint32_t elem_bits = full ? config_.accumulator_bits : config_.input_bits;
     std::vector<int64_t> values(config_.dim);
 
-    current_.rows.assign(src.rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits), 0));
+    cur().rows.assign(src.rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits), 0));
     for (uint32_t r = 0; r < src.rows; ++r) {
         const uint64_t row = src.address.row + r;
 
@@ -449,12 +685,12 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
                     v = saturate_signed(v, config_.input_bits);
                 }
         }
-        pack_elements(current_.rows[r].data(), values.data(), src.cols, elem_bits);
+        pack_elements(cur().rows[r].data(), values.data(), src.cols, elem_bits);
     }
 
     if (!plan_transfer(MemoryOp::Write, cmd.rs1, store_.stride))
         return reject("MVOUT DRAM range wraps past 2^64");
-    phase_ = Phase::Memory;
+    active_->phase = Phase::Memory;
 }
 
 /* ---- CONFIG ----------------------------------------------------------------- */
@@ -481,12 +717,8 @@ void GemminiDevice::do_config(const RawCommand &cmd)
             return fault("MVIN scale other than 1.0 not modeled yet");
         if (f.pixel_repeats > 1)
             return fault("pixel repeats need first-layer support");
-        /* RTL keeps block_stride_bits = min(16, max(log2Up ACC rows,
-         * log2Up SPAD rows)) bits (GemminiConfigs.scala:166); 14 on D16. */
-        const uint32_t bits = std::min<uint32_t>(
-            16, std::max(log2_up(mem_.acc_rows()), log2_up(mem_.spad_rows())));
-        const auto block_stride = uint16_t(f.block_stride & ((1u << bits) - 1));
-        load_[f.state_id] = {true, f.shrink, block_stride, f.dram_stride_bytes};
+        load_[f.state_id] = {true, f.shrink, narrow_block_stride(f.block_stride, mem_),
+                             f.dram_stride_bytes};
         return;
     }
     case ConfigKind::Store: {

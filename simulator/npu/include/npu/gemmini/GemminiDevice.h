@@ -14,11 +14,23 @@
  * does not reproduce yet, raises a ModelFault and is dropped. The model
  * never invents a result for behavior it does not implement.
  *
- * Timing is deliberately simple and NOT calibrated: commands run one at a
- * time in program order; DMA goes through the MemoryPort at the host's
- * latency; CONFIG/PRELOAD/COMPUTE take the cycle counts in GemminiTiming.
- * The reservation station, LD/EX/ST overlap and bank conflicts come with
- * the timing model (SIM 2C). Functional results are already exact.
+ * Timing is an approximate (transaction-level) model, NOT calibrated:
+ *
+ *   RS        per-queue reservation station (LD / EX / ST entries); a
+ *             command waits for older commands of its own queue to issue
+ *             and for older, not yet completed commands of other queues
+ *             whose local-memory row ranges conflict (RTL
+ *             ReservationStation.scala rules)
+ *   units     one LoadController, ExecuteController and StoreController,
+ *             each running one command at a time, all three in parallel
+ *   PRELOAD   completes together with the COMPUTE that consumes it, so a
+ *             MVOUT of C waits for the result, as in the RTL
+ *
+ * DMA goes through the MemoryPort at the host's latency; CONFIG/PRELOAD/
+ * COMPUTE take the cycle counts in GemminiTiming. GemminiTiming::serial
+ * turns every older uncompleted command into a dependency, which gives
+ * the reference one-at-a-time order. Functional results do not depend on
+ * the mode.
  */
 #pragma once
 
@@ -44,12 +56,15 @@ namespace socmulator::npu::gemmini
 struct GemminiTiming
 {
     Clock    clock;                       /* NPU clock domain                  */
-    uint32_t command_queue_depth    = 0;  /* commands buffered before Stall    */
+    uint32_t rs_entries_load        = 0;  /* RS entries per queue; a full      */
+    uint32_t rs_entries_execute     = 0;  /*   queue makes try_accept Stall    */
+    uint32_t rs_entries_store       = 0;  /*   (RTL default 8 / 16 / 4)        */
     uint32_t dma_requests_in_flight = 0;  /* MemoryPort capacity               */
     uint32_t config_cycles          = 0;  /* CONFIG_* latency                  */
     uint32_t preload_cycles_per_row = 0;  /* PRELOAD, per weight row           */
     uint32_t compute_fixed_cycles   = 0;  /* COMPUTE pipeline fill/drain       */
     uint32_t compute_cycles_per_row = 0;  /* COMPUTE, per A row                */
+    bool     serial                 = false; /* one command at a time        */
 };
 
 class GemminiDevice final : public Device
@@ -66,7 +81,7 @@ private:
     std::optional<Tick> next_event() const override;
     void                process_event() override;
     void                memory_responded() override;
-    bool                work_pending() const override { return !queue_.empty(); }
+    bool                work_pending() const override { return !rs_.empty(); }
 
     /* ---- architectural state set by CONFIG ---------------------------- */
     struct LoadState                       /* one per MVIN, MVIN2, MVIN3   */
@@ -133,11 +148,61 @@ private:
         isa::Funct funct;
     };
 
+    /* ---- reservation station -------------------------------------------- */
+    enum class Queue : uint8_t { Load, Execute, Store };
+
+    struct Range                           /* local rows [start, end)      */
+    {
+        bool     valid = false;            /* false: garbage or no operand */
+        bool     acc   = false;            /* ACC rows, else SPAD rows     */
+        uint64_t start = 0;
+        uint64_t end   = 0;
+
+        bool overlaps(const Range &o) const noexcept
+        {
+            return valid && o.valid && acc == o.acc && start < o.end && o.start < end;
+        }
+    };
+
+    struct Entry
+    {
+        uint64_t seq;                      /* program order                */
+        Queued   q;
+        Queue    queue;
+        Range    opa;                      /* dst if opa_is_dst, else src  */
+        Range    opb;                      /* second source                */
+        bool     opa_is_dst = false;
+        bool     issued     = false;
+        bool     faulted    = false;
+    };
+
+    /* One controller: runs one issued command at a time. */
+    struct Unit
+    {
+        bool     busy  = false;
+        Phase    phase = Phase::Idle;
+        Tick     event = 0;                /* tick of Start or Finish      */
+        uint64_t seq   = 0;
+        Queued   q;
+        Current  cur;
+    };
+
     /* ---- execution ------------------------------------------------------ */
-    void start_front();
-    void finish_front();
-    void trace_command(const Queued &q, Stage stage) const;
+    Entry make_entry(const Queued &q);
+    bool  conflicts(const Entry &newer, const Entry &older) const;
+    void  try_issue();
+    void  complete(uint64_t seq);
+    Entry *find(uint64_t seq);
+    uint32_t capacity(Queue queue) const;
+
+    void start_unit(Unit &unit);
+    void finish_unit(Unit &unit);
+    void trace_command(const Queued &q, Stage stage, bool faulted = false) const;
     void schedule_finish(uint64_t cycles);
+
+    /* The unit whose command is being started, finished or fed by DMA. */
+    Current      &cur() noexcept { return active_->cur; }
+    const Queued &front() const noexcept { return active_->q; }
     void fault(const char *reason);
     void reject(const char *reason);
 
@@ -166,10 +231,17 @@ private:
     std::vector<int64_t>     weights_;         /* weights in the array */
     bool                     have_weights_ = false;
 
-    std::deque<Queued> queue_;
-    Phase              phase_ = Phase::Idle;
-    Tick               event_ = 0;             /* tick of Start or Finish */
-    Current            current_;
+    std::deque<Entry>       rs_;               /* accepted, not completed */
+    Unit                    units_[3];         /* indexed by Queue        */
+    Unit                   *active_ = nullptr;
+    uint64_t                next_seq_ = 1;
+    std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE  */
+
+    /* CONFIG values as seen at allocation, for operand ranges (the RTL
+     * reads its config registers the same way). */
+    uint16_t alloc_block_stride_[3] = {0, 0, 0};
+    uint16_t alloc_a_stride_        = 1;
+    uint16_t alloc_c_stride_        = 1;
 };
 
 } /* namespace socmulator::npu::gemmini */

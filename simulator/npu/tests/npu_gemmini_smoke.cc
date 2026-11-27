@@ -67,11 +67,14 @@ static NpuConfig gemmini_d16()
     return c;
 }
 
-static GemminiTiming timing(uint32_t dma_in_flight)
+static GemminiTiming timing(uint32_t dma_in_flight, bool serial = false)
 {
     GemminiTiming t;
     t.clock                  = Clock{1000};
-    t.command_queue_depth    = 4;
+    t.rs_entries_load        = 8;
+    t.rs_entries_execute     = 16;
+    t.rs_entries_store       = 4;
+    t.serial                 = serial;
     t.dma_requests_in_flight = dma_in_flight;
     t.config_cycles          = 1;
     t.preload_cycles_per_row = 1;
@@ -86,8 +89,9 @@ struct Rig
     GemminiDevice  device;
     uint64_t       next_id = 1;
 
-    explicit Rig(uint32_t dma_in_flight = 16, const NpuConfig &config = gemmini_d16())
-        : host(1 << 20, 100), device(host, config, timing(dma_in_flight))
+    explicit Rig(uint32_t dma_in_flight = 16, const NpuConfig &config = gemmini_d16(),
+                 bool serial = false)
+        : host(1 << 20, 100), device(host, config, timing(dma_in_flight, serial))
     {
         host.attach(device);
     }
@@ -208,25 +212,43 @@ static Matrix gemm(const Matrix &a, const Matrix &b)
 /* ---- tests ------------------------------------------------------------------- */
 
 /*
- * Serial timing with clock 1000 and memory latency 100:
+ * Clock 1000, memory latency 100.
+ *
+ * Serial (reference order):
  *   CONFIG_LD  0 -> 1000;  CONFIG_ST 1000 -> 2000
  *   MVIN       start 2000, reads back at 2100, finish edge(2100) = 3000
  *   MVOUT      start 3000, writes acked at 3100, finish edge(3100) = 4000
+ *
+ * Parallel (RS + units):
+ *   CONFIG_LD  LD unit 0 -> 1000;  CONFIG_ST  ST unit 0 -> 1000 (overlap)
+ *   MVIN       LD unit 1000 -> 2000
+ *   MVOUT      reads spad 0 = MVIN's dst (RAW): waits for MVIN to
+ *              complete, ST unit 2000 -> 3000
  */
 static void round_trip_and_timing()
 {
+    for (const bool serial : {true, false}) {
+        Rig rig(16, gemmini_d16(), serial);
+        const Matrix a = random_matrix(16, 16, 1, -128, 127);
+        store(rig.host, 0x1000, 16, a, 1);
+
+        rig.config_ld(0, 16);
+        rig.config_st(16);
+        rig.mvin(0x1000, spad(0), 16, 16);
+        rig.mvout(0x8000, spad(0), 16, 16);
+        rig.run_clean();
+
+        CHECK(load(rig.host, 0x8000, 16, 16, 16, 1) == a);
+        CHECK(rig.host.now() == (serial ? 4000 : 3000));
+    }
+
     Rig rig;
     const Matrix a = random_matrix(16, 16, 1, -128, 127);
     store(rig.host, 0x1000, 16, a, 1);
-
     rig.config_ld(0, 16);
     rig.config_st(16);
     rig.mvin(0x1000, spad(0), 16, 16);
-    rig.mvout(0x8000, spad(0), 16, 16);
     rig.run_clean();
-
-    CHECK(load(rig.host, 0x8000, 16, 16, 16, 1) == a);
-    CHECK(rig.host.now() == 4000);
 
     /* Partial MVOUT writes only 7 columns of 5 rows; other bytes untouched. */
     rig.host.write_bytes(0x9000, std::vector<uint8_t>(16 * 16, 0xee));
@@ -317,7 +339,29 @@ static void gemm_single_tile()
     rig.run_clean();
 
     CHECK(load(rig.host, 0x7000, 64, 16, 16, 4) == gemm(a, b));
-    CHECK(rig.host.accepts.size() == 8 && !rig.host.unstalls.empty());   /* queue of 4 */
+    CHECK(rig.host.accepts.size() == 8);
+}
+
+/*
+ * The store queue has 4 RS entries and an entry stays until its MVOUT is
+ * acked: CONFIG_ST plus 6 MVOUTs must Stall and later be unstalled, and
+ * every MVOUT still lands.
+ */
+static void store_queue_backpressure()
+{
+    Rig rig;
+    const Matrix a = random_matrix(16, 16, 41, -128, 127);
+    store(rig.host, 0x1000, 16, a, 1);
+    rig.config_ld(0, 16);
+    rig.config_st(16);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    for (uint64_t n = 0; n < 6; ++n)
+        rig.mvout(0x10000 + n * 0x1000, spad(0), 16, 16);
+    rig.run_clean();
+
+    CHECK(!rig.host.unstalls.empty());
+    for (uint64_t n = 0; n < 6; ++n)
+        CHECK(load(rig.host, 0x10000 + n * 0x1000, 16, 16, 16, 1) == a);
 }
 
 /*
@@ -678,6 +722,56 @@ static void trace_lifecycle_and_dma()
     CHECK(lines.find("[Core 0][INST_ISSUED][INST_ID=3] MVIN\n") != std::string::npos);
 }
 
+/*
+ * The same program in serial and parallel mode: identical DRAM bytes, the
+ * parallel run finishes sooner (an independent MVIN/MVOUT pair overlaps
+ * the GEMM), and the MVOUT of C retires only after the COMPUTE that
+ * writes C (PRELOAD completes with its COMPUTE).
+ */
+static void parallel_matches_serial()
+{
+    const Matrix a = random_matrix(16, 16, 51, -128, 127);
+    const Matrix b = random_matrix(16, 16, 52, -128, 127);
+    const Matrix e = random_matrix(16, 16, 53, -128, 127);
+    Tick end[2] = {0, 0};
+
+    for (const bool serial : {true, false}) {
+        Rig      rig(16, gemmini_d16(), serial);
+        Recorder rec;
+        rig.device.set_trace(&rec);
+        store(rig.host, 0x1000, 16, a, 1);
+        store(rig.host, 0x1100, 16, b, 1);
+        store(rig.host, 0x1200, 16, e, 1);
+
+        rig.config_ex();
+        rig.config_ld(0, 16);
+        rig.config_st(64);
+        rig.mvin(0x1000, spad(0), 16, 16);
+        rig.mvin(0x1100, spad(16), 16, 16);
+        rig.preload(spad(16), 16, 16, acc(0), 16, 16);
+        rig.compute(true, spad(0), 16, 16);                    /* id 7 */
+        rig.mvout(0x7000, acc(0, false, true), 16, 16);        /* id 8 */
+        rig.mvin(0x1200, spad(64), 16, 16);                    /* independent */
+        rig.config_st(16);
+        rig.mvout(0x9000, spad(64), 16, 16);
+        rig.run_clean();
+
+        CHECK(load(rig.host, 0x7000, 64, 16, 16, 4) == gemm(a, b));
+        CHECK(load(rig.host, 0x9000, 16, 16, 16, 1) == e);
+        end[serial ? 0 : 1] = rig.host.now();
+
+        Tick compute_done = 0, mvout_done = 0;
+        for (const auto &ev : rec.commands) {
+            if (ev.stage != Stage::Retired)
+                continue;
+            if (ev.command_id == 7) compute_done = ev.tick;
+            if (ev.command_id == 8) mvout_done = ev.tick;
+        }
+        CHECK(compute_done > 0 && mvout_done > compute_done);
+    }
+    CHECK(end[1] < end[0]);
+}
+
 int main()
 {
     round_trip_and_timing();
@@ -692,6 +786,8 @@ int main()
     dma_range_wrap_faults();
     block_stride_narrowed();
     acc_scale_rounds_half_even();
+    store_queue_backpressure();
+    parallel_matches_serial();
     compute_adds_partial_bias();
     trace_lifecycle_and_dma();
     std::cout << "NPU_GEMMINI_PASS\n";

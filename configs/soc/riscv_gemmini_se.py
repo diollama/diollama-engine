@@ -25,6 +25,8 @@ parser.add_argument("--trace", default="",
 parser.add_argument("--togsim-trace", default="",
                     help="write a TOGSim-format instruction trace to this "
                          "file in the output directory")
+parser.add_argument("--serial", action="store_true",
+                    help="Gemmini runs one command at a time (reference)")
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
@@ -39,7 +41,8 @@ cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU}
 system.cpu = cpu_class[args.cpu]()
 system.membus = SystemXBar()
 system.gemmini = GemminiRocc(trace_file=args.trace,
-                             togsim_trace_file=args.togsim_trace)
+                             togsim_trace_file=args.togsim_trace,
+                             serial=args.serial)
 
 if args.caches:
     system.cpu.icache = Cache(size="32KiB", assoc=8, tag_latency=1,

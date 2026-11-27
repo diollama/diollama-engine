@@ -14,7 +14,12 @@ class GemminiRocc(ClockedObject):
     system = Param.System(Parent.any, "System whose cores issue commands")
     dma = RequestPort("DMA port into the memory system")
 
-    command_queue_depth = Param.Unsigned(2, "Commands buffered before Stall")
+    rs_entries_load = Param.Unsigned(8, "RS entries, load queue (RTL 8)")
+    rs_entries_execute = Param.Unsigned(16, "RS entries, execute queue (RTL 16)")
+    rs_entries_store = Param.Unsigned(4, "RS entries, store queue (RTL 4)")
+    serial = Param.Bool(
+        False, "Run one command at a time (reference order)"
+    )
     dma_requests_in_flight = Param.Unsigned(16, "Outstanding DMA requests")
     config_cycles = Param.Unsigned(1, "CONFIG_* latency")
     preload_cycles_per_row = Param.Unsigned(1, "PRELOAD cycles per row")

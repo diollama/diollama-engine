@@ -46,7 +46,10 @@ timingFrom(const GemminiRoccParams &p, Tick period)
 {
     npu::gemmini::GemminiTiming t;
     t.clock                  = npu::Clock{period};
-    t.command_queue_depth    = p.command_queue_depth;
+    t.rs_entries_load        = p.rs_entries_load;
+    t.rs_entries_execute     = p.rs_entries_execute;
+    t.rs_entries_store       = p.rs_entries_store;
+    t.serial                 = p.serial;
     t.dma_requests_in_flight = p.dma_requests_in_flight;
     t.config_cycles          = p.config_cycles;
     t.preload_cycles_per_row = p.preload_cycles_per_row;
