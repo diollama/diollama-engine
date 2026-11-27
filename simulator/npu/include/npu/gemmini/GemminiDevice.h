@@ -62,9 +62,21 @@ struct GemminiTiming
     uint32_t rs_entries_store       = 0;  /*   (RTL default 8 / 16 / 4)        */
     uint32_t dma_requests_in_flight = 0;  /* MemoryPort capacity               */
     uint32_t config_cycles          = 0;  /* CONFIG_* latency                  */
-    uint32_t preload_cycles_per_row = 0;  /* PRELOAD, per weight row           */
-    uint32_t compute_fixed_cycles   = 0;  /* COMPUTE pipeline fill/drain       */
-    uint32_t compute_cycles_per_row = 0;  /* COMPUTE, per A row                */
+
+    /* LD / ST commands waiting for DMA at once (RTL nCmds =
+     * max_in_flight_mem_reqs / block_rows + 1: 2 on D16). They issue
+     * their requests one command at a time.                              */
+    uint32_t load_commands_in_flight  = 0;
+    uint32_t store_commands_in_flight = 0;
+
+    /* EX: a COMPUTE holds the mesh for max(A rows, B rows, ex_min_rows)
+     * cycles (RTL total_rows, floor 4) and its result lands
+     * ex_latency_cycles later; up to ex_in_flight operations overlap
+     * (RTL >= 5). PRELOAD is fused with the next COMPUTE.                */
+    uint32_t ex_in_flight             = 0;
+    uint32_t ex_min_rows              = 0;
+    uint32_t ex_latency_cycles        = 0;
+
     bool     serial                 = false; /* one command at a time        */
 };
 
@@ -197,12 +209,15 @@ private:
     };
 
     /* One controller: runs one issued command at a time. */
+    /* One in-flight command slot of a controller. */
     struct Unit
     {
-        bool     busy  = false;
-        Phase    phase = Phase::Idle;
-        Tick     event = 0;                /* tick of Start or Finish      */
-        uint64_t seq   = 0;
+        Queue    queue     = Queue::Load;
+        bool     busy      = false;
+        Phase    phase     = Phase::Idle;
+        Tick     event     = 0;            /* Start, Finish, or next DMA   */
+        bool     pace_wait = false;        /* Memory: next request at event */
+        uint64_t seq       = 0;
         Queued   q;
         Current  cur;
     };
@@ -218,6 +233,7 @@ private:
     Entry *find(uint64_t seq);
     uint32_t capacity(Queue queue) const;
 
+    bool issuing(Queue queue) const;
     void start_unit(Unit &unit);
     void finish_unit(Unit &unit);
     void trace_command(const Queued &q, Stage stage, bool faulted = false) const;
@@ -255,7 +271,10 @@ private:
     bool                     have_weights_ = false;
 
     std::deque<Entry>       rs_;               /* accepted, not completed */
-    Unit                    units_[3];         /* indexed by Queue        */
+    std::vector<Unit>       units_;            /* every slot, all queues  */
+    Tick                    port_free_[3] = {0, 0, 0}; /* EX mesh issue    */
+    Tick                    dma_free_[3]  = {0, 0, 0}; /* next DMA request */
+    uint64_t                ex_b_rows_    = 0; /* rows of the pending B   */
     Unit                   *active_ = nullptr;
     uint64_t                next_seq_ = 1;
     std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE  */

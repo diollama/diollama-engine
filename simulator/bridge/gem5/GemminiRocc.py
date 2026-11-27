@@ -22,9 +22,19 @@ class GemminiRocc(ClockedObject):
     )
     dma_requests_in_flight = Param.Unsigned(16, "Outstanding DMA requests")
     config_cycles = Param.Unsigned(1, "CONFIG_* latency")
-    preload_cycles_per_row = Param.Unsigned(1, "PRELOAD cycles per row")
-    compute_fixed_cycles = Param.Unsigned(4, "COMPUTE fill/drain cycles")
-    compute_cycles_per_row = Param.Unsigned(1, "COMPUTE cycles per A row")
+    load_commands_in_flight = Param.Unsigned(
+        2, "MVINs waiting for DMA at once (RTL nCmds on D16)"
+    )
+    store_commands_in_flight = Param.Unsigned(
+        2, "MVOUTs waiting for DMA at once (RTL nCmds on D16)"
+    )
+    ex_in_flight = Param.Unsigned(5, "Overlapping mesh operations (RTL >= 5)")
+    ex_min_rows = Param.Unsigned(4, "Mesh rows per COMPUTE floor (RTL 4)")
+    ex_latency_cycles = Param.Unsigned(
+        39,
+        "COMPUTE result latency; derived: 2*DIM + spad_read_delay 4 + "
+        "acc_latency 2 + mesh_output_delay 1, not measured",
+    )
     trace_file = Param.String(
         "", "Chrome/Perfetto trace JSON in the output dir ('' = off)"
     )

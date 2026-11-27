@@ -77,9 +77,11 @@ static GemminiTiming timing(uint32_t dma_in_flight, bool serial = false)
     t.serial                 = serial;
     t.dma_requests_in_flight = dma_in_flight;
     t.config_cycles          = 1;
-    t.preload_cycles_per_row = 1;
-    t.compute_fixed_cycles   = 4;
-    t.compute_cycles_per_row = 1;
+    t.load_commands_in_flight  = 2;
+    t.store_commands_in_flight = 2;
+    t.ex_in_flight             = 5;
+    t.ex_min_rows              = 4;
+    t.ex_latency_cycles        = 10;
     return t;
 }
 
@@ -212,18 +214,20 @@ static Matrix gemm(const Matrix &a, const Matrix &b)
 /* ---- tests ------------------------------------------------------------------- */
 
 /*
- * Clock 1000, memory latency 100.
+ * Clock 1000, memory latency 100, DMA beat 16 B: each 16-byte row is one
+ * request and the next request may go one cycle later.
  *
  * Serial (reference order):
  *   CONFIG_LD  0 -> 1000;  CONFIG_ST 1000 -> 2000
- *   MVIN       start 2000, reads back at 2100, finish edge(2100) = 3000
- *   MVOUT      start 3000, writes acked at 3100, finish edge(3100) = 4000
+ *   MVIN       16 requests at 2000 .. 17000, last read back 17100,
+ *              finish edge(17100) = 18000
+ *   MVOUT      16 requests at 18000 .. 33000, last ack 33100, finish 34000
  *
  * Parallel (RS + units):
- *   CONFIG_LD  LD unit 0 -> 1000;  CONFIG_ST  ST unit 0 -> 1000 (overlap)
- *   MVIN       LD unit 1000 -> 2000
+ *   CONFIG_LD  LD 0 -> 1000;  CONFIG_ST  ST 0 -> 1000 (overlap)
+ *   MVIN       requests 1000 .. 16000, last read back 16100, finish 17000
  *   MVOUT      reads spad 0 = MVIN's dst (RAW): waits for MVIN to
- *              complete, ST unit 2000 -> 3000
+ *              complete, requests 17000 .. 32000, finish 33000
  */
 static void round_trip_and_timing()
 {
@@ -239,7 +243,7 @@ static void round_trip_and_timing()
         rig.run_clean();
 
         CHECK(load(rig.host, 0x8000, 16, 16, 16, 1) == a);
-        CHECK(rig.host.now() == (serial ? 4000 : 3000));
+        CHECK(rig.host.now() == (serial ? 34000 : 33000));
     }
 
     Rig rig;
@@ -826,6 +830,45 @@ static void loop_ws_matches_oracle()
     }
 }
 
+/*
+ * EX timing (clock 1000, ex_latency 10, ex_min_rows 4), operands zero-filled:
+ *   parallel  back-to-back 16-row COMPUTEs retire 16 cycles apart (the mesh
+ *             is held 16 cycles, results pipeline); 2-row COMPUTEs hold
+ *             it the 4-row floor, so they retire 4 cycles apart
+ *   serial    16-row pairs retire PRELOAD 10 + 16 rows + latency 10 = 36
+ *             cycles apart
+ */
+static void ex_pipeline_timing()
+{
+    for (const bool serial : {true, false}) {
+        Rig      rig(16, gemmini_d16(), serial);
+        Recorder rec;
+        rig.device.set_trace(&rec);
+
+        rig.config_ex();                                            /* 1 */
+        rig.config_ld(0, 16);                                       /* 2 */
+        rig.mvin(0, spad(0), 16, 16);                               /* 3 */
+        rig.mvin(0, spad(16), 16, 16);                              /* 4 */
+        for (uint32_t n = 0; n < 2; ++n) {                          /* 5..8 */
+            rig.preload(spad(16), 16, 16, acc(16 * n), 16, 16);
+            rig.compute(true, spad(0), 16, 16);
+        }
+        for (uint32_t n = 0; n < 2; ++n) {                          /* 9..12 */
+            rig.preload(spad(16), 16, 2, acc(32 + 16 * n), 16, 2);
+            rig.compute(true, spad(0), 16, 2);
+        }
+        rig.run_clean();
+
+        std::map<uint64_t, Tick> retired;
+        for (const auto &e : rec.commands)
+            if (e.stage == Stage::Retired)
+                retired[e.command_id] = e.tick;
+        CHECK(retired[8] - retired[6] == (serial ? 36000u : 16000u));
+        if (!serial)
+            CHECK(retired[12] - retired[10] == 4000);
+    }
+}
+
 int main()
 {
     round_trip_and_timing();
@@ -843,6 +886,7 @@ int main()
     store_queue_backpressure();
     parallel_matches_serial();
     loop_ws_matches_oracle();
+    ex_pipeline_timing();
     compute_adds_partial_bias();
     trace_lifecycle_and_dma();
     std::cout << "NPU_GEMMINI_PASS\n";

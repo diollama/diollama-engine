@@ -52,9 +52,11 @@ timingFrom(const GemminiRoccParams &p, Tick period)
     t.serial                 = p.serial;
     t.dma_requests_in_flight = p.dma_requests_in_flight;
     t.config_cycles          = p.config_cycles;
-    t.preload_cycles_per_row = p.preload_cycles_per_row;
-    t.compute_fixed_cycles   = p.compute_fixed_cycles;
-    t.compute_cycles_per_row = p.compute_cycles_per_row;
+    t.load_commands_in_flight  = p.load_commands_in_flight;
+    t.store_commands_in_flight = p.store_commands_in_flight;
+    t.ex_in_flight             = p.ex_in_flight;
+    t.ex_min_rows              = p.ex_min_rows;
+    t.ex_latency_cycles        = p.ex_latency_cycles;
     return t;
 }
 

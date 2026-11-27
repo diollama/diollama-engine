@@ -109,8 +109,22 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
     if (config.architecture() != Architecture::Gemmini)
         throw std::invalid_argument("GemminiDevice needs a Gemmini configuration");
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
-        timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0)
+        timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
+        timing.load_commands_in_flight == 0 || timing.store_commands_in_flight == 0 ||
+        timing.ex_in_flight == 0)
         throw std::invalid_argument("GemminiTiming queue sizes must be positive");
+
+    const std::pair<Queue, uint32_t> slots[] = {
+        {Queue::Load,    timing.load_commands_in_flight},
+        {Queue::Execute, timing.ex_in_flight},
+        {Queue::Store,   timing.store_commands_in_flight},
+    };
+    for (const auto &[queue, count] : slots)
+        for (uint32_t n = 0; n < count; ++n) {
+            Unit u;
+            u.queue = queue;
+            units_.push_back(u);
+        }
 }
 
 /* ---- Device hooks -------------------------------------------------------- */
@@ -376,30 +390,42 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
         loops_[loop_id] = {q, count};
 }
 
-/* Earliest Start/Finish of any unit; units waiting on DMA have none. */
+/* Earliest event of any slot: Start, Finish, or a DMA request held by the beat pace. */
 std::optional<Tick> GemminiDevice::next_event() const
 {
     std::optional<Tick> next;
     for (const Unit &u : units_)
-        if (u.phase == Phase::Start || u.phase == Phase::Finish)
+        if (u.phase == Phase::Start || u.phase == Phase::Finish ||
+            (u.phase == Phase::Memory && u.pace_wait))
             if (!next || u.event < *next)
                 next = u.event;
     return next;
 }
 
-/* Run one unit's event; equal ticks go LD, EX, ST (a fixed order). */
+/*
+ * Run the earliest event; equal ticks go in program order (RS seq), so an
+ * EX pipeline retires in issue order even when two results land together.
+ */
 void GemminiDevice::process_event()
 {
     Unit *next = nullptr;
-    for (Unit &u : units_)
-        if ((u.phase == Phase::Start || u.phase == Phase::Finish) &&
-            (!next || u.event < next->event))
+    for (Unit &u : units_) {
+        const bool has_event = u.phase == Phase::Start || u.phase == Phase::Finish ||
+                               (u.phase == Phase::Memory && u.pace_wait);
+        if (has_event && (!next || u.event < next->event ||
+                          (u.event == next->event && u.seq < next->seq)))
             next = &u;
+    }
 
-    if (next->phase == Phase::Start)
+    if (next->phase == Phase::Start) {
         start_unit(*next);
-    else
+    } else if (next->phase == Phase::Finish) {
         finish_unit(*next);
+    } else {
+        active_         = next;
+        next->pace_wait = false;
+        submit_chunks();
+    }
 }
 
 /*
@@ -562,28 +588,56 @@ bool GemminiDevice::conflicts(const Entry &newer, const Entry &older) const
     return false;
 }
 
-/* Give each idle unit the oldest unissued command of its queue, if free of hazards. */
+/*
+ * An LD/ST controller issues one command at a time: a command still
+ * starting, running its CONFIG, or with DMA requests left to send blocks
+ * the next one (only waiting for responses may overlap, up to nCmds).
+ */
+bool GemminiDevice::issuing(Queue queue) const
+{
+    return std::any_of(units_.begin(), units_.end(), [&](const Unit &u) {
+        return u.busy && u.queue == queue &&
+               (u.phase == Phase::Start ||
+                (u.phase == Phase::Finish && u.q.funct == Funct::Config) ||
+                (u.phase == Phase::Memory && !u.cur.to_submit.empty()));
+    });
+}
+
+/*
+ * Give free slots the oldest unissued commands of their queue, in order,
+ * while each is free of hazards. LD/ST also wait for an older command of
+ * their own queue writing the same rows (WAW), since their transfers
+ * overlap; EX results retire in issue order.
+ */
 void GemminiDevice::try_issue()
 {
     for (Queue queue : {Queue::Load, Queue::Execute, Queue::Store}) {
-        Unit &unit = units_[int(queue)];
-        if (unit.busy)
-            continue;
-
         for (auto it = rs_.begin(); it != rs_.end(); ++it) {
             if (it->queue != queue || it->issued)
                 continue;
-            const bool blocked = std::any_of(rs_.begin(), it,
-                                             [&](const Entry &o) { return conflicts(*it, o); });
-            if (!blocked) {
-                it->issued = true;
-                unit.busy  = true;
-                unit.seq   = it->seq;
-                unit.q     = it->q;
-                unit.phase = Phase::Start;
-                unit.event = edge_after_cycles(0);
-            }
-            break;                         /* only the oldest may issue */
+
+            if (queue != Queue::Execute && issuing(queue))
+                break;
+            const auto slot = std::find_if(units_.begin(), units_.end(), [&](const Unit &u) {
+                return u.queue == queue && !u.busy;
+            });
+            if (slot == units_.end())
+                break;
+
+            const bool blocked = std::any_of(rs_.begin(), it, [&](const Entry &o) {
+                return conflicts(*it, o) ||
+                       (queue != Queue::Execute && o.queue == queue && o.issued &&
+                        it->opa.overlaps(o.opa));
+            });
+            if (blocked)
+                break;                     /* only the oldest may issue */
+
+            it->issued  = true;
+            slot->busy  = true;
+            slot->seq   = it->seq;
+            slot->q     = it->q;
+            slot->phase = Phase::Start;
+            slot->event = std::max(edge_after_cycles(0), port_free_[int(queue)]);
         }
     }
 }
@@ -640,6 +694,14 @@ void GemminiDevice::reject(const char *reason)
 
 void GemminiDevice::start_unit(Unit &unit)
 {
+    /* The mesh may have been reserved after this command was issued (by an
+     * older COMPUTE starting at the same tick): start when it is free. */
+    const Tick port = port_free_[int(unit.queue)];
+    if (port > now()) {
+        unit.event = port;
+        return;
+    }
+
     active_  = &unit;
     unit.cur = Current{};
     const Queued &q = unit.q;
@@ -652,19 +714,26 @@ void GemminiDevice::start_unit(Unit &unit)
     case Funct::Mvout: start_mvout(q.command);          return;
 
     case Funct::Config:
+        if (unit.queue == Queue::Execute)
+            port_free_[int(Queue::Execute)] = edge_after_cycles(timing_.config_cycles);
         schedule_finish(timing_.config_cycles);
         return;
+
+    /* PRELOAD joins the next COMPUTE's mesh pass: it only records B's
+     * rows and lands one latency later, before that COMPUTE. */
     case Funct::Preload: {
         const auto b = isa::decode_matrix_operand(q.command.rs1, layout_);
-        schedule_finish(uint64_t(timing_.preload_cycles_per_row) *
-                        (b.address.garbage ? 0 : b.rows));
+        ex_b_rows_   = b.address.garbage ? 0 : b.rows;
+        schedule_finish(timing_.ex_latency_cycles);
         return;
     }
     case Funct::ComputePreloaded:
     case Funct::ComputeAccumulate: {
-        const auto a = isa::decode_matrix_operand(q.command.rs1, layout_);
-        schedule_finish(timing_.compute_fixed_cycles +
-                        uint64_t(timing_.compute_cycles_per_row) * a.rows);
+        const auto     a    = isa::decode_matrix_operand(q.command.rs1, layout_);
+        const uint64_t rows = std::max<uint64_t>({a.rows, ex_b_rows_, timing_.ex_min_rows});
+        ex_b_rows_ = 0;
+        port_free_[int(Queue::Execute)] = edge_after_cycles(rows);
+        schedule_finish(rows + timing_.ex_latency_cycles);
         return;
     }
     default:
@@ -701,8 +770,10 @@ void GemminiDevice::finish_unit(Unit &unit)
         }
     }
     find(seq)->faulted = cur().faulted;
-    unit = Unit{};
-    active_ = nullptr;
+    const Queue queue = unit.queue;
+    unit       = Unit{};
+    unit.queue = queue;
+    active_    = nullptr;
 
     const bool compute = q.funct == Funct::ComputePreloaded ||
                          q.funct == Funct::ComputeAccumulate;
@@ -767,10 +838,23 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride)
     return true;
 }
 
-/* Submit as many planned requests as the MemoryPort accepts right now. */
+/*
+ * Submit planned requests while the MemoryPort accepts them, one per
+ * ceil(size / DMA beat) cycles per controller (dma_bus_bits wide, one
+ * beat a cycle); when paced, wait at the slot's event. Once the last is
+ * sent the controller may issue its next command.
+ */
 void GemminiDevice::submit_chunks()
 {
+    const int  q    = int(active_->queue);
+    const auto beat = std::max<uint32_t>(1, config_.dma_bus_bits / 8);
+
     while (!cur().to_submit.empty()) {
+        if (dma_free_[q] > now()) {
+            active_->pace_wait = true;
+            active_->event     = dma_free_[q];
+            return;
+        }
         const Chunk &c = cur().to_submit.front();
 
         MemoryRequest request{cur().op, c.address, c.size, {}};
@@ -786,8 +870,13 @@ void GemminiDevice::submit_chunks()
             return;                            /* port full: resume on a response */
         cur().in_flight.emplace(*id, c);
         trace(MemoryEvent{0, *id, request.command_id, cur().op, c.address, c.size, false});
+        dma_free_[q] = edge_after_cycles((c.size + beat - 1) / beat);
         cur().to_submit.pop_front();
     }
+    active_->pace_wait = false;
+    Unit *self = active_;
+    try_issue();
+    active_ = self;
 }
 
 /* ---- MVIN / MVOUT ---------------------------------------------------------- */
@@ -831,9 +920,9 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
         return schedule_finish(0);
     }
 
+    active_->phase = Phase::Memory;
     if (!plan_transfer(MemoryOp::Read, cmd.rs1, ld.stride))
         return reject("MVIN DRAM range wraps past 2^64");
-    active_->phase = Phase::Memory;
 }
 
 /* Write the staged MVIN rows into SPAD/ACC, block by block. */
@@ -922,9 +1011,9 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
         pack_elements(cur().rows[r].data(), values.data(), src.cols, elem_bits);
     }
 
+    active_->phase = Phase::Memory;
     if (!plan_transfer(MemoryOp::Write, cmd.rs1, store_.stride))
         return reject("MVOUT DRAM range wraps past 2^64");
-    active_->phase = Phase::Memory;
 }
 
 /* ---- CONFIG ----------------------------------------------------------------- */
