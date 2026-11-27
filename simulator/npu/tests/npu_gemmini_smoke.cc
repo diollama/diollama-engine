@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -278,16 +279,20 @@ static void transposed_operands_match_oracle()
  * Clock 1000, memory latency 100, DMA beat 16 B: each 16-byte row is one
  * request and the next request may go one cycle later.
  *
+ * Times below are relative to controller arrival (six pipelined edges
+ * from raw command acceptance: four queues, RS issue, controller FIFO).
  * Serial (reference order):
  *   CONFIG_LD  0 -> 1000;  CONFIG_ST 1000 -> 2000
- *   MVIN       first row at 2000, stream Gets at 3000 .. 18000, finish 19000
- *   MVOUT      first row at 19000, Puts at 20000 .. 35000, finish 36000
+ *   MVIN       Gets 3000 .. 18000; last response aligns to 19000, then
+ *              four local pipeline stages and one write edge -> 24000
+ *   MVOUT      first read at 24000, writer captures at 29000, Puts
+ *              at 30000 .. 45000, last ack 45100
  *
  * Parallel (RS + units):
  *   CONFIG_LD  LD 0 -> 1000;  CONFIG_ST  ST 0 -> 1000 (overlap)
- *   MVIN       first row at 1000, Gets 2000 .. 17000, finish 18000
+ *   MVIN       first row at 1000, Gets 2000 .. 17000, finish 23000
  *   MVOUT      reads spad 0 = MVIN's dst (RAW): waits for MVIN to
- *              complete, Puts 19000 .. 34000, finish 35000
+ *              complete, Puts 29000 .. 44000, last ack 44100
  */
 static void round_trip_and_timing()
 {
@@ -303,7 +308,7 @@ static void round_trip_and_timing()
         rig.run_clean();
 
         CHECK(load(rig.host, 0x8000, 16, 16, 16, 1) == a);
-        CHECK(rig.host.now() == (serial ? 36000 : 35000));
+        CHECK(rig.host.now() == 6000 + (serial ? 45100 : 44100));
     }
 
     Rig rig;
@@ -590,9 +595,14 @@ static void faults_do_not_stop_the_model()
     rig.host.run();
 
     CHECK(rig.host.faults.size() == 4);
-    CHECK(rig.host.faults[0].command_id == 1);
-    CHECK(rig.host.faults[1].reason == std::string("MVIN before its CONFIG_LD"));
-    CHECK(rig.host.faults[3].reason == std::string("non-canonical xd/xs1/xs2/rd framing"));
+    // Loop decode and framing reject at acceptance. Commands 1 and 2
+    // fault at controller arrival, in RS order on the same clock edge.
+    CHECK(rig.host.faults[0].command_id == 3);
+    CHECK(rig.host.faults[1].command_id == 4);
+    CHECK(rig.host.faults[1].reason == std::string("non-canonical xd/xs1/xs2/rd framing"));
+    CHECK(rig.host.faults[2].command_id == 1);
+    CHECK(rig.host.faults[3].command_id == 2);
+    CHECK(rig.host.faults[3].reason == std::string("MVIN before its CONFIG_LD"));
     CHECK(load(rig.host, 0x8000, 16, 4, 16, 1) == a);
     CHECK(rig.device.quiescent());
 }
@@ -1545,11 +1555,9 @@ static void loop_ws_matches_oracle()
 
 /*
  * EX timing (clock 1000, ex_latency 10, ex_min_rows 4), operands zero-filled:
- *   parallel  back-to-back 16-row COMPUTEs retire 16 cycles apart (the mesh
- *             is held 16 cycles, results pipeline); 2-row COMPUTEs hold
- *             it the 4-row floor, so they retire 4 cycles apart
- *   serial    16-row pairs retire PRELOAD 10 + 16 rows + latency 10 = 36
- *             cycles apart
+ *   parallel: same-bank A and following real D require 32 read edges;
+ *             garbage D with a 2-row A uses the 4-row WS floor.
+ *   serial:   two separate 16-row passes, each with a 10-cycle tail.
  */
 static void ex_pipeline_timing()
 {
@@ -1567,27 +1575,52 @@ static void ex_pipeline_timing()
             rig.compute(true, spad(0), 16, 16);
         }
         for (uint32_t n = 0; n < 2; ++n) {                          /* 9..12 */
-            rig.preload(spad(16), 16, 2, acc(32 + 16 * n), 16, 2);
-            rig.compute(true, spad(0), 16, 2);
+            rig.preload(GARBAGE, 16, 2, acc(32 + 16 * n), 16, 2);
+            rig.compute(false, spad(0), 16, 2);
         }
         rig.run_clean();
 
-        std::map<uint64_t, Tick> retired;
+        std::map<uint64_t, Tick> retired, issued;
         for (const auto &e : rec.commands)
             if (e.stage == Stage::Retired)
                 retired[e.command_id] = e.tick;
-        CHECK(retired[8] - retired[6] == (serial ? 36000u : 16000u));
+            else if (e.stage == Stage::Issued)
+                issued[e.command_id] = e.tick;
+        CHECK(issued[8] - issued[6] == (serial ? 52000u : 32000u));
         if (!serial)
             CHECK(retired[12] - retired[10] == 4000);
     }
 }
 
+// ZeroWriter drives 16 consecutive write edges. A PRELOAD which reads
+// different rows of the same single-port bank must lose all 16 edges;
+// switching only the load destination bank removes the contention.
+static void mesh_vs_spad_write_port()
+{
+    auto compute_start = [](uint32_t dst) {
+        Rig rig;
+        Recorder rec;
+        rig.device.set_trace(&rec);
+        rig.config_ld(0, 16);
+        rig.config_ex();
+        rig.mvin(0, spad(dst), 16, 16);
+        rig.preload(spad(0), 16, 16, acc(0), 16, 16);
+        rig.compute(true, spad(32), 16, 16);
+        rig.run_clean();
+        for (const auto &e : rec.commands)
+            if (e.command_id == 5 && e.stage == Stage::Issued)
+                return e.tick;
+        throw std::logic_error("missing mesh issue");
+    };
+    CHECK(compute_start(128) == compute_start(4096 + 128) + 16 * 1000);
+}
+
 /*
  * Internal counter events, clock 1000, 16-byte DMA beat:
  *   CONFIG_LD  LD busy 0 -> 1000
- *   MVIN 16x16 LD busy 1000 -> 18000 (finish edge after the last read)
+ *   MVIN 16x16 LD busy 1000 -> 23000 (through final local write)
  * so LOAD_ACTIVE_CYCLE (9) = 15 (first row fires in waiting_for_command),
- * MAIN_LD_CYCLES (1, LD alone busy) = 18 and MAIN_LD_ST_CYCLES (4) = 0.
+ * MAIN_LD_CYCLES (1, LD alone busy) = 23 and MAIN_LD_ST_CYCLES (4) = 0.
  */
 static void counters_count_internal_events()
 {
@@ -1610,9 +1643,9 @@ static void counters_count_internal_events()
     rig.run_clean();
 
     CHECK(counter(0u << 4) == 15);
-    CHECK(counter(1u << 4) == 18);
+    CHECK(counter(1u << 4) == 23);
     CHECK(counter(2u << 4) == 0);
-    CHECK(counter(config(1, 1)) == 18);          /* read old value, then zero */
+    CHECK(counter(config(1, 1)) == 23);          /* read old value, then zero */
     CHECK(counter(1u << 4) == 0);
     CHECK(counter(1) == 15);                     /* reset: slot 0 read first */
     CHECK(counter(0u << 4) == 0);
@@ -1628,11 +1661,13 @@ static void select_event(Rig &r, unsigned slot, unsigned event, bool external = 
     counter_cmd(r, uint64_t(external) << 31 | event << 12 | slot << 4 | 8);
 }
 
-/* D32 permits a single 32-row command. First row at edge 1; both streams
- * allocate IDs at 2..17. Row 17 is buffered. At 18..22 both are full (the
+/* D32 permits a single 32-row command. Run each direction alone to
+ * saturate its IDs: sharing A would interleave the streams instead.
+ * First row at edge 1; IDs at 2..17. Row 17 is buffered. At 18..22 full (the
  * response at 22 follows device advancement); resume on 23. Port capacity
  * 64 cannot cause this stall. Splitting after row 17 puts the same five
- * stalls on the FIRST row of command 2, moving them from ACTIVE to DMA_WAIT. */
+ * reader stalls on the FIRST row of command 2 (DMA_WAIT). The writer has
+ * five metadata slots, so command 2 has already entered ACTIVE when full. */
 static void bounded_stream_timelines()
 {
     for (bool split : {false, true})
@@ -1649,8 +1684,10 @@ static void bounded_stream_timelines()
             rig.config_ld(0, 16, 32);
             rig.config_st(16);
             auto pair = [&](unsigned start, unsigned rows) {
-                rig.mvin(0x1000 + start * 16, spad(start), 16, rows);
-                rig.mvout(0x2000 + start * 16, spad(64 + start), 16, rows);
+                if (observe_writes)
+                    rig.mvout(0x2000 + start * 16, spad(64 + start), 16, rows);
+                else
+                    rig.mvin(0x1000 + start * 16, spad(start), 16, rows);
             };
             pair(0, split ? 17 : 32);
             if (split)
@@ -1660,13 +1697,32 @@ static void bounded_stream_timelines()
                 counter_cmd(rig, i << 4);
             rig.run_clean();
             const auto &v = rig.host.responses;
-            CHECK(v[6].value == (split ? 30u : 36u));
-            CHECK(v[7].value == (split ? 5u : 0u));
+            CHECK(v[6].value == (split ? (observe_writes ? 35u : 30u) : 36u));
+            CHECK(v[7].value == (split && !observe_writes ? 5u : 0u));
             CHECK(v[8].value == 5);
             CHECK(v[9].value == 32 + 5);
             CHECK(v[10].value == 32 * 16);
             CHECK(v[11].value == 32 * 20);
         }
+
+    auto cfg = gemmini_d16();
+    cfg.dim = 32;
+    Rig mixed(64, cfg, false, 1 << 20, 20000);
+    Recorder rec;
+    mixed.device.set_trace(&rec);
+    mixed.config_ld(0, 16, 32);
+    mixed.config_st(16);
+    mixed.mvin(0x1000, spad(0), 16, 32);
+    mixed.mvout(0x2000, spad(64), 16, 32);
+    mixed.run_clean();
+    // 32 one-beat messages per stream, one shared A and one shared D.
+    // Fixed 20-edge host service, no write scaling or multi-beat reads.
+    std::set<Tick> launches, returns;
+    for (const auto &e : rec.memory_events)
+        CHECK((e.done ? returns : launches).insert(e.tick).second);
+    CHECK(launches.size() == 64 && returns.size() == 64);
+    for (const auto t : launches)
+        CHECK(returns.count(t + 20000) == 1);
 }
 
 /* Nonzero stride-zero MVIN: one 64-byte Get, broadcast to all 16 rows.
@@ -1694,10 +1750,10 @@ static void wide_dma_counters()
     rig.run_clean();
     const auto &v = rig.host.responses;
     CHECK(v[8].value == 1);                 /* single-row sending tail */
-    CHECK(v[9].value == 63 + 15 * 3);      /* three blocked edges between rows */
+    CHECK(v[9].value == 63 + 14 * 3);      /* final stall hidden by 5 metadata slots */
     CHECK(v[10].value == 1 && v[11].value == 64);
     CHECK(v[12].value == 256 && v[13].value == 16 * 64);
-    CHECK(v[14].value == 10 && v[15].value == 16 * (3 + 10));
+    CHECK(v[14].value == 10 + 3 && v[15].value == 16 * (3 + 10));
 }
 
 /* bareMetalC/gemmini_counter.c: commands queued in program order, including
@@ -1950,6 +2006,7 @@ int main()
     parallel_matches_serial();
     loop_ws_matches_oracle();
     ex_pipeline_timing();
+    mesh_vs_spad_write_port();
     compute_adds_partial_bias();
     trace_lifecycle_and_dma();
     std::cout << "NPU_GEMMINI_PASS\n";

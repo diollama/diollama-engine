@@ -4,8 +4,8 @@
  * This object is the DeviceHost of one GemminiDevice inside gem5:
  *
  *   commands  RoCC instructions arrive from RiscvISA::roccIssue() at
- *             execute time and go straight to the device. A Stall (RS
- *             full) or a responding command whose rd is not ready parks
+ *             execute time. Posted commands use the Rocket router FIFO.
+ *             Backpressure or a responding command whose rd is not ready parks
  *             the hart through a RoccRetry fault; command_unstalled() /
  *             response_ready() wake it and the instruction runs again
  *   time      gem5 ticks are the device's ticks; wakeups become gem5 events
@@ -27,6 +27,7 @@
 #define __BRIDGE_GEM5_GEMMINI_ROCC_HH__
 
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -65,6 +66,7 @@ class GemminiRocc : public ClockedObject,
                                   uint64_t rs1, uint64_t rs2) override;
     void parkUntilReady(ThreadContext *tc) override;
     bool busy() const override;
+    void observeFenceWait(ThreadContext *tc) override;
     void suspendUntilIdle(ThreadContext *tc) override;
 
     void schedule_wakeup(socmulator::npu::Tick when) override;
@@ -77,6 +79,8 @@ class GemminiRocc : public ClockedObject,
 
   private:
     void wakeWaiters();
+    void dispatchPosted();
+    void notifySpace();
     bool idle() const;
     void signalIfDrained();
     void startTransfer(socmulator::npu::IssuedMemoryRequest issued);
@@ -86,6 +90,19 @@ class GemminiRocc : public ClockedObject,
 
     System *system;
     DmaPort dmaPort;
+    DmaPort readPort;
+    // Gets queued behind the same full-line probe response.
+    std::unordered_map<Addr, std::vector<std::function<void()>>> probeReads;
+    class PutPort : public DmaPort
+    {
+        GemminiRocc &rocc;
+        std::unordered_map<Addr, unsigned> proxyWrites;
+        bool sendDmaPacket(PacketPtr pkt) override;
+      public:
+        PutPort(GemminiRocc &owner, System *sys)
+            : DmaPort(&owner, sys), rocc(owner) {}
+    } putPort;
+    const unsigned dmaMinResponseCycles;
     socmulator::npu::gemmini::GemminiDevice device;
     bool stopOnFault;
 
@@ -112,7 +129,11 @@ class GemminiRocc : public ClockedObject,
         RegVal prv  = 0;
     };
     std::unordered_map<uint32_t, Issuer> issuers;
+    struct Posted { socmulator::npu::RawCommand command; Issuer issuer; };
+    std::deque<Posted> posted;
+    EventFunctionWrapper dispatchEvent;
     std::vector<std::pair<ThreadContext *, Tick>> fenced;   /* hart, since */
+    std::unordered_map<ThreadContext *, Tick> interlocked;
 
     std::ofstream traceFile;
     std::ofstream togsimFile;

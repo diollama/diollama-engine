@@ -11,6 +11,7 @@
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "mem/request.hh"
+#include "mem/snoop_filter.hh"
 #include "sim/core.hh"
 #include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
@@ -69,8 +70,12 @@ GemminiRocc::GemminiRocc(const Params &p)
     : ClockedObject(p),
       system(p.system),
       dmaPort(this, p.system),
+      readPort(this, p.system),
+      putPort(*this, p.system),
+      dmaMinResponseCycles(p.dma_min_response_cycles),
       device(*this, gemminiDefaultConfig(), timingFrom(p, clockPeriod())),
       stopOnFault(p.stop_on_fault),
+      dispatchEvent([this] { dispatchPosted(); }, name() + ".router"),
       wakeEvent([this] {
                     wakeTicks.erase(wakeTicks.begin(),
                                     wakeTicks.upper_bound(curTick()));
@@ -90,6 +95,10 @@ GemminiRocc::getPort(const std::string &if_name, PortID idx)
 {
     if (if_name == "dma")
         return dmaPort;
+    if (if_name == "dma_read")
+        return readPort;
+    if (if_name == "dma_put")
+        return putPort;
     return ClockedObject::getPort(if_name, idx);
 }
 
@@ -98,6 +107,8 @@ GemminiRocc::init()
 {
     ClockedObject::init();
     fatal_if(!dmaPort.isConnected(), "%s: dma port not connected", name());
+    fatal_if(putPort.isConnected() != bool(params().put_directory),
+             "%s: dma_put requires the directory of its coherent bus", name());
 
     /* Tick frequency is fixed by now, so ticks -> us is known. */
     if (!params().trace_file.empty()) {
@@ -133,8 +144,8 @@ GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
 {
     const uint32_t hart = tc->contextId();
     harts[hart] = tc;
-    issuers[hart] = {tc->readMiscRegNoEffect(RiscvISA::MISCREG_SATP),
-                     tc->readMiscRegNoEffect(RiscvISA::MISCREG_PRV)};
+    const Issuer issuer{tc->readMiscRegNoEffect(RiscvISA::MISCREG_SATP),
+                        tc->readMiscRegNoEffect(RiscvISA::MISCREG_PRV)};
 
     if (auto w = waiters.find(hart); w != waiters.end()) {
         if (w->second.response) {
@@ -153,6 +164,25 @@ GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
     command.instruction = inst;
     command.rs1         = rs1;
     command.rs2         = rs2;
+
+    // LazyRoCC.scala:415-423: a two-entry registered Queue before
+    // Gemmini's raw_cmd_q. Never replay an accepted posted command.
+    // Keep responding operations synchronous if possible, but never
+    // let one pass an older post.
+    if (posted.size() == 2 || (command.xd() && !posted.empty())) {
+        waiters[hart] = Waiter{tc};
+        ++stats.stalls;
+        return std::nullopt;
+    }
+    if (!command.xd()) {
+        if (posted.empty())
+            schedule(dispatchEvent, clockEdge(Cycles(1)));
+        posted.push_back({command, issuer});
+        ++nextCommandId;
+        ++stats.commands;
+        return 0;
+    }
+    issuers[hart] = issuer;
 
     /* A responding command may be answered inside try_accept (COUNTER is),
      * so its waiter must exist before the device sees the command. */
@@ -215,7 +245,14 @@ GemminiRocc::wakeWaiters()
 bool
 GemminiRocc::busy() const
 {
-    return !device.quiescent();
+    return !posted.empty() || !device.quiescent();
+}
+
+void
+GemminiRocc::observeFenceWait(ThreadContext *tc)
+{
+    if (interlocked.emplace(tc, curTick()).second)
+        ++stats.fences;
 }
 
 /* From RoccRetry at commit: the device may have drained since execute. */
@@ -235,7 +272,7 @@ GemminiRocc::suspendUntilIdle(ThreadContext *tc)
 bool
 GemminiRocc::idle() const
 {
-    return device.quiescent() && waiters.empty() && fenced.empty();
+    return !busy() && waiters.empty() && fenced.empty();
 }
 
 DrainState
@@ -254,8 +291,14 @@ GemminiRocc::signalIfDrained()
 void
 GemminiRocc::wakeIdleHarts()
 {
-    if (fenced.empty() || busy())
+    if (busy())
         return signalIfDrained();
+    for (auto [tc, since] : interlocked) {
+        stats.fenceWaitTicks += curTick() - since;
+        if (tracer)
+            tracer->hart_wait(tc->contextId(), "FENCE_WAIT", since, curTick());
+    }
+    interlocked.clear();
     for (auto [tc, since] : fenced) {
         stats.fenceWaitTicks += curTick() - since;
         if (tracer)
@@ -291,13 +334,38 @@ GemminiRocc::memory_requests_pending(npu::Tick)
 
 /* Called inside a device entry point: wake harts from an event, never re-enter now. */
 void
-GemminiRocc::command_unstalled(npu::Tick now)
+GemminiRocc::command_unstalled(npu::Tick)
+{
+    if (!posted.empty() && !dispatchEvent.scheduled())
+        schedule(dispatchEvent, clockEdge(Cycles(1)));
+    if (posted.empty())
+        notifySpace();
+}
+
+void
+GemminiRocc::dispatchPosted()
+{
+    const auto &head = posted.front();
+    issuers[head.command.hart_id] = head.issuer;
+    if (device.try_accept(head.command, curTick()) == npu::Accept::Stall)
+        return; // resume on command_unstalled, not by polling
+    posted.pop_front();
+    if (!posted.empty() && !dispatchEvent.scheduled())
+        schedule(dispatchEvent, clockEdge(Cycles(1)));
+    if (posted.empty() && dispatchEvent.scheduled())
+        deschedule(dispatchEvent);
+    notifySpace();
+    wakeIdleHarts();
+}
+
+void
+GemminiRocc::notifySpace()
 {
     for (auto &[hart, w] : waiters)
         if (!w.response)
             w.ready = true;
     if (!waitersEvent.scheduled())
-        schedule(waitersEvent, now);
+        schedule(waitersEvent, curTick());
 }
 
 void
@@ -407,16 +475,74 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
 
     auto remaining = std::make_shared<size_t>(pieces.size());
     const auto cmd = write ? MemCmd::WriteReq : MemCmd::ReadReq;
+    const Tick earliestResponse = curTick() + dmaMinResponseCycles * clockPeriod();
     for (const Piece &piece : pieces) {
         auto *done = new EventFunctionWrapper(
-            [this, id = issued.id, op = req.op, data, remaining] {
-                if (--*remaining == 0)
+            [this, id = issued.id, op = req.op, data, remaining, earliestResponse] {
+                if (--*remaining != 0)
+                    return;
+                if (curTick() >= earliestResponse) {
                     finishTransfer(id, op, data, true);
+                    return;
+                }
+                schedule(new EventFunctionWrapper(
+                    [this, id, op, data] { finishTransfer(id, op, data, true); },
+                    name() + ".dmaResponse", true), earliestResponse);
             }, name() + ".dmaDone", true);
-        dmaPort.dmaAction(cmd, piece.paddr, piece.size, done,
-                          data->data() + piece.offset, 0);
+        if (!write && readPort.isConnected() && params().put_directory &&
+            system->isTimingMode() &&
+            params().put_directory->tracksLine(piece.paddr, false)) {
+            // InclusiveCache MSHR.scala:625-633,204-208: a Trunk owner
+            // supplies the complete block to the LLC before its Get.
+            // Classic's directory says "possibly cached", not T vs B.
+            // CleanShared(PoU) actually writes only a dirty block; a
+            // subsequent coherent Get still observes intervening writes.
+            const Addr line = piece.paddr & ~Addr(system->cacheLineSize()-1);
+            auto &pending = probeReads[line];
+            pending.emplace_back([this, piece, done, data] {
+                readPort.dmaAction(MemCmd::ReadReq, piece.paddr, piece.size,
+                                   done, data->data() + piece.offset, 0);
+            });
+            if (pending.size() == 1)
+                readPort.dmaAction(MemCmd::CleanSharedReq, line,
+                    system->cacheLineSize(), new EventFunctionWrapper([this, line] {
+                        auto reads = std::move(probeReads.at(line));
+                        probeReads.erase(line);
+                        for (auto &get : reads)
+                            get();
+                    }, name() + ".probeAck", true), nullptr, 0,
+                    Request::CLEAN | Request::DST_POU);
+            continue;
+        }
+        auto &port = !write && readPort.isConnected() ? readPort :
+            write && putPort.isConnected() && system->isTimingMode() ? putPort : dmaPort;
+        port.dmaAction(cmd, piece.paddr, piece.size, done,
+                       data->data() + piece.offset, 0);
     }
     (write ? stats.dmaWriteBytes : stats.dmaReadBytes) += req.size;
+}
+
+bool
+GemminiRocc::PutPort::sendDmaPacket(PacketPtr pkt)
+{
+    // Negative lookup and acceptance must be atomic. A NACK is only
+    // backpressure: recheck the directory on retry, not at dmaAction.
+    const Addr line = pkt->getBlockAddr(cacheLineSize);
+    if (!proxyWrites.count(line) &&
+        !rocc.params().put_directory->tracksLine(line, pkt->isSecure()))
+        return sendTimingReq(pkt);
+    // Another cache may own the line (or be acquiring it). Let the
+    // coherent proxy acquire it and preserve the untouched bytes.
+    ++proxyWrites[line];
+    auto *done = new EventFunctionWrapper([this, line, pkt] {
+        if (--proxyWrites.at(line) == 0)
+            proxyWrites.erase(line);
+        pkt->makeResponse();
+        handleRespPacket(pkt);
+    }, rocc.name() + ".proxyPut", true);
+    rocc.dmaPort.dmaAction(MemCmd::WriteReq, pkt->getAddr(), pkt->getSize(),
+                           done, pkt->getPtr<uint8_t>(), 0);
+    return true;
 }
 
 void

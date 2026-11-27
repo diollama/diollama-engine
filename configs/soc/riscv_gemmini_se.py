@@ -21,9 +21,13 @@ from m5.objects import *
 parser = argparse.ArgumentParser()
 parser.add_argument("--cpu", choices=["minor", "timing", "o3"], default="minor")
 parser.add_argument("--clock", default="1GHz")
+parser.add_argument("--rocket", action="store_true",
+                    help="shape the Minor core like Rocket (needs --cpu minor)")
+parser.add_argument("--iocache-latency", type=int, default=50,
+                    help="IOCache tag/data/response latency in cycles (--caches)")
 parser.add_argument("--caches", action="store_true",
                     help="private L1I/L1D + shared L2; DMA via an IOCache on the "
-                         "memory bus")
+                     "shared L2 bus")
 parser.add_argument("--trace", default="",
                     help="write a Chrome/Perfetto trace JSON to this file "
                          "in the output directory")
@@ -49,6 +53,22 @@ system.mem_ranges = [AddrRange(0x80000000 if args.bare_metal else 0,
 cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU,
              "o3": RiscvO3CPU}
 system.cpu = cpu_class[args.cpu]()
+if args.rocket:
+    if args.cpu != "minor":
+        parser.error("--rocket requires --cpu minor")
+    # RocketCore.scala:63-66,293,932: two RVC halfwords can be fetched,
+    # but IBuf delivers one decoded instruction; EX and WB are scalar.
+    # Frontend.scala:84-86 queues five *fetch responses*. Minor buffers
+    # cache-line fetches instead, so do not turn fetch2 into a one-entry
+    # queue (or equate a cache line with a 4-byte Rocket fetch packet).
+    for width in ("decodeInputWidth", "executeInputWidth",
+                  "executeIssueLimit", "executeCommitLimit",
+                  "executeMemoryIssueLimit", "executeMemoryCommitLimit"):
+        setattr(system.cpu, width, 1)
+    # Frontend.scala:86,139-146; ICache.scala:354-378: redirect kills
+    # the old fetch stream, not its cache refill. A hit may proceed.
+    system.cpu.fetch1RedirectUnderMiss = True
+    system.cpu.fetch1ToFetch2BackwardDelay = 0  # S1 BTB selects next lookup
 system.membus = SystemXBar()
 if args.bare_metal:
     # Physical addresses with no device (e.g. 0, reached by a wrong-path
@@ -56,20 +76,41 @@ if args.bare_metal:
     # gem5; a committed access then raises an access fault.
     system.membus.badaddr_responder = BadAddr()
     system.membus.default = system.membus.badaddr_responder.pio
-system.gemmini = GemminiRocc(trace_file=args.trace,
+# Warm 16-byte round trip: RTL RDMA and WDMA ID occupancy were
+# exactly 12 cycles/transaction (calib_dma_counters, mvin_4/mvout_8).
+# DMA.scala:230-250,521-548 pipeline A before the TileLink D response.
+# This floor replaces unrealistically early IOCache hits, not memory misses.
+system.gemmini = GemminiRocc(
+                             dma_min_response_cycles=12 if args.rocket and args.caches else 0,
+                             trace_file=args.trace,
                              togsim_trace_file=args.togsim_trace,
                              serial=args.serial)
 
 if args.caches:
-    system.cpu.icache = Cache(size="32KiB", assoc=8, tag_latency=1,
+    # SocmGemminiCalibConfig.dts: 64 sets, 64-byte lines, 16 KiB per L1.
+    system.cpu.icache = Cache(size="16KiB", assoc=4, tag_latency=1,
                               data_latency=1, response_latency=1,
                               mshrs=8, tgts_per_mshr=16)
-    system.cpu.dcache = Cache(size="32KiB", assoc=8, tag_latency=1,
+    if args.rocket:
+        # ICache.scala:360-378: one line refill, independent hit lookup.
+        system.cpu.icache.is_read_only = True
+        system.cpu.icache.mshrs = 1
+        system.cpu.icache.demand_mshr_reserve = 0
+    system.cpu.dcache = Cache(size="16KiB", assoc=4, tag_latency=1,
                               data_latency=1, response_latency=1,
                               mshrs=8, tgts_per_mshr=16)
-    system.l2bus = L2XBar()
-    system.l2cache = Cache(size="512KiB", assoc=8, tag_latency=10,
-                           data_latency=10, response_latency=10,
+    if args.rocket:
+        # DCache.scala:311-354,455: lookup in S1, hit/data in S2.
+        system.cpu.dcache.tag_latency = 2
+        system.cpu.dcache.data_latency = 2
+    # SocmGemminiCalibConfig.scala:11: 128-bit system bus. InclusiveCache
+    # Directory lookup, two registered BankedStore read stages (:172-176),
+    # then SourceD response. These are hit stages, not miss penalties.
+    # TileLink reserves A/D for their beats, with no separate header slot
+    # (rocket-chip tilelink/Xbar.scala:388-413, Arbiter.scala:87-114).
+    system.l2bus = L2XBar(width=16, header_latency=0)
+    system.l2cache = Cache(size="512KiB", assoc=8, tag_latency=1,
+                           data_latency=2, response_latency=1,
                            mshrs=32, tgts_per_mshr=16)
     system.cpu.icache_port = system.cpu.icache.cpu_side
     system.cpu.dcache_port = system.cpu.dcache.cpu_side
@@ -78,11 +119,23 @@ if args.caches:
     # Partial-line DMA writes must enter coherence through a cache (as
     # gem5's own IOCache does); a bare requestor on the L2 bus trips the
     # classic-cache check on Modified L1 lines.
-    system.iocache = Cache(size="1KiB", assoc=8, tag_latency=50,
-                           data_latency=50, response_latency=50,
+    system.iocache = Cache(size="1KiB", assoc=8,
+                           tag_latency=args.iocache_latency,
+                           data_latency=args.iocache_latency,
+                           response_latency=args.iocache_latency,
                            mshrs=20, tgts_per_mshr=12)
     system.gemmini.dma = system.iocache.cpu_side
-    system.iocache.mem_side = system.membus.cpu_side_ports
+    # StreamReader is a TL Get master without a private data cache
+    # (DMA.scala:130-131,206-213). Shared-bus snoops obtain dirty data
+    # from L1D or the write proxy. Keep partial stores on the proxy.
+    # The split Get path and measured response floor describe the calibrated
+    # Rocket system. Generic cached systems use the configured IOCache for
+    # both directions, not a zero-floor bypass for reads only.
+    if args.rocket:
+        system.gemmini.dma_read = system.l2bus.cpu_side_ports
+        system.gemmini.dma_put = system.l2bus.cpu_side_ports
+        system.gemmini.put_directory = system.l2bus.snoop_filter
+    system.iocache.mem_side = system.l2bus.cpu_side_ports
     system.l2cache.cpu_side = system.l2bus.mem_side_ports
     system.l2cache.mem_side = system.membus.cpu_side_ports
 else:

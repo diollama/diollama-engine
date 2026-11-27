@@ -50,8 +50,20 @@ CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
           -I$(GEMMINI_TESTS)/riscv-tests/env \
           -I$(GEMMINI_TESTS)/riscv-tests/benchmarks/common
 LDLIBS := -lm
+RUNTIME :=
 
-ifeq ($(BAREMETAL),1)
+ifeq ($(RTL),1)
+# Chipyard RTL simulation (Verilator + fesvr): the riscv-tests HTIF runtime and
+# the same flags as upstream bareMetalC's %-baremetal rule, so the Gemmini
+# regions match the gem5 BAREMETAL=1 builds of the same sources.
+BENCH_COMMON := $(GEMMINI_TESTS)/riscv-tests/benchmarks/common
+CC := riscv64-unknown-elf-gcc
+CFLAGS := $(CFLAGS) -mcmodel=medany -fno-builtin-printf \
+          -fno-tree-loop-distribute-patterns --specs=picolibc.specs \
+          -nostdlib -nostartfiles -T $(BENCH_COMMON)/test.ld -DBAREMETAL
+LDLIBS := -lm -lgcc
+RUNTIME := $(wildcard $(BENCH_COMMON)/*.c) $(wildcard $(BENCH_COMMON)/*.S)
+else ifeq ($(BAREMETAL),1)
 # Code at the board's DRAM base 0x80000000, data and a 64 KiB stack above it.
 # crt0-semihost exits with main's return value; the default crt0 spins after
 # main returns, which hangs tests that end with `return 0` (conv*.c).
@@ -71,7 +83,7 @@ LOCAL_TESTS ?= rocc_backpressure
 all: $(TESTS:%=$(OUT)/%) $(LOCAL_TESTS:%=$(OUT)/%)
 
 $(OUT)/%: %.c gemmini_cycles.c | $(OUT)/inc/include
-	$(CC) $(CFLAGS) $< gemmini_cycles.c $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $< gemmini_cycles.c $(RUNTIME) $(LDLIBS) -o $@
 
 # tiled_* tests: the Linux sizes (512^3) take hours on gem5 Minor; BAREMETAL
 # selects their 64^3 sizes (it otherwise only skips mlockall).
@@ -98,14 +110,27 @@ $(FENCED:%=$(OUT)/src/%.c): $(OUT)/src/%.c: $(GEMMINI_TESTS)/bareMetalC/%.c
 	grep -q 'gemmini_fence();' $@
 
 $(FENCED:%=$(OUT)/%): $(OUT)/%: $(OUT)/src/%.c gemmini_cycles.c | $(OUT)/inc/include
-	$(CC) $(CFLAGS) $< gemmini_cycles.c $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $< gemmini_cycles.c $(RUNTIME) $(LDLIBS) -o $@
 
+# QUIET_TILED=1 (timing calibration): the AISA header prints from inside
+# tiled_matmul_auto, i.e. inside the tests' measured window, and the HTIF and
+# semihosting runtimes format and emit it at very different cost. Drop only
+# that printf so RTL and gem5 time the same instruction stream.
+ifeq ($(QUIET_TILED),1)
+$(OUT)/inc/include:
+	@mkdir -p $@
+	ln -sf $(abspath $(GEMMINI_INCLUDE))/* $@/
+	rm $@/gemmini.h
+	grep -v 'printf("\[tiled_matmul_auto\] start' $(GEMMINI_INCLUDE)/gemmini.h > $@/gemmini.h
+	! grep -q 'tiled_matmul_auto\] start' $@/gemmini.h
+else
 $(OUT)/inc/include:
 	@mkdir -p $(OUT)/inc
 	ln -sfn $(abspath $(GEMMINI_INCLUDE)) $@
+endif
 
 $(OUT)/%: $(GEMMINI_TESTS)/bareMetalC/%.c gemmini_cycles.c | $(OUT)/inc/include
-	$(CC) $(CFLAGS) $< gemmini_cycles.c $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $< gemmini_cycles.c $(RUNTIME) $(LDLIBS) -o $@
 
 clean:
 	rm -rf $(OUT)
