@@ -57,4 +57,94 @@ python3 -I compare.py rtl-reference.tsv <dir>     # exit 1 if a gated metric is 
 
 ## Result
 
-Filled in after the final calibration run.
+**26 of 28 gated rows within +-5% of RTL.** Misses: `resadd` (-10.9%) and
+`tiled_matmul_ws_At` (-5.6%, 10 cycles outside the band). Full comparator output:
+`compare-final.txt`. gem5 flags: `--bare-metal --caches --clock 500MHz
+--iocache-latency 1 --rocket`; tiled tests built with `QUIET_TILED=1`.
+
+### Gated rows (RTL / gem5 cycles)
+
+| Test | Metric | RTL | gem5 | Error |
+|---|---|---:|---:|---:|
+| tiled_matmul_ws | Gemmini region | 2,399 | 2,306 | -3.9% |
+| tiled_matmul_os | Gemmini region | 3,800 | 3,936 | +3.6% |
+| tiled_matmul_ws_At | Gemmini region | 1,536 | 1,450 | **-5.6%** |
+| tiled_matmul_ws_perf | Gemmini region | 37,880 | 38,483 | +1.6% |
+| conv | Gemmini region | 14,097 | 14,538 | +3.1% |
+| conv_rect | Gemmini region | 51,919 | 49,508 | -4.6% |
+| conv_first_layer | Gemmini region | 8,309 | 8,549 | +2.9% |
+| conv_with_pool | Gemmini region | 14,291 | 14,746 | +3.2% |
+| conv_dw | Gemmini region | 75,770 | 74,355 | -1.9% |
+| resadd | Gemmini region | 755 | 673 | **-10.9%** |
+
+`calib_micro`, n = 4 / 16 / 32 (all 18 gated points pass; n=1 and `configex` are
+diagnostic):
+
+| Pattern | n=1 | n=4 | n=16 | n=32 |
+|---|---:|---:|---:|---:|
+| mvin | 67 / 64 | 103 / 101 | 314 / 305 | 595 / 579 |
+| mvout | 49 / 50 | 99 / 98 | 292 / 290 | 548 / 546 |
+| mvin_acc | 103 / 101 | 296 / 293 | 1065 / 1061 | 2106 / 2101 |
+| mvout_acc | 68 / 69 | 144 / 144 | 453 / 453 | 873 / 878 |
+| ws_compute | 99 / 96 | 195 / 192 | 579 / 576 | 1091 / 1088 |
+| ws_accumulate | 84 / 84 | 132 / 132 | 324 / 324 | 580 / 580 |
+| configex | 15 / 17 | 36 / 41 | 90 / 84 | 142 / 148 |
+
+### Held out (not used to change the model)
+
+| Test | RTL | gem5 | Error |
+|---|---:|---:|---:|
+| conv_with_kernel_dilation | 24,813 | 24,809 | -0.0% |
+| tiled_matmul_ws_low_D | 1,618 | 1,537 | -5.0% |
+| tiled_matmul_ws_full_C | 1,399 | 1,309 | -6.4% |
+| conv_perf | 2,178,780 | 1,969,193 | -9.6% |
+| resadd_stride | 961 | 836 | -13.0% |
+| tiled_matmul_ws_Bt | 1,778 | 1,527 | -14.1% |
+
+CPU-only reference loops (core match, not gated): -0.2% to -0.4% for the tiled
+matmul loops, +8.1% for the transposed ones, -15% to -23% for the conv loops.
+
+### Method
+
+Each change is a mechanism read from the RTL and checked against an RTL
+measurement (directed patterns, Verilator signal taps, Rocket commit traces), not
+a constant fitted to one row. Per-round detail with RTL file:line references and
+the controls that were tried and rejected: `rounds/t2.md` .. `rounds/t2e.md`.
+
+| Area | Mechanism | RTL source |
+|---|---|---|
+| DMA read | Gets with 16 source IDs held to the last D beat; broadcast and pixel-repeat writes | `DMA.scala:73-95,290-296`, `XactTracker.scala:69-83`, `BeatMerger.scala` |
+| DMA write | credit released at local read dispatch; 5-entry metadata queue; masked Puts direct to the LLC when no upstream owner, else the coherent proxy | `StoreController.scala:141-194`, `Scratchpad.scala:248-255,444-700`, `DMA.scala:400-584` |
+| Shared bus | A beats round-robin with locked multi-beat Puts; acks and read data share D | `Scratchpad.scala:197-202`, rocket-chip `tilelink/Arbiter.scala:87-114` |
+| Execute | mesh-op counting, standalone vs overlapped PRELOAD, same-bank read conflicts, DMA write priority on single-port SPAD banks, 37-cycle result tail (measured) | `MeshWithDelays.scala:48-56`, `ExecuteController.scala:212-621`, `Scratchpad.scala:137-165,520-547` |
+| ACC | two-port ACC with read-modify-write bank reservation; 8-stage scale; finite mvin scaler | `AccumulatorMem.scala:137-147,326-335`, `AccumulatorScale.scala:98-139`, `Configs.scala:44-45,148` |
+| Loops | two contexts, independent-load lookahead, one RS allocation per edge, bank-local store hazards | `LoopMatmul.scala:808-870`, `LoopConv.scala:1212-1267`, `ReservationStation.scala:237-431` |
+| Ingress | registered queues before the RS (6 edges raw, 4 conv, 3 matmul) | `Controller.scala:131-168` |
+| Host core | `--rocket`: single-issue Minor; RoCC without serialization, 2-entry posted queue, busy-fence interlock; wrong-stream I$ refill detached on redirect | rocket-chip `RocketCore.scala:63-66,293,932`, `LazyRoCC.scala`, `Frontend.scala:86,139-211` |
+| Host memory | 16 KiB 4-way L1s, 512 KiB L2, 16-byte bus without header beat | `SocmGemminiCalibConfig.dts`, rocket-chip `tilelink/Xbar.scala:388-413` |
+
+Timing parameters (`GemminiTiming`, `GemminiRocc.py`): clock 500 MHz; RS 8/16/4
+(`Configs.scala:52-55`); 16 transaction IDs per stream (`Configs.scala:63`); LD/ST
+command trackers 2/2 (`LoadController.scala:84`, `StoreController.scala:141`);
+CONFIG 1 edge (`LoadController.scala:143-149`); EX tags 5, minimum rows 4
+(`MeshWithDelays.scala:48-56`, `ExecuteController.scala:285-301`); SP read delay 4
+(`GemminiConfigs.scala:42`); ACC scale 8 (`Configs.scala:148`); host hit floor 12
+edges (RTL DMA counter measurement, round t2b).
+
+### Residuals
+
+- **resadd -10.9%.** Load completions drift irregularly against RTL (41 clocks early
+  on the first load, 1 on the third, 64 on the sixth), so no fixed latency explains
+  it. Under scaling, RTL writer occupancy is 2,007 ID-cycles vs 648 in the model:
+  the RTL's InclusiveCache L2 (MSHR, directory and SourceD contention between the
+  reader and writer) is not reproduced by gem5's classic cache.
+- **tiled_matmul_ws_At -5.6%.** The first weight tile issues the same 23 Gets and 52
+  beats in both; RTL launches them at clocks 10-38 vs 4-31 and receives the last
+  beat at 104 vs 67. The gap is memory-return timing, not a command-start cost; the
+  same L2 difference is the likely cause.
+- **Held out:** the transposed and stride variants (`_Bt` -14.1%,
+  `resadd_stride` -13.0%) are fast for the same reasons, and `_Bt`'s instruction
+  expansion was not traced on RTL. `conv_perf` -9.6% is a long run whose error
+  accumulates from the conv inter-burst scheduling, which is approximate.
+- **Core:** CPU-only conv loops run 15-23% faster than Rocket; Minor's FU and
+  bypass timing is not Rocket's. Gemmini regions are gated, the CPU loops are not.
