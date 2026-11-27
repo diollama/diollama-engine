@@ -21,8 +21,9 @@
  *      Results may depend on it, so a new host is checked against
  *      StandaloneHost on the same command trace.
  *   7. Device state (local memory, configuration, queues) is not
- *      serialized. A host must not checkpoint, restore or switch CPUs
- *      in a run that contains a Device.
+ *      serialized. A host may drain (switch CPUs) only while the device
+ *      is quiescent; a checkpoint is meaningful only before the first
+ *      command, since restore starts from an empty device.
  *   8. schedule_wakeup() is sent once per tick and never repeated, so a
  *      host must keep every requested tick, not only the earliest one.
  *      (A gem5 host that kept one event and dropped later ticks left the

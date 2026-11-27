@@ -11,7 +11,7 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential git m4 scons cmake ninja-build pkg-config \
+        build-essential ca-certificates git m4 scons cmake ninja-build pkg-config \
         python3 python3-dev python-is-python3 \
         zlib1g-dev libprotobuf-dev protobuf-compiler libgoogle-perftools-dev \
         libboost-all-dev libhdf5-serial-dev libpng-dev libelf-dev \

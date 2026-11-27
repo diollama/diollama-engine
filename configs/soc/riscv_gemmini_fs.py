@@ -1,0 +1,109 @@
+"""RISC-V Linux (full system) + Gemmini (RoCC) SoC.
+
+    gem5.opt configs/soc/riscv_gemmini_fs.py [--cpu minor|timing]
+             [--trace trace.json] [--togsim-trace togsim.log] [--serial]
+             <static riscv64 Linux binary> [more binaries...]
+
+Boots Ubuntu 24.04 (gem5 resource riscv-ubuntu-24.04-boot) on an atomic
+core, switches to the measured core type once boot finishes, then runs
+every binary in order as a user process. Binaries travel inside the m5
+readfile script (base64), so the disk image is not modified. Around each
+binary the script resets and dumps gem5 stats, so stats.txt holds one
+block per binary, and prints "SOCM <name> exit=<code>" on the console.
+"""
+
+import argparse
+import base64
+from pathlib import Path
+
+from gem5.components.boards.riscv_board import RiscvBoard
+from gem5.components.cachehierarchies.classic.private_l1_private_l2_walk_cache_hierarchy import (
+    PrivateL1PrivateL2WalkCacheHierarchy,
+)
+from gem5.components.memory import DualChannelDDR4_2400
+from gem5.components.processors.cpu_types import CPUTypes
+from gem5.components.processors.simple_switchable_processor import (
+    SimpleSwitchableProcessor,
+)
+from gem5.isas import ISA
+from gem5.resources.resource import obtain_resource
+from gem5.simulate.exit_handler import ExitHandler, ExitHypercall
+from gem5.simulate.simulator import Simulator
+from gem5.utils.override import overrides
+from m5.objects import GemminiRocc
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--cpu", choices=["minor", "timing"], default="minor")
+parser.add_argument("--clock", default="1GHz")
+parser.add_argument("--trace", default="")
+parser.add_argument("--togsim-trace", default="")
+parser.add_argument("--serial", action="store_true")
+parser.add_argument("binaries", nargs="+", type=Path)
+args = parser.parse_args()
+
+
+def guest_script(binaries):
+    m5 = "M5=$(command -v m5 || command -v gem5-bridge)"
+    lines = ["#!/bin/bash", m5]
+    for path in binaries:
+        payload = base64.b64encode(path.read_bytes()).decode()
+        lines += [
+            f"base64 -d > /tmp/{path.name} <<'SOCM_EOF'",
+            payload,
+            "SOCM_EOF",
+            f"chmod +x /tmp/{path.name}",
+            "$M5 resetstats",
+            f"/tmp/{path.name}",
+            f'echo "SOCM {path.name} exit=$?"',
+            "$M5 dumpstats",
+        ]
+    lines.append("$M5 exit")
+    return "\n".join(lines) + "\n"
+
+
+cpu = {"minor": CPUTypes.MINOR, "timing": CPUTypes.TIMING}[args.cpu]
+processor = SimpleSwitchableProcessor(
+    starting_core_type=CPUTypes.ATOMIC,
+    switch_core_type=cpu,
+    isa=ISA.RISCV,
+    num_cores=1,
+    clk_freq=args.clock,
+)
+board = RiscvBoard(
+    clk_freq=args.clock,
+    processor=processor,
+    memory=DualChannelDDR4_2400(size="3GiB"),
+    cache_hierarchy=PrivateL1PrivateL2WalkCacheHierarchy(
+        l1d_size="32KiB", l1i_size="32KiB", l2_size="512KiB"
+    ),
+)
+
+workload = obtain_resource("riscv-ubuntu-24.04-boot", resource_version="2.0.0")
+params = dict(workload.get_parameters())
+params["readfile_contents"] = guest_script(args.binaries)
+board.set_kernel_disk_workload(**params)
+
+# DMA joins the board's I/O bus, which the cache hierarchy connects to
+# memory through its coherent I/O cache.
+board.gemmini = GemminiRocc(
+    trace_file=args.trace,
+    togsim_trace_file=args.togsim_trace,
+    serial=args.serial,
+)
+board.gemmini.dma = board.get_io_bus().cpu_side_ports
+
+
+class SwitchAfterBoot(ExitHandler, hypercall=ExitHypercall.AFTER_BOOT):
+    @overrides(ExitHandler)
+    def _process(self, simulator):
+        print("SOCM boot done: switching to", args.cpu)
+        processor.switch()
+
+    @overrides(ExitHandler)
+    def _exit_simulation(self):
+        return False
+
+
+simulator = Simulator(board=board)
+simulator.run()
+print("SOCM simulation ended")

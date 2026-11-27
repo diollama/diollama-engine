@@ -14,8 +14,10 @@
  *             page table of the issuing hart and sent through a DmaPort
  *   fence     a fence on a hart suspends it until the device is quiescent
  *
- * Limits: SE mode only, no checkpoint or CPU switching, and the core-side
- * wait is safe on TimingSimple and Minor (not O3).
+ * Limits: the core-side wait is safe on TimingSimple and Minor (not O3).
+ * Drain (CPU switch, checkpoint) completes only while the device is idle
+ * and no hart is parked; device state is not serialized, so a checkpoint
+ * is only meaningful before the first command.
  */
 
 #ifndef __BRIDGE_GEM5_GEMMINI_ROCC_HH__
@@ -54,6 +56,7 @@ class GemminiRocc : public ClockedObject,
     Port &getPort(const std::string &if_name,
                   PortID idx = InvalidPortID) override;
     void init() override;
+    DrainState drain() override;
 
     std::optional<uint64_t> issue(ThreadContext *tc, uint32_t inst,
                                   uint64_t rs1, uint64_t rs2) override;
@@ -71,6 +74,8 @@ class GemminiRocc : public ClockedObject,
 
   private:
     void wakeWaiters();
+    bool idle() const;
+    void signalIfDrained();
     void startTransfer(socmulator::npu::IssuedMemoryRequest issued);
     void finishTransfer(uint64_t id, socmulator::npu::MemoryOp op,
                         std::shared_ptr<std::vector<uint8_t>> data, bool ok);

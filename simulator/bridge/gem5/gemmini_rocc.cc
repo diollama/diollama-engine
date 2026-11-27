@@ -7,10 +7,10 @@
 #include "base/trace.hh"
 #include "cpu/thread_context.hh"
 #include "debug/GemminiRocc.hh"
-#include "mem/page_table.hh"
+#include "arch/generic/mmu.hh"
+#include "mem/request.hh"
 #include "sim/core.hh"
 #include "sim/cur_tick.hh"
-#include "sim/process.hh"
 #include "sim/sim_exit.hh"
 #include "sim/system.hh"
 
@@ -203,19 +203,44 @@ GemminiRocc::busy() const
     return !device.quiescent();
 }
 
+/* From RoccRetry at commit: the device may have drained since execute. */
 void
 GemminiRocc::suspendUntilIdle(ThreadContext *tc)
 {
+    if (!busy())
+        return;
+    for (const auto &[waiting, since] : fenced)
+        if (waiting == tc)
+            return tc->quiesce();          /* re-run after an early wake */
     ++stats.fences;
     fenced.emplace_back(tc, curTick());
     tc->quiesce();
+}
+
+bool
+GemminiRocc::idle() const
+{
+    return device.quiescent() && waiters.empty() && fenced.empty();
+}
+
+DrainState
+GemminiRocc::drain()
+{
+    return idle() ? DrainState::Drained : DrainState::Draining;
+}
+
+void
+GemminiRocc::signalIfDrained()
+{
+    if (drainState() == DrainState::Draining && idle())
+        signalDrainDone();
 }
 
 void
 GemminiRocc::wakeIdleHarts()
 {
     if (fenced.empty() || busy())
-        return;
+        return signalIfDrained();
     for (auto [tc, since] : fenced) {
         stats.fenceWaitTicks += curTick() - since;
         if (tracer)
@@ -223,6 +248,7 @@ GemminiRocc::wakeIdleHarts()
         tc->activate();
     }
     fenced.clear();
+    signalIfDrained();
 }
 
 /* ---- DeviceHost --------------------------------------------------------- */
@@ -286,8 +312,13 @@ GemminiRocc::model_fault(npu::Tick now, uint64_t command_id, const char *reason)
 
 /*
  * One MemoryRequest may cross a page; each page-contiguous piece is
- * translated on its own through the issuing hart's SE page table and sent
- * as one DmaPort action. The request completes when every piece has.
+ * translated on its own through the issuing hart's MMU (the SE page table,
+ * or in FS a page walk with that hart's satp) and sent as one DmaPort
+ * action. The request completes when every piece has.
+ *
+ * Translation happens when the DMA starts, with the hart's current
+ * address space: exact while one process owns the accelerator (the RTL
+ * instead carries the issuing context with each command).
  */
 void
 GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
@@ -300,18 +331,22 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
     auto hart = harts.find(req.hart_id);
     panic_if(hart == harts.end(), "%s: DMA for unknown hart %d",
              name(), req.hart_id);
-    Process *process = hart->second->getProcessPtr();
-    fatal_if(!process, "%s: SE mode required (no process)", name());
+    ThreadContext *tc = hart->second;
+    const auto mode = write ? BaseMMU::Write : BaseMMU::Read;
 
     struct Piece { Addr paddr; uint32_t offset; uint32_t size; };
     std::vector<Piece> pieces;
-    const Addr page = process->pTable->pageSize();
+    constexpr Addr page = 4096;            /* RISC-V base page */
     for (uint32_t off = 0; off < req.size; ) {
         const Addr vaddr = req.address + off;
         const uint32_t size = std::min<uint64_t>(req.size - off,
                                                  page - vaddr % page);
-        Addr paddr;
-        if (!process->pTable->translate(vaddr, paddr)) {
+        auto translation = std::make_shared<Request>(
+            vaddr, size, 0, Request::funcRequestorId, 0, tc->contextId());
+        const Fault fault =
+            tc->getMMUPtr()->translateFunctional(translation, tc, mode);
+        const Addr paddr = translation->getPaddr();
+        if (fault != NoFault) {
             warn("%s: DMA to unmapped address %#x", name(), vaddr);
             const uint64_t id = issued.id;
             schedule(new EventFunctionWrapper(
