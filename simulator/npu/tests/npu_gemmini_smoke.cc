@@ -1133,10 +1133,47 @@ static void ex_pipeline_timing()
     }
 }
 
+/*
+ * Internal counter events, clock 1000, 16-byte DMA beat:
+ *   CONFIG_LD  LD busy 0 -> 1000
+ *   MVIN 16x16 LD busy 1000 -> 17000 (finish edge after the last read)
+ * so LOAD_ACTIVE_CYCLE (9) = 16 rows sent, MAIN_LD_CYCLES (1, LD alone
+ * busy) = 17 and MAIN_LD_ST_CYCLES (4) = 0. Configure and reset zero.
+ */
+static void counters_count_internal_events()
+{
+    Rig rig;
+    const Matrix a = random_matrix(16, 16, 131, -128, 127);
+    store(rig.host, 0x1000, 16, a, 1);
+
+    auto counter = [&](uint64_t options) {
+        rig.cmd(126, options, 0, true, 5);
+        rig.run_clean();
+        return rig.host.responses.back().value;
+    };
+    auto config = [](uint64_t slot, uint64_t event) { return event << 12 | slot << 4 | 8; };
+
+    counter(config(0, 9));
+    counter(config(1, 1));
+    counter(config(2, 4));
+    rig.config_ld(0, 16);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    rig.run_clean();
+
+    CHECK(counter(0u << 4) == 16);
+    CHECK(counter(1u << 4) == 17);
+    CHECK(counter(2u << 4) == 0);
+    CHECK(counter(config(1, 1)) == 17);          /* read old value, then zero */
+    CHECK(counter(1u << 4) == 0);
+    CHECK(counter(1) == 16);                     /* reset: slot 0 read first */
+    CHECK(counter(0u << 4) == 0);
+}
+
 int main()
 {
     transposed_operands_match_oracle();
     counters_respond_and_snapshot();
+    counters_count_internal_events();
     convolution_matches_oracle();
     convolution_unsupported_flags_fault();
     convolution_spatial_tiles_and_partitions();

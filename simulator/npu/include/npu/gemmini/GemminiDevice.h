@@ -235,6 +235,9 @@ private:
     void  expand_loop_ws(const Queued &q);
     void  expand_loop_conv(const Queued &q);
     void  do_counter(const RawCommand &cmd);
+    bool  event_active(uint8_t event) const;
+    Tick  event_ticks(uint8_t event) const;
+    void  track_activity();
     Entry make_entry(const Queued &q);
     bool  conflicts(const Entry &newer, const Entry &older) const;
     void  try_issue();
@@ -313,18 +316,38 @@ private:
     bool     alloc_a_transpose_     = false;
     bool     alloc_b_transpose_     = false;
 
-    /* CounterFile: selectors survive reset; snapshots do not. External
-     * selectors 1/2/3 are current LD/ST/EX RS occupancy, not lifetime totals.
-     * All internal events and other external events return zero: RTL stalls,
-     * bus traffic and controller cycles are not reproduced by this timing model. */
+    /* CounterFile: selectors survive reset; snapshots do not; configure and
+     * reset zero a counter (CounterFile.scala). External selectors 1/2/3 are
+     * current LD/ST/EX RS occupancy. Internal events the model reproduces:
+     *
+     *   1..7   MAIN_*_CYCLES  which of LD / ST / EX have a busy slot
+     *                         (exclusive combinations, Controller.scala)
+     *   9, 12  LOAD/STORE_ACTIVE_CYCLE  DMA beats the controller has sent
+     *
+     * Every other event (DMA, TLB, scratchpad waits, pooling) returns zero:
+     * this timing model does not reproduce those stalls. */
     struct Counter
     {
         uint8_t  event    = 0;
         bool     external = false;
         uint32_t snapshot = 0;
+        Tick     base     = 0;             /* event_ticks() when zeroed   */
     };
     Counter counters_[8];
     bool    counter_snapshot_ = false;
+
+    /* Busy states change only inside device entry points, so each entry
+     * first closes the state that held since the previous entry. */
+    static constexpr unsigned EVENTS = 13;
+    struct Activity
+    {
+        bool on    = false;
+        Tick since = 0;
+        Tick total = 0;
+    };
+    Activity activity_[EVENTS];
+    Tick     last_entry_ = 0;
+    Tick     sent_ticks_[3] = {0, 0, 0};   /* DMA beat time, by Queue     */
 };
 
 } /* namespace socmulator::npu::gemmini */

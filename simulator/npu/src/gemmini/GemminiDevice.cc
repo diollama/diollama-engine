@@ -146,6 +146,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
  */
 Accept GemminiDevice::accept(const RawCommand &command)
 {
+    track_activity();
     const auto decoded = isa::decode_command(command, Architecture::Gemmini);
     if (decoded.status != DecodeStatus::Ok) {
         raise_fault(command.command_id, decode_reason(decoded.status));
@@ -228,11 +229,63 @@ Accept GemminiDevice::accept(const RawCommand &command)
  * reset/config/snapshot writes. CounterFile's take_value uses the addressed
  * slot's external bit even when capturing all slots; preserve that RTL detail.
  */
+/* Is internal counter @event counting right now (see counters_)? */
+bool GemminiDevice::event_active(uint8_t event) const
+{
+    auto busy = [&](Queue q) {
+        return std::any_of(units_.begin(), units_.end(),
+                           [&](const Unit &u) { return u.busy && u.queue == q; });
+    };
+    const bool ld = busy(Queue::Load), st = busy(Queue::Store), ex = busy(Queue::Execute);
+    switch (event) {
+    case 1:  return  ld && !st && !ex;
+    case 2:  return !ld &&  st && !ex;
+    case 3:  return !ld && !st &&  ex;
+    case 4:  return  ld &&  st && !ex;
+    case 5:  return  ld && !st &&  ex;
+    case 6:  return !ld &&  st &&  ex;
+    case 7:  return  ld &&  st &&  ex;
+    default: return false;
+    }
+}
+
+/* Ticks internal counter @event has counted since construction. */
+Tick GemminiDevice::event_ticks(uint8_t event) const
+{
+    if (event == 9)
+        return sent_ticks_[int(Queue::Load)];
+    if (event == 12)
+        return sent_ticks_[int(Queue::Store)];
+    if (event >= EVENTS)
+        return 0;
+    const Activity &a = activity_[event];
+    return a.total + (a.on ? now() - a.since : 0);
+}
+
+/* At the start of an entry point: close the busy states that held since the last one. */
+void GemminiDevice::track_activity()
+{
+    for (uint8_t e = 1; e <= 7; ++e) {
+        Activity  &a  = activity_[e];
+        const bool on = event_active(e);
+        if (on == a.on)
+            continue;
+        if (a.on)
+            a.total += last_entry_ - a.since;
+        else
+            a.since = last_entry_;
+        a.on = on;
+    }
+    last_entry_ = now();
+}
+
 void GemminiDevice::do_counter(const RawCommand &cmd)
 {
     const auto f = isa::decode_counter(cmd.rs1);
     auto live = [&](const Counter &c, bool external) -> uint32_t {
-        if (!external || c.event < 1 || c.event > 3)
+        if (!external)
+            return uint32_t((event_ticks(c.event) - c.base) / timing_.clock.period);
+        if (c.event < 1 || c.event > 3)
             return 0;
         const Queue queue = c.event == 1 ? Queue::Load :
                             c.event == 2 ? Queue::Store : Queue::Execute;
@@ -244,8 +297,10 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
                                               live(selected, selected.external);
     if (f.reset) {
         counter_snapshot_ = false;
-        for (Counter &c : counters_)
+        for (Counter &c : counters_) {
             c.snapshot = 0;
+            c.base     = event_ticks(c.event);
+        }
     } else if (f.snapshot_reset) {
         counter_snapshot_ = false;
     } else if (f.snapshot_take) {
@@ -256,6 +311,7 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
     if (f.configure) {
         selected.event    = f.event;
         selected.external = f.external;
+        selected.base     = event_ticks(f.event);
     }
     respond(cmd.command_id, value);
 }
@@ -496,6 +552,7 @@ std::optional<Tick> GemminiDevice::next_event() const
  */
 void GemminiDevice::process_event()
 {
+    track_activity();
     Unit *next = nullptr;
     for (Unit &u : units_) {
         const bool has_event = u.phase == Phase::Start || u.phase == Phase::Finish ||
@@ -523,6 +580,7 @@ void GemminiDevice::process_event()
  */
 void GemminiDevice::memory_responded()
 {
+    track_activity();
     while (auto response = memory_port().poll_response()) {
         active_ = nullptr;
         for (Unit &u : units_)
@@ -961,6 +1019,7 @@ void GemminiDevice::submit_chunks()
         cur().in_flight.emplace(*id, c);
         trace(MemoryEvent{0, *id, request.command_id, cur().op, c.address, c.size, false});
         dma_free_[q] = edge_after_cycles((c.size + beat - 1) / beat);
+        sent_ticks_[q] += uint64_t((c.size + beat - 1) / beat) * timing_.clock.period;
         cur().to_submit.pop_front();
     }
     active_->pace_wait = false;
