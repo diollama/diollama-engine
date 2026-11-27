@@ -1,7 +1,12 @@
-"""RISC-V core + Gemmini (RoCC) SoC in gem5 SE mode.
+"""RISC-V core + Gemmini (RoCC) SoC in gem5 SE mode or bare metal.
 
     gem5.opt configs/soc/riscv_gemmini_se.py [--cpu minor|timing]
-             [--caches] <static riscv64 binary> [args...]
+             [--caches] [--bare-metal] <binary> [args...]
+
+SE mode runs a static riscv64 Linux binary with emulated syscalls.
+--bare-metal runs a bare-metal ELF instead (full system, no OS): it
+starts at its entry point in machine mode with physical memory at
+0x80000000, and printf / exit go through RISC-V semihosting.
 
 The exit code of the simulated program becomes gem5's exit code; a
 Gemmini model fault ends the run with code 1.
@@ -27,6 +32,9 @@ parser.add_argument("--togsim-trace", default="",
                          "file in the output directory")
 parser.add_argument("--serial", action="store_true",
                     help="Gemmini runs one command at a time (reference)")
+parser.add_argument("--bare-metal", action="store_true",
+                    help="run a bare-metal ELF (semihosting I/O) instead of "
+                         "an SE-mode Linux binary")
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
@@ -35,11 +43,18 @@ system = System()
 system.clk_domain = SrcClockDomain(clock=args.clock,
                                    voltage_domain=VoltageDomain())
 system.mem_mode = "timing"
-system.mem_ranges = [AddrRange("2GiB")]
+system.mem_ranges = [AddrRange(0x80000000 if args.bare_metal else 0,
+                               size="2GiB")]
 
 cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU}
 system.cpu = cpu_class[args.cpu]()
 system.membus = SystemXBar()
+if args.bare_metal:
+    # Physical addresses with no device (e.g. 0, reached by a wrong-path
+    # load) get an error response, as on a real bus, instead of aborting
+    # gem5; a committed access then raises an access fault.
+    system.membus.badaddr_responder = BadAddr()
+    system.membus.default = system.membus.badaddr_responder.pio
 system.gemmini = GemminiRocc(trace_file=args.trace,
                              togsim_trace_file=args.togsim_trace,
                              serial=args.serial)
@@ -81,12 +96,15 @@ system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
 system.mem_ctrl.port = system.membus.mem_side_ports
 system.system_port = system.membus.cpu_side_ports
 
-system.workload = SEWorkload.init_compatible(args.binary)
-process = Process(cmd=[args.binary] + args.args)
-system.cpu.workload = process
+if args.bare_metal:
+    system.workload = RiscvBareMetal(bootloader=args.binary,
+                                     semihosting=RiscvSemihosting())
+else:
+    system.workload = SEWorkload.init_compatible(args.binary)
+    system.cpu.workload = Process(cmd=[args.binary] + args.args)
 system.cpu.createThreads()
 
-root = Root(full_system=False, system=system)
+root = Root(full_system=args.bare_metal, system=system)
 m5.instantiate()
 event = m5.simulate()
 print(f"Exiting @ tick {m5.curTick()} because {event.getCause()} "

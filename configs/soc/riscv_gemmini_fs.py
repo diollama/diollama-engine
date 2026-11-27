@@ -2,11 +2,18 @@
 
     gem5.opt configs/soc/riscv_gemmini_fs.py [--cpu minor|timing]
              [--trace trace.json] [--togsim-trace togsim.log] [--serial]
+             [--checkpoint-out DIR | --restore DIR]
              <static riscv64 Linux binary> [more binaries...]
 
 Boots Ubuntu 24.04 (gem5 resource riscv-ubuntu-24.04-boot) on an atomic
 core, switches to the measured core type once boot finishes, then runs
-every binary in order as a user process. Binaries travel inside the m5
+every binary in order as a user process.
+
+--checkpoint-out DIR saves a checkpoint when boot finishes (before the
+first Gemmini command, so the device is empty) and exits. --restore DIR
+starts from it on the measured core; the binaries still arrive through
+readfile after the restore, so one checkpoint serves every test. The
+board options (memory, cores) must match the run that saved it. Binaries travel inside the m5
 readfile script (base64), so the disk image is not modified. Around each
 binary the script resets and dumps gem5 stats, so stats.txt holds one
 block per binary, and prints "SOCM <name> exit=<code>" on the console.
@@ -38,6 +45,9 @@ parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--trace", default="")
 parser.add_argument("--togsim-trace", default="")
 parser.add_argument("--serial", action="store_true")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--checkpoint-out", type=Path)
+mode.add_argument("--restore", type=Path)
 parser.add_argument("binaries", nargs="+", type=Path)
 args = parser.parse_args()
 
@@ -63,7 +73,7 @@ def guest_script(binaries):
 
 cpu = {"minor": CPUTypes.MINOR, "timing": CPUTypes.TIMING}[args.cpu]
 processor = SimpleSwitchableProcessor(
-    starting_core_type=CPUTypes.ATOMIC,
+    starting_core_type=cpu if args.restore else CPUTypes.ATOMIC,
     switch_core_type=cpu,
     isa=ISA.RISCV,
     num_cores=1,
@@ -81,6 +91,8 @@ board = RiscvBoard(
 workload = obtain_resource("riscv-ubuntu-24.04-boot", resource_version="2.0.0")
 params = dict(workload.get_parameters())
 params["readfile_contents"] = guest_script(args.binaries)
+if args.restore:
+    params["checkpoint"] = args.restore
 board.set_kernel_disk_workload(**params)
 
 # DMA joins the board's I/O bus, which the cache hierarchy connects to
@@ -96,12 +108,16 @@ board.gemmini.dma = board.get_io_bus().cpu_side_ports
 class SwitchAfterBoot(ExitHandler, hypercall=ExitHypercall.AFTER_BOOT):
     @overrides(ExitHandler)
     def _process(self, simulator):
+        if args.checkpoint_out:
+            print("SOCM boot done: saving checkpoint to", args.checkpoint_out)
+            simulator.save_checkpoint(args.checkpoint_out)
+            return
         print("SOCM boot done: switching to", args.cpu)
         processor.switch()
 
     @overrides(ExitHandler)
     def _exit_simulation(self):
-        return False
+        return bool(args.checkpoint_out)
 
 
 simulator = Simulator(board=board)

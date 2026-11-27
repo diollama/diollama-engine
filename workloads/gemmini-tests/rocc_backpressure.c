@@ -9,7 +9,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifndef BAREMETAL
 #include <sys/mman.h>
+#endif
 
 #include "include/gemmini_testutils.h"
 
@@ -20,10 +22,12 @@ static elem_t Out[COPIES][DIM][DIM] row_align(1);
 
 int main(void)
 {
+#ifndef BAREMETAL
     if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
         perror("mlockall failed");
         exit(1);
     }
+#endif
 
     for (size_t i = 0; i < DIM; ++i)
         for (size_t j = 0; j < DIM; ++j)

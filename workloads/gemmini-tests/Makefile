@@ -1,7 +1,10 @@
-# Static riscv64 Linux builds of selected gemmini-rocc-tests for gem5 SE.
+# Builds of selected gemmini-rocc-tests for gem5: static riscv64 Linux
+# binaries (SE mode, Linux FS) or, with BAREMETAL=1, bare-metal ELFs
+# (picolibc + RISC-V semihosting) for configs/soc/riscv_gemmini_se.py
+# --bare-metal.
 #
 #   make GEMMINI_TESTS=<gemmini-rocc-tests> GEMMINI_INCLUDE=<C headers> \
-#        [TESTS="mvin_mvout ..."] [OUT=build]
+#        [TESTS="mvin_mvout ..."] [OUT=build] [BAREMETAL=1]
 #
 # GEMMINI_INCLUDE is the C gemmini.h set (RISC-V-DynDNN-gemmini-include);
 # the tests include it as "include/gemmini_testutils.h".
@@ -9,7 +12,7 @@
 DYN ?= ../../..
 GEMMINI_TESTS ?= $(DYN)/reference/gemmini-aisa-aisa-customizations/software/gemmini-rocc-tests
 GEMMINI_INCLUDE ?= $(DYN)/reference/RISC-V-DynDNN-gemmini-include
-CC := riscv64-linux-gnu-gcc
+BAREMETAL ?= 0
 OUT ?= build
 
 TESTS ?= mvin_mvout mvin_mvout_stride mvin_mvout_block_stride \
@@ -23,6 +26,18 @@ CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
           -I$(GEMMINI_TESTS)/riscv-tests/env \
           -I$(GEMMINI_TESTS)/riscv-tests/benchmarks/common
 LDLIBS := -lm
+
+ifeq ($(BAREMETAL),1)
+# Code at the board's DRAM base 0x80000000, data and a 64 KiB stack above it.
+CC := riscv64-unknown-elf-gcc
+CFLAGS := $(filter-out -static,$(CFLAGS)) -mabi=lp64d -mcmodel=medany \
+          -DBAREMETAL --specs=picolibc.specs --oslib=semihost \
+          -Wl,--defsym=__flash=0x80000000 -Wl,--defsym=__flash_size=0x1000000 \
+          -Wl,--defsym=__ram=0x81000000 -Wl,--defsym=__ram_size=0x4000000 \
+          -Wl,--defsym=__stack_size=0x10000
+else
+CC := riscv64-linux-gnu-gcc
+endif
 
 # Directed tests kept in this directory.
 LOCAL_TESTS ?= rocc_backpressure
