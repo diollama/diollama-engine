@@ -8,9 +8,12 @@
 #include "cpu/thread_context.hh"
 #include "debug/GemminiRocc.hh"
 #include "arch/generic/mmu.hh"
+#include "arch/riscv/isa.hh"
+#include "arch/riscv/regs/misc.hh"
 #include "mem/request.hh"
 #include "sim/core.hh"
 #include "sim/cur_tick.hh"
+#include "sim/full_system.hh"
 #include "sim/sim_exit.hh"
 #include "sim/system.hh"
 
@@ -130,6 +133,8 @@ GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
 {
     const uint32_t hart = tc->contextId();
     harts[hart] = tc;
+    issuers[hart] = {tc->readMiscRegNoEffect(RiscvISA::MISCREG_SATP),
+                     tc->readMiscRegNoEffect(RiscvISA::MISCREG_PRV)};
 
     if (auto w = waiters.find(hart); w != waiters.end()) {
         if (w->second.response) {
@@ -326,9 +331,10 @@ GemminiRocc::model_fault(npu::Tick now, uint64_t command_id, const char *reason)
  * or in FS a page walk with that hart's satp) and sent as one DmaPort
  * action. The request completes when every piece has.
  *
- * Translation happens when the DMA starts, with the hart's current
- * address space: exact while one process owns the accelerator (the RTL
- * instead carries the issuing context with each command).
+ * Translation uses the address space the hart had when it last issued a
+ * command (satp and privilege mode, MPRV off), not the one it runs when the
+ * DMA starts: the OS may have switched to another process, the kernel or
+ * M-mode firmware by then. Exact while one process owns the accelerator.
  */
 void
 GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
@@ -343,6 +349,35 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
              name(), req.hart_id);
     ThreadContext *tc = hart->second;
     const auto mode = write ? BaseMMU::Write : BaseMMU::Read;
+
+    /* Swap the issuer's satp/privilege in for the functional walks only;
+     * restored before anything else observes the hart. */
+    struct IssuerView
+    {
+        ThreadContext *tc;
+        RegVal satp, prv, status;
+        IssuerView(ThreadContext *t, const Issuer &i)
+            : tc(t),
+              satp(t->readMiscRegNoEffect(RiscvISA::MISCREG_SATP)),
+              prv(t->readMiscRegNoEffect(RiscvISA::MISCREG_PRV)),
+              status(t->readMiscRegNoEffect(RiscvISA::MISCREG_STATUS))
+        {
+            RiscvISA::STATUS s = status;
+            s.mprv = 0;
+            t->setMiscRegNoEffect(RiscvISA::MISCREG_SATP, i.satp);
+            t->setMiscRegNoEffect(RiscvISA::MISCREG_PRV, i.prv);
+            t->setMiscRegNoEffect(RiscvISA::MISCREG_STATUS, s);
+        }
+        ~IssuerView()
+        {
+            tc->setMiscRegNoEffect(RiscvISA::MISCREG_SATP, satp);
+            tc->setMiscRegNoEffect(RiscvISA::MISCREG_PRV, prv);
+            tc->setMiscRegNoEffect(RiscvISA::MISCREG_STATUS, status);
+        }
+    };
+    std::optional<IssuerView> view;
+    if (FullSystem)
+        view.emplace(tc, issuers.at(req.hart_id));
 
     struct Piece { Addr paddr; uint32_t offset; uint32_t size; };
     std::vector<Piece> pieces;
@@ -368,6 +403,7 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
         pieces.push_back({translation->getPaddr(), off, size});
         off += size;
     }
+    view.reset();
 
     auto remaining = std::make_shared<size_t>(pieces.size());
     const auto cmd = write ? MemCmd::WriteReq : MemCmd::ReadReq;

@@ -103,6 +103,15 @@ class GemminiRocc : public ClockedObject,
     std::unordered_map<uint32_t, Waiter> waiters;   /* by hart */
     uint64_t nextCommandId = 1;
     std::unordered_map<uint32_t, ThreadContext *> harts;
+    /* Address space of the last command each hart issued: its satp and
+     * privilege mode at issue time, which DMA translation uses instead of
+     * whatever the hart runs when the transfer starts. */
+    struct Issuer
+    {
+        RegVal satp = 0;
+        RegVal prv  = 0;
+    };
+    std::unordered_map<uint32_t, Issuer> issuers;
     std::vector<std::pair<ThreadContext *, Tick>> fenced;   /* hart, since */
 
     std::ofstream traceFile;
