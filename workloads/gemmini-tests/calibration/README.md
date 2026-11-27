@@ -62,6 +62,10 @@ python3 -I compare.py rtl-reference.tsv <dir>     # exit 1 if a gated metric is 
 `compare-final.txt`. gem5 flags: `--bare-metal --caches --clock 500MHz
 --iocache-latency 1 --rocket`; tiled tests built with `QUIET_TILED=1`.
 
+Functional results on the calibrated model (ce3fd8a): unit tests 7/7 under clang
+ASan/UBSan and GCC -Werror; bareMetalC 44/44 baremetal, 44/44 SE, 44/44 Linux FS
+(`.omo/inv/run-fs-group.sh`, four groups of 11 from the boot checkpoint).
+
 ### Gated rows (RTL / gem5 cycles)
 
 | Test | Metric | RTL | gem5 | Error |
@@ -109,7 +113,7 @@ matmul loops, +8.1% for the transposed ones, -15% to -23% for the conv loops.
 Each change is a mechanism read from the RTL and checked against an RTL
 measurement (directed patterns, Verilator signal taps, Rocket commit traces), not
 a constant fitted to one row. Per-round detail with RTL file:line references and
-the controls that were tried and rejected: `rounds/t2.md` .. `rounds/t2e.md`.
+the controls that were tried and rejected: `rounds/t2.md` .. `rounds/t2g.md`.
 
 | Area | Mechanism | RTL source |
 |---|---|---|
@@ -142,6 +146,17 @@ edges (RTL DMA counter measurement, round t2b).
   beats in both; RTL launches them at clocks 10-38 vs 4-31 and receives the last
   beat at 104 vs 67. The gap is memory-return timing, not a command-start cost; the
   same L2 difference is the likely cause.
+- **L2 follow-up (rounds t2f, t2g).** RTL taps on the InclusiveCache: in the
+  scaled resadd probe 1,507 of the 2,007 writer ID-cycles fall between the L2
+  accepting a Put and SourceD granting it (grant to ack: 101); in WS At, RTL serves
+  21 beats of the next load before the first load's 52 beats finish. Fewer gem5 L2
+  MSHRs change neither row. A coupled SourceD-arbitration model (MSHR priority plus
+  directory-write-queue backpressure) replayed with recorded requests matches all
+  602 accelerator grants and 418 reader-ID pops cycle for cycle, but in the live
+  guest run it moves resadd to 872 and At to 1,440, both worse, because the classic
+  cache's ownerless hits and the separate local-write schedule do not compose with
+  it. It was not kept. Closing these rows needs a cycle-level InclusiveCache in
+  place of gem5's classic L2, not a parameter.
 - **Held out:** the transposed and stride variants (`_Bt` -14.1%,
   `resadd_stride` -13.0%) are fast for the same reasons, and `_Bt`'s instruction
   expansion was not traced on RTL. `conv_perf` -9.6% is a long run whose error
