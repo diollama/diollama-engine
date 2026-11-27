@@ -92,8 +92,8 @@ struct Rig
     uint64_t       next_id = 1;
 
     explicit Rig(uint32_t dma_in_flight = 16, const NpuConfig &config = gemmini_d16(),
-                 bool serial = false)
-        : host(1 << 20, 100), device(host, config, timing(dma_in_flight, serial))
+                 bool serial = false, std::size_t memory_bytes = 1 << 20)
+        : host(memory_bytes, 100), device(host, config, timing(dma_in_flight, serial))
     {
         host.attach(device);
     }
@@ -613,8 +613,10 @@ static void convolution_matches_oracle()
 {
     for (const bool serial : {true, false})
         for (const uint64_t stride : {1, 2})
-            for (const bool no_bias : {false, true}) {
-                constexpr uint64_t batches = 2, in_dim = 5, inch = 19, och = 21, kernel = 3;
+            for (const uint64_t flags : {0, 1, 0x200, 0x201, 0x300, 0x301}) {
+                constexpr uint64_t batches = 2, in_dim = 5, och = 21, kernel = 3;
+                const uint64_t inch = flags >> 8 ? 3 : 19;
+                const bool no_bias = flags & 1;
                 constexpr uint64_t is = 23, ws = 25, os = 27, pad = 1;
                 const uint64_t od = (in_dim + 2 * pad - kernel) / stride + 1;
                 const uint64_t trailing = od * stride + kernel - 1 - pad - in_dim;
@@ -658,7 +660,7 @@ static void convolution_matches_oracle()
                         is << 48 | ws << 32 | os << 16 | od);
                 rig.cmd(20, 0x20000, 0x40000);
                 rig.cmd(21, 0x30000, 0x10000);
-                rig.cmd(15, uint64_t(no_bias), 1);
+                rig.cmd(15, flags, 1);
                 const uint64_t loop_id = rig.next_id - 1;
                 rig.run_clean();
                 CHECK(load(rig.host, 0x40000, os, batches * od * od, och, 1) == want);
@@ -675,11 +677,109 @@ static void convolution_matches_oracle()
             }
 }
 
+/* conv_stride.cmds, changing only the four DRAM pointer operands.
+ * Input is NHWC, flattened weights HWIO, and bias is 32-bit acc_t. */
+static void convolution_captured_strides_match_oracle()
+{
+    constexpr uint64_t batches = 2, in_dim = 14, inch = 16, och = 18;
+    constexpr uint64_t kernel = 3, od = 7, is = 22, ws = 32, os = 20;
+    const Matrix input = random_matrix(batches * in_dim * in_dim, inch, 181, -2, 2);
+    const Matrix weights = random_matrix(kernel * kernel * inch, och, 182, -2, 2);
+    const Matrix bias = random_matrix(1, och, 183, -300, 300);
+    Matrix want(batches * od * od, std::vector<int64_t>(os, 0));
+    for (uint64_t b = 0; b < batches; ++b)
+        for (uint64_t y = 0; y < od; ++y)
+            for (uint64_t x = 0; x < od; ++x)
+                for (uint64_t oc = 0; oc < och; ++oc) {
+                    int32_t sum = int32_t(bias[0][oc]);
+                    for (uint64_t ky = 0; ky < kernel; ++ky)
+                        for (uint64_t kx = 0; kx < kernel; ++kx) {
+                            const int64_t iy = int64_t(y * 2 + ky) - 1;
+                            const int64_t ix = int64_t(x * 2 + kx) - 1;
+                            if (iy < 0 || ix < 0 || iy >= int64_t(in_dim) || ix >= int64_t(in_dim))
+                                continue;
+                            for (uint64_t ic = 0; ic < inch; ++ic)
+                                sum += int32_t(input[(b * in_dim + iy) * in_dim + ix][ic] *
+                                               weights[(ky * kernel + kx) * inch + ic][oc]);
+                        }
+                    want[(b * od + y) * od + x][oc] =
+                        sum > 127 ? 127 : (sum < -128 ? -128 : sum);
+                }
+
+    Rig rig;
+    store(rig.host, 0x10000, is, input, 1);
+    store(rig.host, 0x20000, ws, weights, 1);
+    store(rig.host, 0x30000, och * 4, bias, 4);
+    rig.cmd(7, 0, 0);
+    rig.cmd(0, 0x2, 0x3f80000000000014);
+    rig.cmd(0, 0x20004, 0x1000000000000);
+    rig.cmd(16, 0x120010000e0002, 0x1000200070007);
+    rig.cmd(17, 0x3000100010000, 0x2000700070012);
+    rig.cmd(18, 0x3000300100001, 0x1000100010000);
+    rig.cmd(19, 0x7000000000001, 0x16002000140007);
+    rig.cmd(20, 0x20000, 0x40000);
+    rig.cmd(21, 0x30000, 0x10000);
+    rig.cmd(15, 0x50100, 0x1);
+    CHECK(rig.next_id == 11);
+    rig.run_clean();
+    CHECK(load(rig.host, 0x40000, os, batches * od * od, os, 1) == want);
+}
+
+/* conv.cmds encodes the first tile of the non-BAREMETAL 224x224 conv.c:
+ * four batches, 8x16 output pixels, and the first 16 of 32 channels. */
+static void convolution_captured_pixel_packing_matches_oracle()
+{
+    constexpr uint64_t batches = 4, in_dim = 224, inch = 3, och = 32;
+    constexpr uint64_t kernel = 3, od = 112, orows = 8, ocols = 16, ochs = 16;
+    const Matrix input = random_matrix(batches * in_dim * in_dim, inch, 191, -2, 2);
+    const Matrix weights = random_matrix(kernel * kernel * inch, och, 192, -2, 2);
+    const Matrix bias = random_matrix(1, och, 193, -300, 300);
+    std::vector<uint8_t> want(batches * od * od * och, 0);
+    for (uint64_t b = 0; b < batches; ++b)
+        for (uint64_t y = 0; y < orows; ++y)
+            for (uint64_t x = 0; x < ocols; ++x)
+                for (uint64_t oc = 0; oc < ochs; ++oc) {
+                    int32_t sum = int32_t(bias[0][oc]);
+                    for (uint64_t ky = 0; ky < kernel; ++ky)
+                        for (uint64_t kx = 0; kx < kernel; ++kx) {
+                            const int64_t iy = int64_t(y * 2 + ky) - 1;
+                            const int64_t ix = int64_t(x * 2 + kx) - 1;
+                            if (iy < 0 || ix < 0 || iy >= int64_t(in_dim) || ix >= int64_t(in_dim))
+                                continue;
+                            for (uint64_t ic = 0; ic < inch; ++ic)
+                                sum += int32_t(input[(b * in_dim + iy) * in_dim + ix][ic] *
+                                               weights[(ky * kernel + kx) * inch + ic][oc]);
+                        }
+                    const int32_t clipped = sum > 127 ? 127 : (sum < -128 ? -128 : sum);
+                    want[((b * od + y) * od + x) * och + oc] = uint8_t(clipped);
+                }
+
+    for (const bool serial : {true, false}) {
+        Rig rig(16, gemmini_d16(), serial, 4 << 20);
+        store(rig.host, 0x1000, inch, input, 1);
+        store(rig.host, 0xa0000, och, weights, 1);
+        store(rig.host, 0xa1000, och * 4, bias, 4);
+        rig.cmd(7, 0, 0);
+        rig.cmd(0, 0x2, 0x3f80000000000020);
+        rig.cmd(0, 0x20004, 0x1000000000000);
+        rig.cmd(16, 0x20000300e00004, 0x1000200700070);
+        rig.cmd(17, 0x3000100010000, 0x4000800100010);
+        rig.cmd(18, 0x3000300030001, 0x100000000);
+        rig.cmd(19, 0x8000000000001, 0x3002000200010);
+        rig.cmd(20, 0xa0000, 0x100000);
+        rig.cmd(21, 0xa1000, 0x1000);
+        rig.cmd(15, 0x10300, 0x1);
+        CHECK(rig.next_id == 11);
+        rig.run_clean();
+        CHECK(rig.host.read_bytes(0x100000, want.size()) == want);
+    }
+}
+
 static void convolution_unsupported_flags_fault()
 {
     for (const auto &flags : std::vector<std::pair<uint64_t, uint64_t>>{
              {0, 0}, {0, 3}, {0, 5}, {2, 1}, {4, 1}, {8, 1}, {16, 1},
-             {32, 1}, {64, 1}, {2u << 8, 1}}) {
+             {32, 1}, {64, 1}, {3u << 16, 1}, {3u << 18, 1}, {1u << 20, 1}}) {
         Rig rig;
         rig.cmd(19, 1, 0);
         rig.cmd(15, flags.first, flags.second);
@@ -1175,6 +1275,8 @@ int main()
     counters_respond_and_snapshot();
     counters_count_internal_events();
     convolution_matches_oracle();
+    convolution_captured_strides_match_oracle();
+    convolution_captured_pixel_packing_matches_oracle();
     convolution_unsupported_flags_fault();
     convolution_spatial_tiles_and_partitions();
     convolution_channel_slices_accumulate();

@@ -340,8 +340,10 @@ bool GemminiDevice::enqueue(const Queued &q)
         }
         case ConfigKind::Load: {
             const auto f = isa::decode_config_ld(q.command.rs1, q.command.rs2);
-            if (f.state_id <= 2)
+            if (f.state_id <= 2) {
                 alloc_block_stride_[f.state_id] = narrow_block_stride(f.block_stride, mem_);
+                alloc_pixel_repeats_[f.state_id] = std::max<uint8_t>(1, f.pixel_repeats);
+            }
             break;
         }
         default:
@@ -668,6 +670,11 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
         e.queue      = Queue::Load;
         e.opa        = range(c.rs2, (blocks ? blocks - 1 : 0) * alloc_block_stride_[id] + m.rows);
+        if (!m.address.is_acc) {
+            const uint64_t floor = m.address.row < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
+            e.opa.start -= std::min<uint64_t>(alloc_pixel_repeats_[id] - 1,
+                                             e.opa.start - floor);
+        }
         e.opa_is_dst = true;
         break;
     }
@@ -1058,10 +1065,13 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
         return reject("MVIN block stride smaller than rows");
     if (dst.address.row + uint64_t(blocks - 1) * ld.block_stride + dst.rows > available)
         return reject("MVIN past the end of local memory");
+    if (ld.pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * ld.pixel_repeats > config_.dim))
+        return reject("MVIN pixel packing outside SPAD row");
 
     cur().dst          = dst;
     cur().elem_bits    = elem_bits;
     cur().block_stride = ld.block_stride;
+    cur().pixel_repeats = ld.pixel_repeats;
     cur().rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
 
     if (cmd.rs1 == 0) {                        /* zero-fill: no memory access */
@@ -1091,8 +1101,19 @@ void GemminiDevice::apply_mvin()
 
             if (dst.address.is_acc)
                 mem_.write_acc(row, src, count, dst.address.accumulate);
-            else
-                mem_.write_spad(row, src, count);
+            else {
+                /* PixelRepeater.scala: shift each pixel into earlier rows,
+                 * preserving unmasked columns; never cross a SPAD half. */
+                const uint64_t floor = row < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
+                std::vector<int64_t> packed(dim);
+                for (uint32_t p = cur().pixel_repeats; p-- > 0;) {
+                    if (p > row - floor)
+                        continue;
+                    mem_.read_spad(row - p, packed.data());
+                    std::copy_n(src, count, packed.data() + p * count);
+                    mem_.write_spad(row - p, packed.data(), dim);
+                }
+            }
         }
     }
 }
@@ -1190,10 +1211,8 @@ void GemminiDevice::do_config(const RawCommand &cmd)
             return fault("CONFIG_LD state id 3 does not exist");
         if (f.scale_bits != FP32_ONE)
             return fault("MVIN scale other than 1.0 not modeled yet");
-        if (f.pixel_repeats > 1)
-            return fault("pixel repeats need first-layer support");
         load_[f.state_id] = {true, f.shrink, narrow_block_stride(f.block_stride, mem_),
-                             f.dram_stride_bytes};
+                             f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats)};
         return;
     }
     case ConfigKind::Store: {

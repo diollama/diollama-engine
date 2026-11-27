@@ -111,6 +111,7 @@ private:
         bool     shrink       = false;
         uint16_t block_stride = 0;
         uint64_t stride       = 0;         /* DRAM bytes between rows      */
+        uint8_t  pixel_repeats = 1;
     };
 
     struct StoreState
@@ -158,6 +159,7 @@ private:
         isa::MatrixOperand dst;
         uint32_t           elem_bits    = 0;
         uint16_t           block_stride = 0;
+        uint8_t            pixel_repeats = 1;
 
         std::vector<std::vector<uint8_t>>    rows;       /* staging buffers */
         std::deque<Chunk>                    to_submit;
@@ -311,6 +313,7 @@ private:
     /* CONFIG values as seen at allocation, for operand ranges (the RTL
      * reads its config registers the same way). */
     uint16_t alloc_block_stride_[3] = {0, 0, 0};
+    uint8_t  alloc_pixel_repeats_[3] = {1, 1, 1};
     uint16_t alloc_a_stride_        = 1;
     uint16_t alloc_c_stride_        = 1;
     bool     alloc_a_transpose_     = false;

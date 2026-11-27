@@ -34,7 +34,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t weights = c.rs1[4], output = c.rs2[4];
     const uint64_t bias = c.rs1[5], input = c.rs2[5];
     const uint64_t rs1 = q.command.rs1, rs2 = q.command.rs2;
-    const uint64_t pixels = (rs1 >> 8) & 0xff;
+    const uint64_t pixels = std::max<uint64_t>(1, (rs1 >> 8) & 0xff);
     const uint64_t a_id = (rs1 >> 18) & 3, b_id = (rs1 >> 16) & 3;
     const bool no_bias = rs1 & 1;
     auto reject = [&](const char *reason) {
@@ -42,10 +42,10 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
         trace_command(q, Stage::Retired, true);
     };
 
-    /* One-pixel rows only; training layouts, rotation, depthwise convolution,
+    /* Training layouts, rotation, depthwise convolution,
      * pooling, downsampling and either dilation have different generators. */
     if ((rs1 & ~uint64_t{0xfff01}) || (rs2 & ~uint64_t{0x19}) ||
-        !(rs2 & 1) || ((rs2 >> 3) & 3) > 1 || pixels > 1 ||
+        !(rs2 & 1) || ((rs2 >> 3) & 3) > 1 ||
         (c.rs1[3] & 0x3ff) != 1 || a_id > 2 || b_id > 2) {
         reject("LOOP_CONV unsupported pooling/dilation/layout/flags");
         return;
@@ -67,6 +67,10 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
 
     const uint64_t dim = config_.dim, in_bytes = config_.input_bits / 8;
     const uint64_t acc_bytes = config_.accumulator_bits / 8;
+    if (pixels > 1 && pixels * kchs > dim) {
+        reject("LOOP_CONV pixel packing exceeds mesh row");
+        return;
+    }
     /* RTL includes the unused trailing stride-1 input pixels in each tile. */
     const uint64_t irows = orows * stride + krows - 1;
     const uint64_t icols = ocols * stride + kcols - 1;
@@ -111,9 +115,10 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
         cmd.rs2 = op2;
         generated_.push_back({cmd, funct, q.command.command_id});
     };
-    auto config_ld = [&](uint64_t state, uint64_t block_stride, uint64_t dram_stride) {
+    auto config_ld = [&](uint64_t state, uint64_t block_stride, uint64_t dram_stride,
+                         uint64_t pixel_repeats = 1) {
         emit(Funct::Config, 0x3f800000ull << 32 | block_stride << 16 |
-                           1u << 8 | state << 3 | 1, dram_stride);
+                           pixel_repeats << 8 | state << 3 | 1, dram_stride);
     };
 
     /* LdBias: broadcast each channel's bias to every output pixel. A zero
@@ -132,7 +137,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     }
     /* LdInput: padded NHWC pixels, channel blocks separated by input_rows. */
     if (input) {
-        config_ld(0, input_rows, in_stride * in_bytes);
+        config_ld(0, input_rows, in_stride * in_bytes, pixels);
         const uint64_t step = std::min(kchs, uint64_t(max_blocks(config_.input_bits)) * dim);
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < irows; ++r)
@@ -170,7 +175,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     /* Execute: reuse each weight tile over batches and output pixels. */
     for (uint64_t ch = 0; ch < ochs; ch += dim)
         for (uint64_t kr = 0; kr < krows; ++kr)
-            for (uint64_t kc = 0; kc < kcols; ++kc)
+            for (uint64_t kc = 0; kc < kcols; kc += pixels)
                 for (uint64_t k = 0; k < kchs; k += dim)
                     for (uint64_t b = 0; b < batches; ++b)
                         for (uint64_t r = 0; r < orows; ++r)
@@ -178,7 +183,8 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                                 const bool fresh = b == 0 && r == 0 && col == 0;
                                 const uint64_t I = std::min(dim, ocols - col);
                                 const uint64_t J = std::min(dim, ochs - ch);
-                                const uint64_t K = std::min(dim, kchs - k);
+                                const uint64_t K = std::min(pixels, kcols - kc) *
+                                                   std::min(dim, kchs - k);
                                 const uint64_t a = a_start + k / dim * input_rows + b * irows * icols +
                                                    (r * stride + kr) * icols + col * stride + kc;
                                 const uint64_t w = b_start + ch / dim * weight_rows +
@@ -190,7 +196,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                                 emit(fresh ? Funct::ComputePreloaded : Funct::ComputeAccumulate,
                                      T(a, K, I), T(garbage, J, I));
                             }
-    /* St: one output-channel block per MVOUT; local block stride is pixels. */
+    /* St: pixel packing changes K only; ACC and MVOUT keep ordinary pixels. */
     if (output)
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < orows; ++r)

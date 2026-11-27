@@ -18,7 +18,12 @@ OUT ?= build
 TESTS ?= mvin_mvout mvin_mvout_stride mvin_mvout_block_stride \
          mvin_mvout_zeros mvin_mvout_acc mvin_mvout_acc_full matmul_ws \
          tiled_matmul_ws tiled_matmul_ws_full_C tiled_matmul_ws_low_D \
-         tiled_matmul_ws_At tiled_matmul_ws_Bt
+         tiled_matmul_ws_At tiled_matmul_ws_Bt \
+         conv conv_rect gemmini_counter
+
+# Not listed: bareMetalC/conv_stride.c passes WEIGHT_STRIDE (32) for a
+# weights_mat declared with OUT_STRIDE (20) columns, and its init_random
+# writes one element past each buffer, so it fails on RTL semantics too.
 
 CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
           -DPREALLOCATE=1 -DMULTITHREAD=1 -DPRINT_TILE=0 \
@@ -50,6 +55,7 @@ $(OUT)/%: %.c gemmini_cycles.c | $(OUT)/inc/include
 # tiled_* tests: the Linux sizes (512^3) take hours on gem5 Minor; BAREMETAL
 # selects their 64^3 sizes (it otherwise only skips mlockall).
 $(OUT)/tiled_%: CFLAGS += -DBAREMETAL
+$(OUT)/conv $(OUT)/conv%: CFLAGS += -DBAREMETAL
 
 # The test body is compiled only for full-width ACC reads.
 $(OUT)/mvin_mvout_acc_full: CFLAGS += -DACC_READ_FULL_WIDTH
