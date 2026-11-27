@@ -64,21 +64,23 @@ $(OUT)/%: %.c gemmini_cycles.c | $(OUT)/inc/include
 $(OUT)/tiled_%: CFLAGS += -DBAREMETAL
 $(OUT)/conv $(OUT)/conv%: CFLAGS += -DBAREMETAL
 
-# The test body is compiled only for full-width ACC reads.
-$(OUT)/mvin_mvout_acc_full: CFLAGS += -DACC_READ_FULL_WIDTH
+# The test bodies are compiled only for full-width ACC reads, which the
+# target config has (acc_read_full_width) but gemmini_params.h omits.
+$(OUT)/mvin_mvout_acc_full $(OUT)/mvin_mvout_acc_full_stride: CFLAGS += -DACC_READ_FULL_WIDTH
 
 # These tests check Gemmini's output right after a gemmini.h routine that,
 # unlike tiled_matmul_outer, ends without gemmini_fence (tiled_conv,
-# tiled_global_average), so the check races the accelerator. Each is built
-# from a copy with gemmini_fence() inserted before the line matching
-# FENCE_BEFORE_<test>.
-FENCED := conv global_average
-FENCE_BEFORE_conv := uint64_t end_gemmini = read_cycles();
+# tiled_conv_dw, tiled_global_average), so the check races the accelerator.
+# Each is built from a copy with gemmini_fence() inserted before the line
+# matching FENCE_BEFORE_<test> (default: the conv*.c timing read).
+FENCED := $(notdir $(basename $(wildcard $(GEMMINI_TESTS)/bareMetalC/conv*.c))) \
+          global_average
 FENCE_BEFORE_global_average := if (!is_same(
+fence_before = $(or $(FENCE_BEFORE_$1),uint64_t end_gemmini = read_cycles();)
 
 $(FENCED:%=$(OUT)/src/%.c): $(OUT)/src/%.c: $(GEMMINI_TESTS)/bareMetalC/%.c
 	@mkdir -p $(@D)
-	sed 's/^\([[:space:]]*\)$(FENCE_BEFORE_$*)/\1gemmini_fence();\n&/' $< > $@
+	sed 's/^\([[:space:]]*\)$(call fence_before,$*)/\1gemmini_fence();\n&/' $< > $@
 	grep -q 'gemmini_fence();' $@
 
 $(FENCED:%=$(OUT)/%): $(OUT)/%: $(OUT)/src/%.c gemmini_cycles.c | $(OUT)/inc/include
