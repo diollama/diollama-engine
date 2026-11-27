@@ -276,10 +276,6 @@ bool GemminiDevice::event_active(uint8_t event) const
 /* Ticks internal counter @event has counted since construction. */
 Tick GemminiDevice::event_ticks(uint8_t event) const
 {
-    if (event == 9)
-        return sent_ticks_[int(Queue::Load)];
-    if (event == 12)
-        return sent_ticks_[int(Queue::Store)];
     if (event >= EVENTS)
         return 0;
     const Activity &a = activity_[event];
@@ -289,9 +285,12 @@ Tick GemminiDevice::event_ticks(uint8_t event) const
 /* At the start of an entry point: close the busy states that held since the last one. */
 void GemminiDevice::track_activity()
 {
-    for (uint8_t e = 1; e <= 7; ++e) {
+    const Tick cycles = now() / timing_.clock.period - last_entry_ / timing_.clock.period;
+    for (auto *stream : {&reader_, &writer_})
+        stream->latency += uint32_t(cycles * stream->outstanding);
+    for (uint8_t e : {1, 2, 3, 4, 5, 6, 7, 13}) {
         Activity  &a  = activity_[e];
-        const bool on = event_active(e);
+        const bool on = e == 13 ? store_.config.pool_stride != 0 : event_active(e);
         if (on == a.on)
             continue;
         if (a.on)
@@ -309,6 +308,12 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
     auto live = [&](const Counter &c, bool external) -> uint32_t {
         if (!external)
             return uint32_t((event_ticks(c.event) - c.base) / timing_.clock.period);
+        switch (c.event) {
+        case 4: return reader_.bytes;
+        case 5: return writer_.bytes;
+        case 6: return reader_.latency;
+        case 7: return writer_.latency;
+        }
         if (c.event < 1 || c.event > 3)
             return 0;
         const Queue queue = c.event == 1 ? Queue::Load :
@@ -320,6 +325,7 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
     const uint32_t value = counter_snapshot_ ? selected.snapshot :
                                               live(selected, selected.external);
     if (f.reset) {
+        reader_.bytes = writer_.bytes = reader_.latency = writer_.latency = 0;
         counter_snapshot_ = false;
         for (Counter &c : counters_) {
             c.snapshot = 0;
@@ -643,14 +649,13 @@ void GemminiDevice::process_event()
     } else {
         active_         = next;
         next->pace_wait = false;
-        submit_chunks();
+        dma_edge();
     }
 }
 
 /*
- * Route each DMA response to the unit that issued it. Then every unit
- * waiting on memory submits what the port now accepts, and a unit whose
- * last response is in moves on to Finish.
+ * Return the source ID to its stream. Only clock edges issue new rows;
+ * a response can arrive between edges or out of command order.
  */
 void GemminiDevice::memory_responded()
 {
@@ -666,30 +671,26 @@ void GemminiDevice::memory_responded()
         const auto it = cur().in_flight.find(response->id);
         const Chunk chunk = it->second;
         cur().in_flight.erase(it);
-        --cur().remaining;
+        const bool read = cur().op == MemoryOp::Read;
+        auto &stream = read ? reader_ : writer_;
+        --stream.outstanding;
         trace(MemoryEvent{0, response->id, front().command.command_id,
                           cur().op, chunk.address, chunk.size, true});
 
         if (response->status != MemoryStatus::Ok) {
             if (!cur().faulted)
                 fault("DMA request failed");
-            continue;
+        } else {
+            /* DMA.scala:317/618 adds 1 << TL size per D fire. A Get
+             * returns packet_bytes / beatBytes D beats; a Put one ack.
+             * MemoryPort returns those beats together in one callback. */
+            stream.bytes += chunk.packet_bytes *
+                            (read ? chunk.packet_bytes / (config_.dma_bus_bits / 8) : 1);
+            if (read)
+                std::copy(response->data.begin(), response->data.end(),
+                          cur().rows[chunk.row].begin() + chunk.offset);
         }
-        if (cur().op == MemoryOp::Read)
-            std::copy(response->data.begin(), response->data.end(),
-                      cur().rows[chunk.row].begin() + chunk.offset);
-    }
-
-    for (Unit &u : units_) {
-        if (u.phase != Phase::Memory)
-            continue;
-        active_ = &u;
-        submit_chunks();
-        if (cur().remaining > 0)
-            continue;
-        if (!cur().faulted && cur().op == MemoryOp::Read)
-            apply_mvin();
-        schedule_finish(0);
+        finish_dma_if_ready();
     }
 }
 
@@ -841,7 +842,7 @@ bool GemminiDevice::issuing(Queue queue) const
         return u.busy && u.queue == queue &&
                (u.phase == Phase::Start ||
                 (u.phase == Phase::Finish && u.q.funct == Funct::Config) ||
-                (u.phase == Phase::Memory && !u.cur.to_submit.empty()));
+                 (u.phase == Phase::Memory && u.cur.row_state != RowState::Done));
     });
 }
 
@@ -1082,7 +1083,9 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
                                   uint32_t tile_cols, uint32_t image_cols)
 {
     cur().op = op;
-    for (uint32_t r = 0; r < cur().rows.size(); ++r) {
+    const uint32_t rows = cur().broadcast ? 1 : uint32_t(cur().rows.size());
+    cur().requests_total = rows * cur().requests_per_row;
+    for (uint32_t r = 0; !cur().zero_fill && r < rows; ++r) {
         const auto bytes = uint32_t(cur().rows[r].size());
 
         /* The whole row, last byte included, must sit below 2^64. */
@@ -1095,56 +1098,114 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
             return false;
         }
 
-        for (uint32_t off = 0; off < bytes; off += config_.dma_max_bytes) {
-            const uint32_t size = std::min(config_.dma_max_bytes, bytes - off);
-            cur().to_submit.push_back({row_base + off, r, off, size});
+        /* DMA.scala:180-199,419-465: smallest aligned envelope that
+         * covers the most remaining bytes. Only move its useful lanes. */
+        for (uint32_t off = 0; off < bytes;) {
+            uint32_t packet = 0, size = 0;
+            for (uint64_t s = config_.dma_bus_bits / 8; s <= config_.dma_max_bytes; s *= 2) {
+                const uint32_t covered = std::min<uint64_t>(bytes - off, s - ((row_base + off) % s));
+                if (covered > size) {
+                    size = covered;
+                    packet = uint32_t(s);
+                }
+            }
+            cur().to_submit.push_back({row_base + off, r, off, size, packet});
+            off += size;
         }
     }
-    cur().remaining = cur().to_submit.size();
-    submit_chunks();
+    dma_edge();
     return true;
 }
 
 /*
- * Submit planned requests while the MemoryPort accepts them, one per
- * ceil(size / DMA beat) cycles per controller (dma_bus_bits wide, one
- * beat a cycle); when paced, wait at the slot's event. Once the last is
- * sent the controller may issue its next command.
+ * One registered stream row per direction. A Get needs one issue edge,
+ * a Put one per A beat. The next row can fire on the last packet's edge.
+ * Trace/MemoryPort see useful payload only; no invented padding accesses.
  */
-void GemminiDevice::submit_chunks()
+bool GemminiDevice::issue_packet()
 {
-    const int  q    = int(active_->queue);
-    const auto beat = std::max<uint32_t>(1, config_.dma_bus_bits / 8);
-
-    while (!cur().to_submit.empty()) {
-        if (dma_free_[q] > now()) {
-            active_->pace_wait = true;
-            active_->event     = dma_free_[q];
-            return;
-        }
-        const Chunk &c = cur().to_submit.front();
-
-        MemoryRequest request{cur().op, c.address, c.size, {}};
-        request.command_id = front().command.command_id;
-        request.hart_id    = front().command.hart_id;
-        if (cur().op == MemoryOp::Write) {
-            const auto &row = cur().rows[c.row];
-            request.data.assign(row.begin() + c.offset, row.begin() + c.offset + c.size);
-        }
-
-        const auto id = memory_port().try_submit(request);
-        if (!id)
-            return;                            /* port full: resume on a response */
-        cur().in_flight.emplace(*id, c);
-        trace(MemoryEvent{0, *id, request.command_id, cur().op, c.address, c.size, false});
-        dma_free_[q] = edge_after_cycles((c.size + beat - 1) / beat);
-        sent_ticks_[q] += uint64_t((c.size + beat - 1) / beat) * timing_.clock.period;
-        cur().to_submit.pop_front();
+    auto &x = cur();
+    const bool read = x.op == MemoryOp::Read;
+    auto &stream = read ? reader_ : writer_;
+    if (!x.write_beat && stream.outstanding == GemminiTiming::xacts_per_stream)
+        return false;
+    const Chunk &c = x.to_submit.front();
+    const uint32_t beats = read ? 1 : c.packet_bytes / (config_.dma_bus_bits / 8);
+    if (x.write_beat + 1 < beats) {
+        if (x.write_beat == 0)
+            ++stream.outstanding;           /* writer reserves on first beat */
+        ++x.write_beat;
+        return false;
     }
-    active_->pace_wait = false;
-    Unit *self = active_;
-    try_issue();
-    active_ = self;
+
+    MemoryRequest req{x.op, c.address, c.size, {}};
+    req.command_id = front().command.command_id;
+    req.hart_id = front().command.hart_id;
+    if (!read) {
+        const auto &row = x.rows[c.row];
+        req.data.assign(row.begin() + c.offset, row.begin() + c.offset + c.size);
+    }
+    const auto id = memory_port().try_submit(req);
+    if (!id)
+        return false;
+    if (!x.write_beat)
+        ++stream.outstanding;
+    x.write_beat = 0;
+    x.in_flight.emplace(*id, c);
+    trace(MemoryEvent{0, *id, req.command_id, x.op, c.address, c.size, false});
+    const auto row = c.row;
+    x.to_submit.pop_front();
+    return x.to_submit.empty() || x.to_submit.front().row != row;
+}
+
+void GemminiDevice::dma_edge()
+{
+    auto &x = cur();
+    const bool read = x.op == MemoryOp::Read;
+    auto &stream = read ? reader_ : writer_;
+    auto count = [&](unsigned e) { activity_[e].total += timing_.clock.period; };
+    if (stream.owner == active_) {
+        count(read ? 18 : 21);
+        if (issue_packet())
+            stream.owner = nullptr;
+    }
+
+    if (x.row_state != RowState::Done) {
+        const bool sending = x.row_state == RowState::Sending;
+        if (sending)
+            count(read ? 9 : 12);
+        if (x.row_state == RowState::WaitFirst)
+            count(read ? 8 : 11);
+        if (x.requests_sent == x.requests_total) {
+            x.row_state = RowState::Done;   /* single request: one sending_rows tail */
+        } else if (!stream.owner || x.zero_fill) {
+            if (++x.requests_sent % x.requests_per_row == 0 && !x.zero_fill)
+                stream.owner = active_;
+            x.row_state = sending && x.requests_sent == x.requests_total
+                              ? RowState::Done : RowState::Sending;
+        } else {
+            count(read ? 10 : 14);
+            if (!sending)
+                x.row_state = RowState::WaitFirst;
+        }
+        if (x.row_state == RowState::Done) {
+            port_free_[int(active_->queue)] = edge_after_cycles(1);
+            try_issue();
+        }
+    }
+    active_->pace_wait = x.row_state != RowState::Done || stream.owner == active_;
+    if (active_->pace_wait)
+        active_->event = edge_after_cycles(1);
+    finish_dma_if_ready();
+}
+
+void GemminiDevice::finish_dma_if_ready()
+{
+    if (cur().row_state != RowState::Done || !cur().to_submit.empty() || !cur().in_flight.empty())
+        return;
+    if (!cur().faulted && cur().op == MemoryOp::Read)
+        apply_mvin();
+    schedule_finish(0);
 }
 
 /* ---- MVIN / MVOUT ---------------------------------------------------------- */
@@ -1194,11 +1255,8 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
         cur().mvin_scale_bits = ld.scale_bits;
     cur().rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
 
-    if (cmd.rs1 == 0) {                        /* zero-fill: no memory access */
-        apply_mvin();
-        return schedule_finish(0);
-    }
-
+    cur().zero_fill = cmd.rs1 == 0;
+    cur().broadcast = !cur().zero_fill && ld.stride == 0;
     active_->phase = Phase::Memory;
     if (!plan_transfer(MemoryOp::Read, cmd.rs1, ld.stride))
         return reject("MVIN DRAM range wraps past 2^64");
@@ -1212,7 +1270,7 @@ void GemminiDevice::apply_mvin()
     std::vector<int64_t> elems(dst.cols);
 
     for (uint32_t r = 0; r < dst.rows; ++r) {
-        unpack_elements(cur().rows[r].data(), elems.data(), dst.cols, cur().elem_bits);
+        unpack_elements(cur().rows[cur().broadcast ? 0 : r].data(), elems.data(), dst.cols, cur().elem_bits);
         if (cur().mvin_scale_bits)
             scale_row(elems, *cur().mvin_scale_bits, 8);
 
@@ -1350,6 +1408,7 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
     }
 
     active_->phase = Phase::Memory;
+    cur().requests_per_row = pool ? st.pool_size * st.pool_size : blocks;
     if (!plan_transfer(MemoryOp::Write, cmd.rs1, st.dram_stride_bytes,
                        spatial ? (pool ? st.pocols : st.ocols) : 0, st.pool_out_dim))
         return reject("MVOUT DRAM range wraps past 2^64");

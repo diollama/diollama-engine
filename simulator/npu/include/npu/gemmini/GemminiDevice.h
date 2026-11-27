@@ -10,7 +10,7 @@
  *   COMPUTE_ACCUMULATE                  or the accumulator
  *   FLUSH                               no effect (no TLB is modeled)
  *   LOOP_WS + its 5 CONFIG commands     expanded like RTL LoopMatmul
- *   LOOP_CONV_WS + 6 CONFIG commands    NHWC, depthwise, kernel dilation, max pool
+ *   LOOP_CONV_WS + 6 CONFIG commands    NHWC, depthwise, dilation, downsample, pool
  *   COUNTER                            RS occupancy, snapshots and responses
  *
  * WS supports either A or B transposed, with logical command dimensions.
@@ -61,6 +61,9 @@ namespace socmulator::npu::gemmini
  */
 struct GemminiTiming
 {
+    /* Structural limit of baselineInferenceConfig, NOT MemoryPort capacity
+     * or a latency knob: reader and writer each have this many source IDs. */
+    static constexpr uint32_t xacts_per_stream = 16; /* Configs.scala:63 */
     Clock    clock;                       /* NPU clock domain                  */
     uint32_t rs_entries_load        = 0;  /* RS entries per queue; a full      */
     uint32_t rs_entries_execute     = 0;  /*   queue makes try_accept Stall    */
@@ -150,7 +153,10 @@ private:
         uint32_t row;                      /* staging row index            */
         uint32_t offset;                   /* byte offset in that row      */
         uint32_t size;
+        uint32_t packet_bytes;             /* aligned TL envelope, not payload */
     };
+
+    enum class RowState { First, WaitFirst, Sending, Done };
 
     struct Current
     {
@@ -167,7 +173,11 @@ private:
         std::vector<std::vector<uint8_t>>    rows;       /* staging buffers */
         std::deque<Chunk>                    to_submit;
         std::unordered_map<uint64_t, Chunk>  in_flight;  /* by request id   */
-        std::size_t                          remaining = 0;
+        RowState row_state = RowState::First;
+        uint32_t requests_per_row = 1;     /* store blocks or pooling taps */
+        uint32_t requests_sent = 0, requests_total = 0;
+        uint32_t write_beat = 0;
+        bool     zero_fill = false, broadcast = false;
     };
 
     struct Queued
@@ -267,7 +277,9 @@ private:
     void apply_mvin();
     bool plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
                        uint32_t tile_cols = 0, uint32_t image_cols = 0);
-    void submit_chunks();
+    void dma_edge();
+    bool issue_packet(); /* true when the stream has consumed the whole row */
+    void finish_dma_if_ready();
 
     void do_config(const RawCommand &cmd);
     void do_preload(const RawCommand &cmd);
@@ -298,7 +310,12 @@ private:
     std::deque<Entry>       rs_;               /* accepted, not completed */
     std::vector<Unit>       units_;            /* every slot, all queues  */
     Tick                    port_free_[3] = {0, 0, 0}; /* EX mesh issue    */
-    Tick                    dma_free_[3]  = {0, 0, 0}; /* next DMA request */
+    struct Stream {
+        Unit *owner = nullptr;             /* one accepted row being packetized */
+        uint32_t outstanding = 0;
+        uint32_t bytes = 0, latency = 0;   /* external counters wrap at 32 bits */
+    };
+    Stream reader_, writer_;
     uint64_t                ex_b_rows_    = 0; /* rows of the pending B   */
     Unit                   *active_ = nullptr;
     uint64_t                next_seq_ = 1;
@@ -341,10 +358,12 @@ private:
      *
      *   1..7   MAIN_*_CYCLES  which of LD / ST / EX have a busy slot
      *                         (exclusive combinations, Controller.scala)
-     *   9, 12  LOAD/STORE_ACTIVE_CYCLE  DMA beats the controller has sent
-     *
-     * Every other event (DMA, TLB, scratchpad waits, pooling) returns zero:
-     * this timing model does not reproduce those stalls. */
+     *   8..14  LD/ST first-row wait, sending_rows, req.valid && !ready;
+     *          13 follows CONFIG_ST.pool_stride (even when idle).
+     *   18,21  stream non-idle (request/packet issue, NOT waiting for ack)
+     * External 4..7 are TL response bytes and integrated transaction occupancy.
+     * Other events return zero: no TLB, TL A-channel ready signal, bank
+     * arbitration, or detailed execute/RS/loop pipeline stall signals. */
     struct Counter
     {
         uint8_t  event    = 0;
@@ -357,7 +376,7 @@ private:
 
     /* Busy states change only inside device entry points, so each entry
      * first closes the state that held since the previous entry. */
-    static constexpr unsigned EVENTS = 13;
+    static constexpr unsigned EVENTS = 22;
     struct Activity
     {
         bool on    = false;
@@ -366,7 +385,6 @@ private:
     };
     Activity activity_[EVENTS];
     Tick     last_entry_ = 0;
-    Tick     sent_ticks_[3] = {0, 0, 0};   /* DMA beat time, by Queue     */
 };
 
 } /* namespace socmulator::npu::gemmini */

@@ -280,15 +280,14 @@ static void transposed_operands_match_oracle()
  *
  * Serial (reference order):
  *   CONFIG_LD  0 -> 1000;  CONFIG_ST 1000 -> 2000
- *   MVIN       16 requests at 2000 .. 17000, last read back 17100,
- *              finish edge(17100) = 18000
- *   MVOUT      16 requests at 18000 .. 33000, last ack 33100, finish 34000
+ *   MVIN       first row at 2000, stream Gets at 3000 .. 18000, finish 19000
+ *   MVOUT      first row at 19000, Puts at 20000 .. 35000, finish 36000
  *
  * Parallel (RS + units):
  *   CONFIG_LD  LD 0 -> 1000;  CONFIG_ST  ST 0 -> 1000 (overlap)
- *   MVIN       requests 1000 .. 16000, last read back 16100, finish 17000
+ *   MVIN       first row at 1000, Gets 2000 .. 17000, finish 18000
  *   MVOUT      reads spad 0 = MVIN's dst (RAW): waits for MVIN to
- *              complete, requests 17000 .. 32000, finish 33000
+ *              complete, Puts 19000 .. 34000, finish 35000
  */
 static void round_trip_and_timing()
 {
@@ -304,7 +303,7 @@ static void round_trip_and_timing()
         rig.run_clean();
 
         CHECK(load(rig.host, 0x8000, 16, 16, 16, 1) == a);
-        CHECK(rig.host.now() == (serial ? 34000 : 33000));
+        CHECK(rig.host.now() == (serial ? 36000 : 35000));
     }
 
     Rig rig;
@@ -657,14 +656,15 @@ struct Recorder final : TraceSink
 
 /* NHWC inputs and HWIO kernels. CPU oracle indexes original image coordinates;
  * it never constructs the padded scratchpad representation used by the model. */
-enum class ConvCase { Ordinary, Pooled, Dilated };
+enum class ConvCase { Ordinary, Pooled, Dilated, Downsample };
 
 static void convolution_matches_oracle(ConvCase mode = ConvCase::Ordinary)
 {
     for (const bool serial : {true, false})
         for (const uint64_t stride : {1, 2})
             for (const uint64_t flags : {0, 1, 0x200, 0x201, 0x300, 0x301}) {
-                constexpr uint64_t batches = 2, in_dim = 5, och = 21, kernel = 3;
+                const bool ds = mode == ConvCase::Downsample;
+                const uint64_t batches = 2, in_dim = ds ? 8 : 5, och = ds ? 20 : 21, kernel = ds ? 1 : 3;
                 const uint64_t inch = flags >> 8 ? 3 : 19;
                 const bool no_bias = flags & 1;
                 const bool pool = mode == ConvCase::Pooled;
@@ -672,7 +672,7 @@ static void convolution_matches_oracle(ConvCase mode = ConvCase::Ordinary)
                 if (mode != ConvCase::Ordinary && (stride != 2 || flags != (pool ? 0x300 : 0)))
                     continue; /* gemmini.h disables first-layer packing for dilation */
                 constexpr uint64_t is = 23, ws = 25, os = 27;
-                const uint64_t pad = dilation, span = (kernel - 1) * dilation + 1;
+                const uint64_t pad = ds ? 0 : dilation, span = (kernel - 1) * dilation + 1;
                 const uint64_t od = (in_dim + 2 * pad - span) / stride + 1;
                 const uint64_t trailing = od * stride + span - 1 - pad - in_dim;
                 const uint64_t pd = pool ? (od + 2 - 3) / 2 + 1 : od;
@@ -728,8 +728,11 @@ static void convolution_matches_oracle(ConvCase mode = ConvCase::Ordinary)
                 store(rig.host, 0x10000, is, input, 1);
                 store(rig.host, 0x20000, ws, weights, 1);
                 store(rig.host, 0x30000, och * 4, bias, 4);
-                rig.config_ex(stride);
                 rig.config_st(os, 0, pool ? 0x3f000000u : FP32_ONE);
+                if (ds) /* gemmini.h:2313: WS, zero EX scale, A stride = stride >> 1 */
+                    rig.cmd(0, (stride >> 1) << 16 | 4, 1ull << 48);
+                else
+                    rig.config_ex(stride);
                 rig.cmd(16, och << 48 | inch << 32 | in_dim << 16 | batches,
                         pad << 48 | stride << 32 | pd << 16 | od);
                 rig.cmd(17, kernel << 48 | (pool ? 3ull << 32 | 2ull << 16 | 1 : 1ull << 32 | 1ull << 16),
@@ -740,7 +743,8 @@ static void convolution_matches_oracle(ConvCase mode = ConvCase::Ordinary)
                         is << 48 | ws << 32 | os << 16 | od);
                 rig.cmd(20, 0x20000, 0x40000);
                 rig.cmd(21, 0x30000, 0x10000);
-                rig.cmd(15, flags, !pool);
+                rig.cmd(15, ds ? (1u << 18 | 1u << 16 | 1u << 8) : flags,
+                        uint64_t(ds) << 1 | !pool);
                 const uint64_t loop_id = rig.next_id - 1;
                 rig.run_clean();
                 CHECK(load(rig.host, 0x40000, os, batches * pd * pd, och, 1) == want);
@@ -1046,7 +1050,7 @@ static void loop_ws_resadd_matches_oracle()
 static void convolution_unsupported_flags_fault()
 {
     for (const auto &flags : std::vector<std::pair<uint64_t, uint64_t>>{
-             {0, 3}, {0, 0x11}, {3u << 16, 1}, {3u << 18, 1}, {1u << 20, 1}}) {
+             {0, 0x21}, {0, 0x11}, {3u << 16, 1}, {3u << 18, 1}, {1u << 20, 1}}) {
         Rig rig;
         rig.cmd(19, 1, 0);
         rig.cmd(15, flags.first, flags.second);
@@ -1581,9 +1585,9 @@ static void ex_pipeline_timing()
 /*
  * Internal counter events, clock 1000, 16-byte DMA beat:
  *   CONFIG_LD  LD busy 0 -> 1000
- *   MVIN 16x16 LD busy 1000 -> 17000 (finish edge after the last read)
- * so LOAD_ACTIVE_CYCLE (9) = 16 rows sent, MAIN_LD_CYCLES (1, LD alone
- * busy) = 17 and MAIN_LD_ST_CYCLES (4) = 0. Configure and reset zero.
+ *   MVIN 16x16 LD busy 1000 -> 18000 (finish edge after the last read)
+ * so LOAD_ACTIVE_CYCLE (9) = 15 (first row fires in waiting_for_command),
+ * MAIN_LD_CYCLES (1, LD alone busy) = 18 and MAIN_LD_ST_CYCLES (4) = 0.
  */
 static void counters_count_internal_events()
 {
@@ -1605,13 +1609,142 @@ static void counters_count_internal_events()
     rig.mvin(0x1000, spad(0), 16, 16);
     rig.run_clean();
 
-    CHECK(counter(0u << 4) == 16);
-    CHECK(counter(1u << 4) == 17);
+    CHECK(counter(0u << 4) == 15);
+    CHECK(counter(1u << 4) == 18);
     CHECK(counter(2u << 4) == 0);
-    CHECK(counter(config(1, 1)) == 17);          /* read old value, then zero */
+    CHECK(counter(config(1, 1)) == 18);          /* read old value, then zero */
     CHECK(counter(1u << 4) == 0);
-    CHECK(counter(1) == 16);                     /* reset: slot 0 read first */
+    CHECK(counter(1) == 15);                     /* reset: slot 0 read first */
     CHECK(counter(0u << 4) == 0);
+}
+
+static void counter_cmd(Rig &r, uint64_t options)
+{
+    r.cmd(126, options, 0, true, 5);
+}
+
+static void select_event(Rig &r, unsigned slot, unsigned event, bool external = false)
+{
+    counter_cmd(r, uint64_t(external) << 31 | event << 12 | slot << 4 | 8);
+}
+
+/* D32 permits a single 32-row command. First row at edge 1; both streams
+ * allocate IDs at 2..17. Row 17 is buffered. At 18..22 both are full (the
+ * response at 22 follows device advancement); resume on 23. Port capacity
+ * 64 cannot cause this stall. Splitting after row 17 puts the same five
+ * stalls on the FIRST row of command 2, moving them from ACTIVE to DMA_WAIT. */
+static void bounded_stream_timelines()
+{
+    for (bool split : {false, true})
+        for (bool observe_writes : {false, true}) {
+            auto cfg = gemmini_d16();
+            cfg.dim = 32;
+            Rig rig(64, cfg, false, 1 << 20, 20000);
+            select_event(rig, 0, observe_writes ? 12 : 9);
+            select_event(rig, 1, observe_writes ? 11 : 8);
+            select_event(rig, 2, observe_writes ? 14 : 10);
+            select_event(rig, 3, observe_writes ? 21 : 18);
+            select_event(rig, 4, observe_writes ? 5 : 4, true);
+            select_event(rig, 5, observe_writes ? 7 : 6, true);
+            rig.config_ld(0, 16, 32);
+            rig.config_st(16);
+            auto pair = [&](unsigned start, unsigned rows) {
+                rig.mvin(0x1000 + start * 16, spad(start), 16, rows);
+                rig.mvout(0x2000 + start * 16, spad(64 + start), 16, rows);
+            };
+            pair(0, split ? 17 : 32);
+            if (split)
+                pair(17, 15);
+            rig.run_clean();
+            for (unsigned i = 0; i < 6; ++i)
+                counter_cmd(rig, i << 4);
+            rig.run_clean();
+            const auto &v = rig.host.responses;
+            CHECK(v[6].value == (split ? 30u : 36u));
+            CHECK(v[7].value == (split ? 5u : 0u));
+            CHECK(v[8].value == 5);
+            CHECK(v[9].value == 32 + 5);
+            CHECK(v[10].value == 32 * 16);
+            CHECK(v[11].value == 32 * 20);
+        }
+}
+
+/* Nonzero stride-zero MVIN: one 64-byte Get, broadcast to all 16 rows.
+ * Four 16-byte D beats each contribute 64 (not 16) to the RTL byte event.
+ * Store reads four blocks per row, writes one four-beat Put per row. */
+static void wide_dma_counters()
+{
+    Rig rig(64, gemmini_d16(), false, 1 << 20, 10000);
+    const Matrix one = random_matrix(1, 64, 927, -128, 127);
+    store(rig.host, 0x1000, 64, one, 1);
+    select_event(rig, 0, 9);
+    select_event(rig, 1, 12);
+    select_event(rig, 2, 18);
+    select_event(rig, 3, 21);
+    for (unsigned i = 4; i < 8; ++i)
+        select_event(rig, i, i, true);
+    rig.config_ld(0, 0, 16);
+    rig.config_st(64);
+    rig.mvin(0x1000, spad(0), 64, 16);
+    rig.mvout(0x2000, spad(0), 64, 16);
+    rig.run_clean();
+    CHECK(load(rig.host, 0x2000, 64, 16, 64, 1) == Matrix(16, one[0]));
+    for (unsigned i = 0; i < 8; ++i)
+        counter_cmd(rig, i << 4);
+    rig.run_clean();
+    const auto &v = rig.host.responses;
+    CHECK(v[8].value == 1);                 /* single-row sending tail */
+    CHECK(v[9].value == 63 + 15 * 3);      /* three blocked edges between rows */
+    CHECK(v[10].value == 1 && v[11].value == 64);
+    CHECK(v[12].value == 256 && v[13].value == 16 * 64);
+    CHECK(v[14].value == 10 && v[15].value == 16 * (3 + 10));
+}
+
+/* bareMetalC/gemmini_counter.c: commands queued in program order, including
+ * RS stalls. run_clean after snapshot/read is the fence, not before them. */
+static void gemmini_counter_replay()
+{
+    Rig rig(16, gemmini_d16(), false, 1 << 20, 40000);
+    std::vector<uint8_t> input(8 * 256);
+    for (unsigned i = 0; i < input.size(); ++i)
+        input[i] = uint8_t(i % 256 + i / 256);
+    rig.host.write_bytes(0x1000, input);
+    rig.cmd(7, 0, 0);
+    select_event(rig, 0, 9);
+    counter_cmd(rig, 0);
+    rig.config_ld(0, 16, 16);
+    rig.config_st(16);
+    auto moves = [&] {
+        for (unsigned i = 0; i < 8; ++i) {
+            rig.mvin(0x1000 + 256 * i, spad(i * 16), 16, 16);
+            rig.mvout(0x2000 + 256 * i, spad(i * 16), 16, 16);
+        }
+    };
+    moves();
+    counter_cmd(rig, 0);
+    counter_cmd(rig, 4);
+    counter_cmd(rig, 0);
+    rig.run_clean();
+    counter_cmd(rig, 0);
+    counter_cmd(rig, 2);
+    counter_cmd(rig, 0);
+    counter_cmd(rig, 1);
+    counter_cmd(rig, 0);
+    select_event(rig, 7, 1, true);
+    moves();
+    counter_cmd(rig, 7 << 4 | 4);
+    counter_cmd(rig, 7 << 4);
+    rig.run_clean();
+    const auto &v = rig.host.responses;
+    CHECK(v.size() == 13 && v[1].value == 0 && v[2].value > 0);
+    CHECK(v[4].value == v[5].value);
+    CHECK(v[7].value >= v[4].value + 10 && v[9].value == 0);
+    CHECK(v[11].value >= 2 && v[12].value == v[11].value);
+    CHECK(rig.host.read_bytes(0x2000, input.size()) == input);
+    std::cout << "gemmini_counter replay: init/live/snapshot/fenced/unfrozen/reset/RS/snapshot =";
+    for (auto i : {1, 2, 4, 5, 7, 9, 11, 12})
+        std::cout << ' ' << v[i].value;
+    std::cout << '\n';
 }
 
 /* matmul_os.c's garbage C keeps the sum in the array until the last K
@@ -1778,6 +1911,7 @@ int main()
     convolution_matches_oracle(ConvCase::Pooled);
     depthwise_channel_slices_match_oracle();
     convolution_matches_oracle(ConvCase::Dilated);
+    convolution_matches_oracle(ConvCase::Downsample);
     os_padded_chain();
     os_spatial_width();
     os_transposer_conflict();
@@ -1786,6 +1920,9 @@ int main()
     transposed_operands_match_oracle();
     counters_respond_and_snapshot();
     counters_count_internal_events();
+    bounded_stream_timelines();
+    wide_dma_counters();
+    gemmini_counter_replay();
     convolution_matches_oracle();
     convolution_captured_strides_match_oracle();
     convolution_captured_pixel_packing_matches_oracle();

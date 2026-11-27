@@ -48,13 +48,13 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t pixels = std::max<uint64_t>(1, (rs1 >> 8) & 0xff);
     const uint64_t a_id = (rs1 >> 18) & 3, b_id = (rs1 >> 16) & 3;
     const bool no_bias = rs1 & 1;
-    const bool dw = rs1 & 64, no_pool = rs2 & 1;
+    const bool dw = rs1 & 64, no_pool = rs2 & 1, downsample = rs2 & 2;
     auto reject = [&](const char *reason) {
         raise_fault(q.command.command_id, reason);
         trace_command(q, Stage::Retired, true);
     };
 
-    if ((rs1 & ~uint64_t{0xfff41}) || (rs2 & ~uint64_t{0x19}) ||
+    if ((rs1 & ~uint64_t{0xfff41}) || (rs2 & ~uint64_t{0x1b}) ||
         ((rs2 >> 3) & 3) > 1 || a_id > 2 || b_id > 2) {
         reject("LOOP_CONV unsupported layout/flags");
         return;
@@ -83,7 +83,13 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
         reject("LOOP_CONV invalid input padding");
         return;
     }
-    const uint64_t input_rows = batches * irows * icols;
+    const uint64_t packed_cols = icols >> downsample;
+    const uint64_t batch_rows = (irows >> downsample) * packed_cols;
+    const uint64_t input_rows = batches * batch_rows;
+    auto input_addr = [&](uint64_t b, uint64_t r, uint64_t col, uint64_t ch) {
+        return ch / dim * input_rows + b * batch_rows +
+               (r >> downsample) * packed_cols + (col >> downsample);
+    };
     const uint64_t weight_rows = krows * kcols * kchs;
     const uint64_t output_rows = batches * orows * ocols;
     const uint64_t a_rows = ((kchs + dim - 1) / dim) * input_rows;
@@ -141,25 +147,26 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     }
     /* LdInput: padded NHWC pixels, channel blocks separated by input_rows. */
     if (input) {
-        config_ld(0, input_rows, in_stride * in_bytes, pixels);
+        config_ld(0, input_rows, (in_stride * in_bytes) << downsample, pixels);
         const uint64_t step = std::min(kchs, uint64_t(max_blocks(config_.input_bits)) * dim);
         for (uint64_t b = 0; b < batches; ++b)
-            for (uint64_t r = 0; r < irows; ++r)
+            for (uint64_t r = 0; r < irows; r += 1u << downsample)
                 for (uint64_t col = 0; col < icols;) {
                     const bool zero = r < upad || r >= irows - dpad ||
                                       col < lpad || col >= icols - rpad;
                     const uint64_t end = col < lpad ? lpad :
                                          col < icols - rpad ? icols - rpad : icols;
-                    const uint64_t rows = std::min(dim, end - col);
+                    const bool col_padding = col < lpad || col >= icols - rpad;
+                    const uint64_t span = std::min(col_padding ? dim : dim << downsample, end - col);
                     for (uint64_t ch = 0; ch < kchs; ch += step) {
                         const uint64_t offset = zero ? 0 :
                             ((b * in_dim * in_dim + (r - upad) * in_dim + col - lpad) *
                              in_stride + ch) * in_bytes;
                         emit(Funct::Mvin, zero ? 0 : dram(input, offset),
-                             T(a_start + ch / dim * input_rows + b * irows * icols + r * icols + col,
-                               std::min(step, kchs - ch), rows));
+                             T(a_start + input_addr(b, r, col, ch),
+                               std::min(step, kchs - ch), span >> downsample));
                     }
-                    col += rows;
+                    col += span;
                 }
     }
     /* LdWeight: HWIO, with output-channel blocks separated by weight_rows. */
@@ -193,8 +200,8 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                                 const uint64_t J = std::min(dim, ochs - ch);
                                 const uint64_t K = std::min(pixels, kcols - kc) *
                                                    std::min(dim, kchs - k);
-                                const uint64_t a = a_start + k / dim * input_rows + b * irows * icols +
-                                                   (r * stride + kr * dilation) * icols + col * stride + kc * dilation;
+                                const uint64_t a = a_start + input_addr(b, r * stride + kr * dilation,
+                                                                       col * stride + kc * dilation, k);
                                 const uint64_t w = b_start + ch / dim * weight_rows +
                                                    (kr * kcols + kc) * kchs + k;
                                 const uint64_t out = c_start + ch / dim * output_rows +
