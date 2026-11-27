@@ -21,6 +21,7 @@ block per binary, and prints "SOCM <name> exit=<code>" on the console.
 
 import argparse
 import base64
+import os
 from pathlib import Path
 
 from gem5.components.boards.riscv_board import RiscvBoard
@@ -98,6 +99,13 @@ board = RiscvBoard(
     ),
 )
 
+# Resolve the workload from the pinned metadata in resources/ unless the
+# caller chose a resource source, so a run never depends on reaching the
+# gem5 resources server (the files themselves come from GEM5_RESOURCE_DIR).
+if not {"GEM5_RESOURCE_JSON", "GEM5_RESOURCE_JSON_APPEND", "GEM5_CONFIG"} & set(os.environ):
+    os.environ["GEM5_RESOURCE_JSON"] = str(
+        Path(__file__).parent / "resources" / "riscv-ubuntu-24.04-boot.json"
+    )
 workload = obtain_resource("riscv-ubuntu-24.04-boot", resource_version="2.0.0")
 params = dict(workload.get_parameters())
 params["readfile_contents"] = guest_script(args.binaries)
