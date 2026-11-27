@@ -109,9 +109,11 @@ struct Rig
         host.issue(c, 0);
     }
 
-    void config_ex(uint16_t a_stride = 1, uint16_t c_stride = 1)
+    void config_ex(uint16_t a_stride = 1, uint16_t c_stride = 1,
+                   bool a_transpose = false, bool b_transpose = false)
     {
-        cmd(0, 0 | 1u << 2 | uint64_t(a_stride) << 16 | FP32_ONE << 32,
+        cmd(0, 0 | 1u << 2 | uint64_t(a_transpose) << 8 | uint64_t(b_transpose) << 9 |
+                   uint64_t(a_stride) << 16 | FP32_ONE << 32,
             uint64_t(c_stride) << 48);
     }
     void config_ld(uint32_t state, uint64_t stride, uint16_t block_stride = 0, bool shrink = false)
@@ -209,6 +211,62 @@ static Matrix gemm(const Matrix &a, const Matrix &b)
             for (std::size_t k = 0; k < b.size(); ++k)
                 c[i][j] += a[i][k] * b[k][j];
     return c;
+}
+
+static Matrix transpose(const Matrix &m)
+{
+    Matrix t(m[0].size(), std::vector<int64_t>(m.size()));
+    for (std::size_t r = 0; r < m.size(); ++r)
+        for (std::size_t c = 0; c < m[r].size(); ++c)
+            t[c][r] = m[r][c];
+    return t;
+}
+
+/* Raw and loop commands encode logical sizes even for physically transposed tiles. */
+static void transposed_operands_match_oracle()
+{
+    for (const bool serial : {true, false})
+        for (const bool ta : {true, false})
+            for (const bool loop : {false, true}) {
+                const uint64_t m = loop ? 27 : 3, n = loop ? 29 : 5, k = loop ? 41 : 7;
+                const Matrix a = random_matrix(m, k, 91, -3, 3);
+                const Matrix b = random_matrix(k, n, 92, -3, 3);
+                const Matrix ap = ta ? transpose(a) : a;
+                const Matrix bp = ta ? b : transpose(b);
+                const uint64_t as = ap[0].size() + 3, bs = bp[0].size() + 5;
+                Rig rig(16, gemmini_d16(), serial);
+                store(rig.host, 0x10000, as, ap, 1);
+                store(rig.host, 0x20000, bs, bp, 1);
+                const uint64_t a_stride = loop ? 1 : 2;
+                rig.config_ex(a_stride, 1, ta, !ta);
+                /* Strides-only must preserve both transpose registers. */
+                rig.cmd(0, 1u << 7 | a_stride << 16, 1ull << 48);
+                rig.config_ld(0, as, 16);
+                rig.config_ld(1, bs, 16);
+                rig.config_st(n * 4);
+                if (loop) {
+                    rig.cmd(9, 7ull << 32 | 3ull << 16 | 5, 3ull << 32 | 2ull << 16 | 2);
+                    rig.cmd(10, 0x10000, 0x20000);
+                    rig.cmd(11, 0, 0x40000);
+                    rig.cmd(12, as, bs);
+                    rig.cmd(13, n, n);
+                    rig.cmd(8, 2, ta ? 1 : 2);
+                } else {
+                    for (std::size_t row = 0; row < ap.size(); ++row)
+                        rig.mvin(0x10000 + row * as, spad(row * a_stride), ap[0].size(), 1);
+                    rig.mvin(0x20000, spad(32), bp[0].size(), bp.size(), 1);
+                    rig.preload(spad(32), n, k, acc(0), n, m);
+                    rig.compute(true, spad(0), k, m);
+                    rig.mvout(0x40000, acc(0, false, true), n, m);
+                }
+                rig.run_clean();
+                CHECK(load(rig.host, 0x40000, n * 4, m, n, 4) == gemm(a, b));
+            }
+    Rig bad;
+    bad.config_ex(1, 1, true, true);
+    bad.host.run();
+    CHECK(bad.host.faults.size() == 1);
+    CHECK(bad.host.faults[0].reason == "WS has only one transposer");
 }
 
 /* ---- tests ------------------------------------------------------------------- */
@@ -474,9 +532,9 @@ static void faults_do_not_stop_the_model()
     const Matrix a = random_matrix(4, 16, 14, -128, 127);
     store(rig.host, 0x1000, 16, a, 1);
 
-    rig.cmd(126, 0, 0, true, 5);                /* COUNTER: not modeled yet   */
+    rig.cmd(22, 0, 0);                         /* unsupported clock gating   */
     rig.mvin(0x1000, spad(0), 16, 4);           /* before any CONFIG_LD       */
-    rig.cmd(8, 0, 1);                           /* LOOP_WS with A transpose   */
+    rig.cmd(8, 0, 4);                           /* unsupported residual add   */
     rig.cmd(2, 0x1000, T(0, 16, 4), true, 5);   /* MVIN framed with xd=1      */
     rig.config_ld(0, 16);
     rig.config_st(16);
@@ -490,6 +548,222 @@ static void faults_do_not_stop_the_model()
     CHECK(rig.host.faults[3].reason == std::string("non-canonical xd/xs1/xs2/rd framing"));
     CHECK(load(rig.host, 0x8000, 16, 4, 16, 1) == a);
     CHECK(rig.device.quiescent());
+}
+
+/* Counter reads use pre-write state; snapshots freeze every slot, not execution. */
+static void counters_respond_and_snapshot()
+{
+    Rig rig;
+    const Matrix a = random_matrix(4, 7, 121, -3, 3);
+    store(rig.host, 0x1000, 7, a, 1);
+    rig.config_ld(0, 7);
+    rig.config_st(7);
+    rig.run_clean();
+
+    std::vector<std::pair<uint64_t, uint64_t>> expected;
+    auto counter = [&](uint64_t options, uint64_t value) {
+        expected.emplace_back(rig.next_id, value);
+        rig.cmd(126, options, 0, true, 5);
+    };
+    const uint64_t ext = 1ull << 31;
+    counter(ext | 1u << 12 | 8, 0);              /* slot 0: LD occupancy */
+    counter(ext | 2u << 12 | 1u << 4 | 8, 0);   /* slot 1: ST occupancy */
+    counter(ext | 3u << 12 | 2u << 4 | 8, 0);   /* slot 2: EX occupancy */
+    counter(24u << 12 | 3u << 4 | 8, 0);        /* unsupported RTL event */
+    rig.run_clean();
+
+    rig.mvin(0x1000, spad(0), 7, 4);
+    rig.mvin(0x1000, spad(16), 7, 4);
+    rig.mvout(0x2000, spad(0), 7, 4);
+    counter(4, 2);                              /* take all snapshots */
+    rig.mvin(0x1000, spad(32), 7, 4);
+    counter(0, 2);
+    counter(1u << 4, 1);
+    counter(2u << 4, 0);
+    counter(2, 2);                              /* clear returns old snapshot */
+    counter(0, 3);
+    counter(1 | 4, 3);                          /* reset wins over take */
+    counter(0, 3);                              /* selectors and RS survive */
+    counter(3u << 4, 0);
+    rig.run_clean();
+    CHECK(load(rig.host, 0x2000, 7, 4, 7, 1) == a);
+    counter(0, 0);
+    counter(1u << 4, 0);
+    rig.run_clean();
+    CHECK(rig.host.responses.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        CHECK(rig.host.responses[i].command_id == expected[i].first);
+        CHECK(rig.host.responses[i].value == expected[i].second);
+    }
+}
+
+/* Records every trace event; replays them into another sink. */
+struct Recorder final : TraceSink
+{
+    std::vector<CommandEvent> commands;
+    std::vector<MemoryEvent>  memory_events;
+
+    void command(const CommandEvent &e) override { commands.push_back(e); }
+    void memory(const MemoryEvent &e) override { memory_events.push_back(e); }
+};
+
+/* NHWC inputs and HWIO kernels. CPU oracle indexes original image coordinates;
+ * it never constructs the padded scratchpad representation used by the model. */
+static void convolution_matches_oracle()
+{
+    for (const bool serial : {true, false})
+        for (const uint64_t stride : {1, 2})
+            for (const bool no_bias : {false, true}) {
+                constexpr uint64_t batches = 2, in_dim = 5, inch = 19, och = 21, kernel = 3;
+                constexpr uint64_t is = 23, ws = 25, os = 27, pad = 1;
+                const uint64_t od = (in_dim + 2 * pad - kernel) / stride + 1;
+                const uint64_t trailing = od * stride + kernel - 1 - pad - in_dim;
+                const Matrix input = random_matrix(batches * in_dim * in_dim, inch, 141, -1, 1);
+                const Matrix weights = random_matrix(kernel * kernel * inch, och, 142, -1, 1);
+                const Matrix bias = random_matrix(1, och, 143, -5, 5);
+                Matrix want(batches * od * od, std::vector<int64_t>(och));
+                for (uint64_t b = 0; b < batches; ++b)
+                    for (uint64_t y = 0; y < od; ++y)
+                        for (uint64_t x = 0; x < od; ++x)
+                            for (uint64_t oc = 0; oc < och; ++oc) {
+                                int64_t sum = no_bias ? 0 : bias[0][oc];
+                                for (uint64_t ky = 0; ky < kernel; ++ky)
+                                    for (uint64_t kx = 0; kx < kernel; ++kx) {
+                                        const int64_t iy = int64_t(y * stride + ky) - int64_t(pad);
+                                        const int64_t ix = int64_t(x * stride + kx) - int64_t(pad);
+                                        if (iy < 0 || ix < 0 || iy >= int64_t(in_dim) || ix >= int64_t(in_dim))
+                                            continue;
+                                        for (uint64_t ic = 0; ic < inch; ++ic)
+                                            sum += input[(b * in_dim + iy) * in_dim + ix][ic] *
+                                                   weights[(ky * kernel + kx) * inch + ic][oc];
+                                    }
+                                want[(b * od + y) * od + x][oc] = saturate_signed(sum, 8);
+                            }
+
+                Rig rig(16, gemmini_d16(), serial);
+                Recorder rec;
+                rig.device.set_trace(&rec);
+                store(rig.host, 0x10000, is, input, 1);
+                store(rig.host, 0x20000, ws, weights, 1);
+                store(rig.host, 0x30000, och * 4, bias, 4);
+                rig.config_ex(stride);
+                rig.config_st(os);
+                rig.cmd(16, och << 48 | inch << 32 | in_dim << 16 | batches,
+                        pad << 48 | stride << 32 | od << 16 | od);
+                rig.cmd(17, kernel << 48 | 1ull << 32 | 1ull << 16,
+                        batches << 48 | od << 32 | od << 16 | och);
+                rig.cmd(18, kernel << 48 | kernel << 32 | inch << 16 | pad,
+                        trailing << 48 | pad << 32 | trailing << 16);
+                rig.cmd(19, od << 48 | 1,
+                        is << 48 | ws << 32 | os << 16 | od);
+                rig.cmd(20, 0x20000, 0x40000);
+                rig.cmd(21, 0x30000, 0x10000);
+                rig.cmd(15, uint64_t(no_bias), 1);
+                const uint64_t loop_id = rig.next_id - 1;
+                rig.run_clean();
+                CHECK(load(rig.host, 0x40000, os, batches * od * od, och, 1) == want);
+                Tick loop_done = 0, last_child = 0;
+                for (const auto &event : rec.commands) {
+                    if (event.stage != Stage::Retired)
+                        continue;
+                    if (event.command_id == loop_id)
+                        loop_done = event.tick;
+                    if (event.parent_id == loop_id)
+                        last_child = std::max(last_child, event.tick);
+                }
+                CHECK(loop_done == last_child && loop_done > 0);
+            }
+}
+
+static void convolution_unsupported_flags_fault()
+{
+    for (const auto &flags : std::vector<std::pair<uint64_t, uint64_t>>{
+             {0, 0}, {0, 3}, {0, 5}, {2, 1}, {4, 1}, {8, 1}, {16, 1},
+             {32, 1}, {64, 1}, {2u << 8, 1}}) {
+        Rig rig;
+        rig.cmd(19, 1, 0);
+        rig.cmd(15, flags.first, flags.second);
+        rig.host.run();
+        CHECK(rig.host.faults.size() == 1);
+        CHECK(rig.host.faults[0].reason == "LOOP_CONV unsupported pooling/dilation/layout/flags");
+        CHECK(rig.device.quiescent());
+    }
+}
+
+/* Width crosses DIM; three queued loops reuse both local-memory halves.
+ * The kernel is 1x1, so an independent matrix oracle owns the pixel results. */
+static void convolution_spatial_tiles_and_partitions()
+{
+    constexpr uint64_t d = 17, ci = 3, co = 5;
+    const Matrix weights = random_matrix(ci, co, 152, -2, 2);
+    const Matrix bias = random_matrix(1, co, 153, -10, 10);
+    for (const uint64_t stride : {1, 2})
+        for (const bool serial : {true, false}) {
+        const uint64_t ind = (d - 1) * stride + 1;
+        const Matrix input = random_matrix(ind * ind, ci, 151, -2, 2);
+        Matrix pixels(d * d);
+        for (uint64_t y = 0; y < d; ++y)
+            for (uint64_t x = 0; x < d; ++x)
+                pixels[y * d + x] = input[y * stride * ind + x * stride];
+        Matrix want = gemm(pixels, weights);
+        for (auto &row : want)
+            for (uint64_t c = 0; c < co; ++c)
+                row[c] = saturate_signed(row[c] + bias[0][c], 8);
+        Rig rig(16, gemmini_d16(), serial);
+        store(rig.host, 0x10000, ci, input, 1);
+        store(rig.host, 0x20000, co, weights, 1);
+        store(rig.host, 0x30000, co * 4, bias, 4);
+        rig.config_ex(stride);
+        rig.config_st(co);
+        rig.cmd(16, co << 48 | ci << 32 | ind << 16 | 1, stride << 32 | d << 16 | d);
+        rig.cmd(17, 1ull << 48 | 1ull << 32 | 1ull << 16,
+                1ull << 48 | d << 32 | d << 16 | co);
+        rig.cmd(18, 1ull << 48 | 1ull << 32 | ci << 16, (stride - 1) << 48 | (stride - 1) << 16);
+        rig.cmd(19, d << 48 | 1, ci << 48 | co << 32 | co << 16 | d);
+        rig.cmd(21, 0x30000, 0x10000);
+        for (uint64_t i = 0; i < 3; ++i) {
+            rig.cmd(20, 0x20000, 0x40000 + i * 0x10000);
+            rig.cmd(15, 0, 1);
+        }
+        rig.run_clean();
+        for (uint64_t i = 0; i < 3; ++i)
+            CHECK(load(rig.host, 0x40000 + i * 0x10000, co, d * d, co, 1) == want);
+    }
+}
+
+/* Output=0 retains C for the next channel slice; bias=0 then skips clearing it. */
+static void convolution_channel_slices_accumulate()
+{
+    constexpr uint64_t d = 3, ci = 7, co = 5;
+    const Matrix input = random_matrix(d * d, ci, 161, -2, 2);
+    const Matrix weights = random_matrix(ci, co, 162, -2, 2);
+    const Matrix bias = random_matrix(1, co, 163, -10, 10);
+    Matrix want = gemm(input, weights);
+    for (auto &row : want)
+        for (uint64_t c = 0; c < co; ++c)
+            row[c] = saturate_signed(row[c] + bias[0][c], 8);
+    for (const bool serial : {true, false}) {
+        Rig rig(16, gemmini_d16(), serial);
+        store(rig.host, 0x10000, ci, input, 1);
+        store(rig.host, 0x20000, co, weights, 1);
+        store(rig.host, 0x30000, co * 4, bias, 4);
+        rig.config_ex();
+        rig.config_st(co);
+        rig.cmd(16, co << 48 | ci << 32 | d << 16 | 1, 1ull << 32 | d << 16 | d);
+        rig.cmd(17, 1ull << 48 | 1ull << 32 | 1ull << 16,
+                1ull << 48 | d << 32 | d << 16 | co);
+        rig.cmd(19, d << 48 | 1, ci << 48 | co << 32 | co << 16 | d);
+        rig.cmd(18, 1ull << 48 | 1ull << 32 | 4ull << 16, 0);
+        rig.cmd(20, 0x20000, 0);
+        rig.cmd(21, 0x30000, 0x10000);
+        rig.cmd(15, 0, 1);
+        rig.cmd(18, 1ull << 48 | 1ull << 32 | 3ull << 16, 0);
+        rig.cmd(20, 0x20000 + 4 * co, 0x40000);
+        rig.cmd(21, 0, 0x10000 + 4);
+        rig.cmd(15, 0, 1);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x40000, co, d * d, co, 1) == want);
+    }
 }
 
 /*
@@ -630,16 +904,6 @@ static void compute_adds_partial_bias()
     CHECK(bad.host.faults.size() == 1);
     CHECK(bad.host.faults[0].reason == std::string("COMPUTE bias D must be a SPAD tile"));
 }
-
-/* Records every trace event; replays them into another sink. */
-struct Recorder final : TraceSink
-{
-    std::vector<CommandEvent> commands;
-    std::vector<MemoryEvent>  memory_events;
-
-    void command(const CommandEvent &e) override { commands.push_back(e); }
-    void memory(const MemoryEvent &e) override { memory_events.push_back(e); }
-};
 
 static std::size_t count(const std::string &text, const std::string &what)
 {
@@ -871,6 +1135,12 @@ static void ex_pipeline_timing()
 
 int main()
 {
+    transposed_operands_match_oracle();
+    counters_respond_and_snapshot();
+    convolution_matches_oracle();
+    convolution_unsupported_flags_fault();
+    convolution_spatial_tiles_and_partitions();
+    convolution_channel_slices_accumulate();
     round_trip_and_timing();
     multi_block_mvin();
     accumulator_paths();

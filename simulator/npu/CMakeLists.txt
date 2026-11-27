@@ -11,6 +11,7 @@ add_library(socmulator_npu STATIC
     src/StandaloneHost.cc
     src/TogsimTrace.cc
     src/gemmini/GemminiDevice.cc
+    src/gemmini/LoopConv.cc
     src/isa/Decoder.cc
 )
 

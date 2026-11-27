@@ -10,6 +10,11 @@
  *   COMPUTE_ACCUMULATE                  into the accumulator
  *   FLUSH                               no effect (no TLB is modeled)
  *   LOOP_WS + its 5 CONFIG commands     expanded like RTL LoopMatmul
+ *   LOOP_CONV_WS + 6 CONFIG commands    ordinary NHWC/HWIO, no pooling/dilation
+ *   COUNTER                            RS occupancy, snapshots and responses
+ *
+ * WS supports either A or B transposed, with logical command dimensions.
+ * The single RTL transposer cannot handle both at once.
  *
  * Anything else, or a supported command in a configuration this model
  * does not reproduce yet, raises a ModelFault and is dropped. The model
@@ -120,6 +125,8 @@ private:
     {
         bool     valid             = false;
         bool     weight_stationary = false;
+        bool     a_transpose       = false;
+        bool     b_transpose       = false;
         uint16_t a_stride          = 0;
         uint16_t c_stride          = 0;
     };
@@ -226,6 +233,8 @@ private:
     bool  enqueue(const Queued &q);
     void  feed();
     void  expand_loop_ws(const Queued &q);
+    void  expand_loop_conv(const Queued &q);
+    void  do_counter(const RawCommand &cmd);
     Entry make_entry(const Queued &q);
     bool  conflicts(const Entry &newer, const Entry &older) const;
     void  try_issue();
@@ -286,11 +295,36 @@ private:
     uint64_t                                  c_partition_   = 0;
     uint64_t                                  next_internal_ = 1;
 
+    /* Six architectural LOOP_CONV configuration pairs, packed as in
+     * LoopConv.scala CONFIG_1..6. Expansion decodes a stable copy. */
+    struct ConvConfig
+    {
+        uint64_t rs1[6] = {};
+        uint64_t rs2[6] = {};
+    } conv_;
+    uint64_t conv_started_     = 0;
+    uint64_t conv_c_partition_ = 0;
+
     /* CONFIG values as seen at allocation, for operand ranges (the RTL
      * reads its config registers the same way). */
     uint16_t alloc_block_stride_[3] = {0, 0, 0};
     uint16_t alloc_a_stride_        = 1;
     uint16_t alloc_c_stride_        = 1;
+    bool     alloc_a_transpose_     = false;
+    bool     alloc_b_transpose_     = false;
+
+    /* CounterFile: selectors survive reset; snapshots do not. External
+     * selectors 1/2/3 are current LD/ST/EX RS occupancy, not lifetime totals.
+     * All internal events and other external events return zero: RTL stalls,
+     * bus traffic and controller cycles are not reproduced by this timing model. */
+    struct Counter
+    {
+        uint8_t  event    = 0;
+        bool     external = false;
+        uint32_t snapshot = 0;
+    };
+    Counter counters_[8];
+    bool    counter_snapshot_ = false;
 };
 
 } /* namespace socmulator::npu::gemmini */

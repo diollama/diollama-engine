@@ -51,6 +51,14 @@ TraceId trace_id(Funct funct)
     case Funct::Config:            return {Unit::Config,  "CONFIG"};
     case Funct::Flush:             return {Unit::Config,  "FLUSH"};
     case Funct::LoopWs:            return {Unit::Config,  "LOOP_WS"};
+    case Funct::Counter:           return {Unit::Config,  "COUNTER"};
+    case Funct::LoopConvWs:        return {Unit::Config,  "LOOP_CONV_WS"};
+    case Funct::LoopConvConfig1:
+    case Funct::LoopConvConfig2:
+    case Funct::LoopConvConfig3:
+    case Funct::LoopConvConfig4:
+    case Funct::LoopConvConfig5:
+    case Funct::LoopConvConfig6:   return {Unit::Config,  "LOOP_CONV_CONFIG"};
     case Funct::LoopWsBounds:
     case Funct::LoopWsAddrsAB:
     case Funct::LoopWsAddrsDC:
@@ -145,6 +153,8 @@ Accept GemminiDevice::accept(const RawCommand &command)
     }
 
     const Queued q{command, decoded.funct};
+    if (q.funct != Funct::Counter && !generated_.empty())
+        return Accept::Stall;
     auto retire_now = [&] {
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
@@ -153,6 +163,12 @@ Accept GemminiDevice::accept(const RawCommand &command)
     };
 
     switch (q.funct) {
+    case Funct::Counter:
+        trace_command(q, Stage::Accepted);
+        trace_command(q, Stage::Issued);
+        do_counter(command);
+        trace_command(q, Stage::Retired);
+        return Accept::Accepted;
     case Funct::Flush:
         return retire_now();
     case Funct::LoopWsBounds:
@@ -180,6 +196,23 @@ Accept GemminiDevice::accept(const RawCommand &command)
         expand_loop_ws(q);
         feed();
         return Accept::Accepted;
+    case Funct::LoopConvConfig1:
+    case Funct::LoopConvConfig2:
+    case Funct::LoopConvConfig3:
+    case Funct::LoopConvConfig4:
+    case Funct::LoopConvConfig5:
+    case Funct::LoopConvConfig6: {
+        const auto index = uint32_t(q.funct) - uint32_t(Funct::LoopConvConfig1);
+        conv_.rs1[index] = command.rs1;
+        conv_.rs2[index] = command.rs2;
+        return retire_now();
+    }
+    case Funct::LoopConvWs:
+        trace_command(q, Stage::Accepted);
+        trace_command(q, Stage::Issued);
+        expand_loop_conv(q);
+        feed();
+        return Accept::Accepted;
     default:
         break;
     }
@@ -188,6 +221,43 @@ Accept GemminiDevice::accept(const RawCommand &command)
         return Accept::Stall;
     try_issue();
     return Accept::Accepted;
+}
+
+/*
+ * CounterController captures the read value before the same instruction's
+ * reset/config/snapshot writes. CounterFile's take_value uses the addressed
+ * slot's external bit even when capturing all slots; preserve that RTL detail.
+ */
+void GemminiDevice::do_counter(const RawCommand &cmd)
+{
+    const auto f = isa::decode_counter(cmd.rs1);
+    auto live = [&](const Counter &c, bool external) -> uint32_t {
+        if (!external || c.event < 1 || c.event > 3)
+            return 0;
+        const Queue queue = c.event == 1 ? Queue::Load :
+                            c.event == 2 ? Queue::Store : Queue::Execute;
+        return uint32_t(std::count_if(rs_.begin(), rs_.end(),
+                                     [&](const Entry &e) { return e.queue == queue; }));
+    };
+    Counter &selected = counters_[f.index];
+    const uint32_t value = counter_snapshot_ ? selected.snapshot :
+                                              live(selected, selected.external);
+    if (f.reset) {
+        counter_snapshot_ = false;
+        for (Counter &c : counters_)
+            c.snapshot = 0;
+    } else if (f.snapshot_reset) {
+        counter_snapshot_ = false;
+    } else if (f.snapshot_take) {
+        counter_snapshot_ = true;
+        for (Counter &c : counters_)
+            c.snapshot = live(c, selected.external);
+    }
+    if (f.configure) {
+        selected.event    = f.event;
+        selected.external = f.external;
+    }
+    respond(cmd.command_id, value);
 }
 
 /* Put @q into its RS queue if that queue has room. */
@@ -206,6 +276,10 @@ bool GemminiDevice::enqueue(const Queued &q)
             const auto f = isa::decode_config_ex(q.command.rs1, q.command.rs2);
             alloc_a_stride_ = f.a_stride;
             alloc_c_stride_ = f.c_stride;
+            if (!f.set_only_strides) {
+                alloc_a_transpose_ = f.a_transpose;
+                alloc_b_transpose_ = f.b_transpose;
+            }
             break;
         }
         case ConfigKind::Load: {
@@ -262,8 +336,8 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
     const auto &b  = loop_.bounds;
     const uint64_t loop_id = q.command.command_id;
 
-    if (f.a_transpose || f.b_transpose || f.is_resadd || f.activation > 1) {
-        raise_fault(loop_id, "LOOP_WS transpose/resadd/normalization not modeled yet");
+    if ((f.a_transpose && f.b_transpose) || f.is_resadd || f.activation > 1) {
+        raise_fault(loop_id, "LOOP_WS dual transpose/resadd/normalization unsupported");
         trace_command(q, Stage::Retired, true);
         return;
     }
@@ -271,6 +345,11 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
     const uint64_t dim  = config_.dim;
     const uint64_t I = b.i, J = b.j, K = b.k;
     const uint64_t pad_i = b.pad_i, pad_j = b.pad_j, pad_k = b.pad_k;
+    if (!I || !J || !K || pad_i >= dim || pad_j >= dim || pad_k >= dim) {
+        raise_fault(loop_id, "LOOP_WS invalid bounds");
+        trace_command(q, Stage::Retired, true);
+        return;
+    }
 
     const uint64_t half    = mem_.spad_rows() / 2;
     const uint64_t slot    = loops_started_++ % 2;
@@ -325,30 +404,37 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
             }
     }
 
-    const uint64_t a_step = std::min(K, blocks_in);
-    const uint64_t b_step = std::min(J, blocks_in);
+    const uint64_t a_width = f.a_transpose ? I : K;
+    const uint64_t b_width = f.b_transpose ? K : J;
+    const uint64_t a_step = std::min(a_width, blocks_in);
+    const uint64_t b_step = std::min(b_width, blocks_in);
     const uint64_t c_step = f.full_c ? 1 : std::min(J, blocks_in);
     std::vector<bool> a_loaded(I * K, false), b_loaded(K * J, false);
 
     auto load_a = [&](uint64_t i, uint64_t k) {
-        const uint64_t kb = k - k % a_step;
-        if (loop_.a == 0 || a_loaded[i * K + kb])
+        const uint64_t row = f.a_transpose ? k : i;
+        const uint64_t col = f.a_transpose ? i : k;
+        const uint64_t cb = col - col % a_step;
+        if (loop_.a == 0 || a_loaded[row * a_width + cb])
             return;
-        a_loaded[i * K + kb] = true;
-        const uint64_t n    = std::min(a_step, K - kb);
-        const uint64_t cols = n * dim - (kb + n >= K ? pad_k : 0);
-        emit(Funct::Mvin, dram(loop_.a, (i * loop_.a_stride + kb) * dim * in_bytes),
-             T(local(a_start + (i * K + kb) * dim, false), cols, rows_of(i, I, pad_i)));
+        a_loaded[row * a_width + cb] = true;
+        const uint64_t n    = std::min(a_step, a_width - cb);
+        const uint64_t cols = n * dim - (cb + n >= a_width ? (f.a_transpose ? pad_i : pad_k) : 0);
+        emit(Funct::Mvin, dram(loop_.a, (row * loop_.a_stride + cb) * dim * in_bytes),
+             T(local(a_start + (row * a_width + cb) * dim, false), cols,
+               f.a_transpose ? rows_of(k, K, pad_k) : rows_of(i, I, pad_i)));
     };
     auto load_b = [&](uint64_t k, uint64_t j) {
-        const uint64_t jb = j - j % b_step;
-        if (loop_.b == 0 || b_loaded[k * J + jb])
+        const uint64_t row = f.b_transpose ? j : k;
+        const uint64_t col = f.b_transpose ? k : j;
+        const uint64_t cb = col - col % b_step;
+        if (loop_.b == 0 || b_loaded[row * b_width + cb])
             return;
-        b_loaded[k * J + jb] = true;
-        const uint64_t n    = std::min(b_step, J - jb);
-        const uint64_t cols = n * dim - (jb + n >= J ? pad_j : 0);
-        emit(Funct::Mvin2, dram(loop_.b, (k * loop_.b_stride + jb) * dim * in_bytes),
-             T(local(b_start + (k * J + jb) * dim, false), cols, dim));
+        b_loaded[row * b_width + cb] = true;
+        const uint64_t n    = std::min(b_step, b_width - cb);
+        const uint64_t cols = n * dim - (cb + n >= b_width ? (f.b_transpose ? pad_k : pad_j) : 0);
+        emit(Funct::Mvin2, dram(loop_.b, (row * loop_.b_stride + cb) * dim * in_bytes),
+             T(local(b_start + (row * b_width + cb) * dim, false), cols, dim));
     };
     auto store_c = [&](uint64_t i, uint64_t jb) {
         const uint64_t n    = std::min(c_step, J - jb);
@@ -369,13 +455,15 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
                 const uint64_t a_rows = rows_of(i, I, pad_i);
                 const uint64_t b_cols = rows_of(j, J, pad_j);
                 const uint64_t b_rows = rows_of(k, K, pad_k);
-                const uint32_t b_addr = i == 0 ? local(b_start + (k * J + j) * dim, false)
+                const uint64_t a_tile = f.a_transpose ? k * I + i : i * K + k;
+                const uint64_t b_tile = f.b_transpose ? j * K + k : k * J + j;
+                const uint32_t b_addr = i == 0 ? local(b_start + b_tile * dim, false)
                                                : GARBAGE;
                 emit(Funct::Preload, T(b_addr, b_cols, b_rows),
                      T(local(c_start + (i * J + j) * dim, true, f.ex_accumulate || k != 0),
                        b_cols, a_rows));
                 emit(i == 0 ? Funct::ComputePreloaded : Funct::ComputeAccumulate,
-                     T(local(a_start + (i * K + k) * dim, false), a_cols, a_rows),
+                     T(local(a_start + a_tile * dim, false), a_cols, a_rows),
                      T(GARBAGE, dim, dim));
 
                 const bool block_done = (j + 1) % c_step == 0 || j == J - 1;
@@ -534,12 +622,13 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
     }
     case Funct::Preload:
         e.opa        = range(c.rs2, uint64_t(operand(c.rs2).rows) * alloc_c_stride_);
-        e.opb        = range(c.rs1, operand(c.rs1).rows);
+        e.opb        = range(c.rs1, alloc_b_transpose_ ? operand(c.rs1).cols : operand(c.rs1).rows);
         e.opa_is_dst = true;
         break;
     case Funct::ComputePreloaded:
     case Funct::ComputeAccumulate:
-        e.opa = range(c.rs1, uint64_t(operand(c.rs1).rows) * alloc_a_stride_);
+        e.opa = range(c.rs1, uint64_t(alloc_a_transpose_ ? operand(c.rs1).cols :
+                                                        operand(c.rs1).rows) * alloc_a_stride_);
         e.opb = range(c.rs2, operand(c.rs2).rows);
         break;
     case Funct::Config:
@@ -730,7 +819,8 @@ void GemminiDevice::start_unit(Unit &unit)
     case Funct::ComputePreloaded:
     case Funct::ComputeAccumulate: {
         const auto     a    = isa::decode_matrix_operand(q.command.rs1, layout_);
-        const uint64_t rows = std::max<uint64_t>({a.rows, ex_b_rows_, timing_.ex_min_rows});
+        const uint64_t rows = exec_.a_transpose || exec_.b_transpose ? config_.dim :
+                             std::max<uint64_t>({a.rows, ex_b_rows_, timing_.ex_min_rows});
         ex_b_rows_ = 0;
         port_free_[int(Queue::Execute)] = edge_after_cycles(rows);
         schedule_finish(rows + timing_.ex_latency_cycles);
@@ -1023,12 +1113,15 @@ void GemminiDevice::do_config(const RawCommand &cmd)
     switch (isa::decode_config_kind(cmd.rs1)) {
     case ConfigKind::Execute: {
         const auto f = isa::decode_config_ex(cmd.rs1, cmd.rs2);
-        if (f.a_transpose || f.b_transpose)
-            return fault("transposed operands not modeled yet");
+        if (!f.set_only_strides && f.weight_stationary && f.a_transpose && f.b_transpose)
+            return fault("WS has only one transposer");
         exec_.a_stride = f.a_stride;
         exec_.c_stride = f.c_stride;
-        if (!f.set_only_strides)
+        if (!f.set_only_strides) {
             exec_.weight_stationary = f.weight_stationary;
+            exec_.a_transpose = f.a_transpose;
+            exec_.b_transpose = f.b_transpose;
+        }
         exec_.valid = true;
         return;
     }
@@ -1086,14 +1179,19 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
     if (!b.address.garbage) {
         if (b.address.is_acc)
             return fault("PRELOAD weights from ACC not modeled");
-        if (b.cols > dim || !fits(b, 1, mem_.spad_rows()))
+        auto physical = b;
+        if (exec_.b_transpose)
+            std::swap(physical.rows, physical.cols);
+        if (physical.cols > dim || !fits(physical, 1, mem_.spad_rows()))
             return fault("PRELOAD weights outside SPAD");
 
         p.weights.assign(std::size_t(dim) * dim, 0);   /* rows/cols past B stay 0 */
         std::vector<int64_t> row(dim);
-        for (uint32_t k = 0; k < b.rows; ++k) {
+        for (uint32_t k = 0; k < physical.rows; ++k) {
             mem_.read_spad(b.address.row + k, row.data());
-            std::copy_n(row.begin(), b.cols, p.weights.begin() + std::size_t(k) * dim);
+            for (uint32_t j = 0; j < physical.cols; ++j)
+                p.weights[exec_.b_transpose ? std::size_t(j) * dim + k :
+                                             std::size_t(k) * dim + j] = row[j];
         }
     }
 
@@ -1143,16 +1241,25 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
         return fault("COMPUTE bias D must be a SPAD tile");
     if (a.address.garbage || a.address.is_acc)
         return fault("COMPUTE A operand must be in SPAD");
-    if (a.cols > dim || !fits(a, exec_.a_stride, mem_.spad_rows()))
+    auto physical_a = a;
+    if (exec_.a_transpose)
+        std::swap(physical_a.rows, physical_a.cols);
+    if (physical_a.cols > dim || !fits(physical_a, exec_.a_stride, mem_.spad_rows()))
         return fault("COMPUTE A operand outside SPAD");
     if (p.c.address.garbage)
         return;                                /* result discarded */
 
-    std::vector<int64_t> a_row(dim), d_row(dim), out(dim);
+    /* Command sizes remain logical; EX swaps them for physical SPAD reads. */
+    std::vector<int64_t> a_values(std::size_t(dim) * dim, 0), a_row(dim), d_row(dim), out(dim);
+    for (uint32_t r = 0; r < physical_a.rows; ++r) {
+        mem_.read_spad(a.address.row + uint64_t(r) * exec_.a_stride, a_row.data());
+        for (uint32_t c = 0; c < physical_a.cols; ++c)
+            a_values[exec_.a_transpose ? std::size_t(c) * dim + r :
+                                        std::size_t(r) * dim + c] = a_row[c];
+    }
     const uint32_t rows = std::min(a.rows, p.c.rows);
 
     for (uint32_t i = 0; i < rows; ++i) {
-        mem_.read_spad(a.address.row + uint64_t(i) * exec_.a_stride, a_row.data());
 
         /* WS bias: D row i enters the array with the partial sums; rows and
          * columns past the D tile contribute 0. */
@@ -1167,7 +1274,8 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
              * so wide inputs never overflow signed arithmetic. */
             uint64_t sum = uint64_t(d_row[j]);
             for (uint32_t k = 0; k < a.cols; ++k)
-                sum += uint64_t(a_row[k]) * uint64_t(weights_[std::size_t(k) * dim + j]);
+                sum += uint64_t(a_values[std::size_t(i) * dim + k]) *
+                       uint64_t(weights_[std::size_t(k) * dim + j]);
             out[j] = wrap_signed(int64_t(sum), config_.array_output_bits);
         }
         mem_.write_acc(p.c.address.row + uint64_t(i) * exec_.c_stride,

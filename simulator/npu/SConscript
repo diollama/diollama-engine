@@ -7,5 +7,5 @@ if not env['CONF']['USE_RISCV_ISA']:
 env.Append(CPPPATH=[Dir('include').srcnode()])
 
 for src in ['ChromeTrace.cc', 'Device.cc', 'LocalMemory.cc', 'MemoryPort.cc', 'TogsimTrace.cc',
-            'gemmini/GemminiDevice.cc', 'isa/Decoder.cc']:
+            'gemmini/GemminiDevice.cc', 'gemmini/LoopConv.cc', 'isa/Decoder.cc']:
     Source('src/' + src, tags='riscv isa')
