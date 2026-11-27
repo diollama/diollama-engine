@@ -20,7 +20,7 @@ for t in "${TESTS[@]}"; do
         "$TESTS_DIR/$t" > /dev/null 2>&1
     code=$?
     [ $code -eq 0 ] && pass=$((pass + 1))
-    stats=$(grep -E "system.gemmini.(commands|fences|modelFaults) " \
+    stats=$(grep -E "system.gemmini.(commands|fences|stalls|modelFaults) " \
                 "$OUT/$t/stats.txt" 2>/dev/null | awk '{printf "%s=%s ", $1, $2}')
     echo "$t exit=$code $stats"
 done

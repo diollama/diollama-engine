@@ -76,10 +76,7 @@ GemminiRocc::GemminiRocc(const Params &p)
                         schedule(wakeEvent, *wakeTicks.begin());
                     wakeIdleHarts();
                 }, name() + ".wake"),
-      retryEvent([this] {
-                     stalled = false;
-                     offerCommands();
-                 }, name() + ".retry"),
+      waitersEvent([this] { wakeWaiters(); }, name() + ".waiters"),
       stats(this)
 {
     RiscvISA::registerRocc(system, this);
@@ -122,32 +119,88 @@ GemminiRocc::init()
 
 /* ---- RoCC side ---------------------------------------------------------- */
 
-uint64_t
+/*
+ * A re-executed instruction of a parked hart either collects its rd or,
+ * after a Stall, offers its command again. A new command goes straight to
+ * the device; nullopt makes the instruction fault with RoccRetry.
+ */
+std::optional<uint64_t>
 GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
                    uint64_t rs1, uint64_t rs2)
 {
+    const uint32_t hart = tc->contextId();
+    harts[hart] = tc;
+
+    if (auto w = waiters.find(hart); w != waiters.end()) {
+        if (w->second.response) {
+            if (!w->second.value)
+                return std::nullopt;
+            const uint64_t value = *w->second.value;
+            waiters.erase(w);
+            return value;
+        }
+        waiters.erase(w);
+    }
+
     npu::RawCommand command;
-    command.command_id  = nextCommandId++;
-    command.hart_id     = tc->contextId();
+    command.command_id  = nextCommandId;
+    command.hart_id     = hart;
     command.instruction = inst;
     command.rs1         = rs1;
     command.rs2         = rs2;
 
-    harts[command.hart_id] = tc;
-    pending.push_back(command);
+    if (device.try_accept(command, curTick()) == npu::Accept::Stall) {
+        waiters[hart] = Waiter{tc};
+        ++stats.stalls;
+        return std::nullopt;
+    }
+
+    ++nextCommandId;
     ++stats.commands;
     DPRINTF(GemminiRocc, "cmd %d funct %d rs1 %#x rs2 %#x\n",
             command.command_id, command.funct7(), rs1, rs2);
 
-    if (!stalled && !retryEvent.scheduled())
-        offerCommands();
+    if (command.xd()) {
+        Waiter w{tc};
+        w.response  = true;
+        w.commandId = command.command_id;
+        waiters[hart] = w;
+        return std::nullopt;
+    }
     return 0;
+}
+
+/* Called from RoccRetry::invoke at commit; a retry that can already succeed does not park. */
+void
+GemminiRocc::parkUntilReady(ThreadContext *tc)
+{
+    auto w = waiters.find(tc->contextId());
+    if (w == waiters.end() || w->second.ready)
+        return;
+    w->second.parked = true;
+    w->second.since  = curTick();
+    tc->quiesce();
+}
+
+void
+GemminiRocc::wakeWaiters()
+{
+    for (auto &[hart, w] : waiters) {
+        if (!w.ready || !w.parked)
+            continue;
+        w.parked = false;
+        stats.stallTicks += curTick() - w.since;
+        if (tracer)
+            tracer->hart_wait(hart, w.response ? "RD_WAIT" : "RS_FULL",
+                              w.since, curTick());
+        w.tc->activate();
+    }
 }
 
 bool
 GemminiRocc::busy() const
 {
-    return !pending.empty() || !device.quiescent();
+    return !device.quiescent();
 }
 
 void
@@ -156,20 +209,6 @@ GemminiRocc::suspendUntilIdle(ThreadContext *tc)
     ++stats.fences;
     fenced.emplace_back(tc, curTick());
     tc->quiesce();
-}
-
-void
-GemminiRocc::offerCommands()
-{
-    while (!stalled && !pending.empty()) {
-        if (device.try_accept(pending.front(), curTick()) ==
-            npu::Accept::Stall) {
-            stalled = true;
-            break;
-        }
-        pending.pop_front();
-    }
-    wakeIdleHarts();
 }
 
 void
@@ -209,22 +248,34 @@ GemminiRocc::memory_requests_pending(npu::Tick)
         startTransfer(std::move(*issued));
 }
 
-/* Called inside a device entry point: retry later, never re-enter now. */
+/* Called inside a device entry point: wake harts from an event, never re-enter now. */
 void
 GemminiRocc::command_unstalled(npu::Tick now)
 {
-    if (!retryEvent.scheduled())
-        schedule(retryEvent, now);
+    for (auto &[hart, w] : waiters)
+        if (!w.response)
+            w.ready = true;
+    if (!waitersEvent.scheduled())
+        schedule(waitersEvent, now);
 }
 
 void
-GemminiRocc::response_ready(npu::Tick, uint64_t, uint64_t)
+GemminiRocc::response_ready(npu::Tick now, uint64_t command_id, uint64_t value)
 {
+    for (auto &[hart, w] : waiters)
+        if (w.response && w.commandId == command_id) {
+            w.value = value;
+            w.ready = true;
+        }
+    if (!waitersEvent.scheduled())
+        schedule(waitersEvent, now);
 }
 
+/* A faulted responding command never answers: release its hart with rd = 0. */
 void
-GemminiRocc::model_fault(npu::Tick, uint64_t command_id, const char *reason)
+GemminiRocc::model_fault(npu::Tick now, uint64_t command_id, const char *reason)
 {
+    response_ready(now, command_id, 0);
     ++stats.modelFaults;
     warn("%s: model fault on command %d: %s", name(), command_id, reason);
     if (stopOnFault)
@@ -310,6 +361,10 @@ GemminiRocc::GemminiRoccStats::GemminiRoccStats(statistics::Group *parent)
                "RoCC commands issued by the cores"),
       ADD_STAT(fences, statistics::units::Count::get(),
                "Fences that waited for the accelerator"),
+      ADD_STAT(stalls, statistics::units::Count::get(),
+               "RoCC instructions retried because the RS was full"),
+      ADD_STAT(stallTicks, statistics::units::Tick::get(),
+               "Ticks cores spent parked on RoCC backpressure or rd"),
       ADD_STAT(dmaReadBytes, statistics::units::Byte::get(),
                "Bytes read by accelerator DMA"),
       ADD_STAT(dmaWriteBytes, statistics::units::Byte::get(),

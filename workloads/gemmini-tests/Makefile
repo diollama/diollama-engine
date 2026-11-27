@@ -24,7 +24,13 @@ CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
           -I$(GEMMINI_TESTS)/riscv-tests/benchmarks/common
 LDLIBS := -lm
 
-all: $(TESTS:%=$(OUT)/%)
+# Directed tests kept in this directory.
+LOCAL_TESTS ?= rocc_backpressure
+
+all: $(TESTS:%=$(OUT)/%) $(LOCAL_TESTS:%=$(OUT)/%)
+
+$(OUT)/%: %.c gemmini_cycles.c | $(OUT)/inc/include
+	$(CC) $(CFLAGS) $< gemmini_cycles.c $(LDLIBS) -o $@
 
 # tiled_* tests: the Linux sizes (512^3) take hours on gem5 Minor; BAREMETAL
 # selects their 64^3 sizes (it otherwise only skips mlockall).

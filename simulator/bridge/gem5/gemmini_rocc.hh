@@ -4,25 +4,27 @@
  * This object is the DeviceHost of one GemminiDevice inside gem5:
  *
  *   commands  RoCC instructions arrive from RiscvISA::roccIssue() at
- *             execute time and are offered in program order; a Stall keeps
- *             them in a host-side FIFO until command_unstalled()
+ *             execute time and go straight to the device. A Stall (RS
+ *             full) or a responding command whose rd is not ready parks
+ *             the hart through a RoccRetry fault; command_unstalled() /
+ *             response_ready() wake it and the instruction runs again
  *   time      gem5 ticks are the device's ticks; wakeups become gem5 events
  *   memory    DMA addresses are process virtual addresses (Gemmini
  *             semantics); they are translated page by page through the SE
  *             page table of the issuing hart and sent through a DmaPort
  *   fence     a fence on a hart suspends it until the device is quiescent
  *
- * Limits of this first version: SE mode only, rd is always 0 (responding
- * commands are faulted by the model), no checkpoint or CPU switching.
+ * Limits: SE mode only, no checkpoint or CPU switching, and the core-side
+ * wait is safe on TimingSimple and Minor (not O3).
  */
 
 #ifndef __BRIDGE_GEM5_GEMMINI_ROCC_HH__
 #define __BRIDGE_GEM5_GEMMINI_ROCC_HH__
 
 #include <cstdint>
-#include <deque>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -53,8 +55,9 @@ class GemminiRocc : public ClockedObject,
                   PortID idx = InvalidPortID) override;
     void init() override;
 
-    uint64_t issue(ThreadContext *tc, uint32_t inst,
-                   uint64_t rs1, uint64_t rs2) override;
+    std::optional<uint64_t> issue(ThreadContext *tc, uint32_t inst,
+                                  uint64_t rs1, uint64_t rs2) override;
+    void parkUntilReady(ThreadContext *tc) override;
     bool busy() const override;
     void suspendUntilIdle(ThreadContext *tc) override;
 
@@ -67,7 +70,7 @@ class GemminiRocc : public ClockedObject,
                      const char *reason) override;
 
   private:
-    void offerCommands();
+    void wakeWaiters();
     void startTransfer(socmulator::npu::IssuedMemoryRequest issued);
     void finishTransfer(uint64_t id, socmulator::npu::MemoryOp op,
                         std::shared_ptr<std::vector<uint8_t>> data, bool ok);
@@ -78,8 +81,18 @@ class GemminiRocc : public ClockedObject,
     socmulator::npu::gemmini::GemminiDevice device;
     bool stopOnFault;
 
-    std::deque<socmulator::npu::RawCommand> pending;
-    bool stalled = false;
+    /* A hart whose last RoCC instruction must run again. */
+    struct Waiter
+    {
+        ThreadContext          *tc = nullptr;
+        bool                    response = false;  /* else: RS was full */
+        uint64_t                commandId = 0;
+        std::optional<uint64_t> value;             /* rd, once ready   */
+        bool                    ready = false;
+        bool                    parked = false;
+        Tick                    since = 0;
+    };
+    std::unordered_map<uint32_t, Waiter> waiters;   /* by hart */
     uint64_t nextCommandId = 1;
     std::unordered_map<uint32_t, ThreadContext *> harts;
     std::vector<std::pair<ThreadContext *, Tick>> fenced;   /* hart, since */
@@ -92,7 +105,7 @@ class GemminiRocc : public ClockedObject,
 
     std::set<Tick> wakeTicks;
     EventFunctionWrapper wakeEvent;
-    EventFunctionWrapper retryEvent;
+    EventFunctionWrapper waitersEvent;
 
     struct GemminiRoccStats : public statistics::Group
     {
@@ -100,6 +113,8 @@ class GemminiRocc : public ClockedObject,
 
         statistics::Scalar commands;
         statistics::Scalar fences;
+        statistics::Scalar stalls;
+        statistics::Scalar stallTicks;
         statistics::Scalar dmaReadBytes;
         statistics::Scalar dmaWriteBytes;
         statistics::Scalar modelFaults;
