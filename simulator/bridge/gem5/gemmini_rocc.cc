@@ -149,6 +149,15 @@ GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
     command.rs1         = rs1;
     command.rs2         = rs2;
 
+    /* A responding command may be answered inside try_accept (COUNTER is),
+     * so its waiter must exist before the device sees the command. */
+    if (command.xd()) {
+        Waiter w{tc};
+        w.response  = true;
+        w.commandId = command.command_id;
+        waiters[hart] = w;
+    }
+
     if (device.try_accept(command, curTick()) == npu::Accept::Stall) {
         waiters[hart] = Waiter{tc};
         ++stats.stalls;
@@ -161,11 +170,12 @@ GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
             command.command_id, command.funct7(), rs1, rs2);
 
     if (command.xd()) {
-        Waiter w{tc};
-        w.response  = true;
-        w.commandId = command.command_id;
-        waiters[hart] = w;
-        return std::nullopt;
+        auto w = waiters.find(hart);
+        if (!w->second.value)
+            return std::nullopt;           /* answered later: park */
+        const uint64_t value = *w->second.value;
+        waiters.erase(w);
+        return value;
     }
     return 0;
 }

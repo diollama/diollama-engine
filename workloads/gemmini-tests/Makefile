@@ -24,6 +24,11 @@ TESTS ?= mvin_mvout mvin_mvout_stride mvin_mvout_block_stride \
 # Not listed: bareMetalC/conv_stride.c passes WEIGHT_STRIDE (32) for a
 # weights_mat declared with OUT_STRIDE (20) columns, and its init_random
 # writes one element past each buffer, so it fails on RTL semantics too.
+#
+# gemmini_counter is timing-sensitive: it expects its MVINs still sending
+# when the snapshot is taken. In this model the loads finish while the core
+# waits on the full store queue, so it reads 128 three times and exits 1;
+# the rd values themselves are correct.
 
 CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
           -DPREALLOCATE=1 -DMULTITHREAD=1 -DPRINT_TILE=0 \
