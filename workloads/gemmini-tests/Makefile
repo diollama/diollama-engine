@@ -65,6 +65,17 @@ $(OUT)/conv $(OUT)/conv%: CFLAGS += -DBAREMETAL
 # The test body is compiled only for full-width ACC reads.
 $(OUT)/mvin_mvout_acc_full: CFLAGS += -DACC_READ_FULL_WIDTH
 
+# bareMetalC/conv.c checks output_mat right after tiled_conv_auto, and
+# tiled_conv (unlike tiled_matmul_outer) ends without gemmini_fence, so the
+# check races the accelerator. Build a copy with a fence before the check.
+$(OUT)/src/conv.c: $(GEMMINI_TESTS)/bareMetalC/conv.c
+	@mkdir -p $(@D)
+	sed 's/^\([[:space:]]*\)uint64_t end_gemmini = read_cycles();/\1gemmini_fence();\n&/' $< > $@
+	grep -q 'gemmini_fence();' $@
+
+$(OUT)/conv: $(OUT)/src/conv.c gemmini_cycles.c | $(OUT)/inc/include
+	$(CC) $(CFLAGS) $< gemmini_cycles.c $(LDLIBS) -o $@
+
 $(OUT)/inc/include:
 	@mkdir -p $(OUT)/inc
 	ln -sfn $(abspath $(GEMMINI_INCLUDE)) $@

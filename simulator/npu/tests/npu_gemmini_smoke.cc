@@ -92,8 +92,9 @@ struct Rig
     uint64_t       next_id = 1;
 
     explicit Rig(uint32_t dma_in_flight = 16, const NpuConfig &config = gemmini_d16(),
-                 bool serial = false, std::size_t memory_bytes = 1 << 20)
-        : host(memory_bytes, 100), device(host, config, timing(dma_in_flight, serial))
+                 bool serial = false, std::size_t memory_bytes = 1 << 20,
+                 Tick memory_latency = 100)
+        : host(memory_bytes, memory_latency), device(host, config, timing(dma_in_flight, serial))
     {
         host.attach(device);
     }
@@ -775,6 +776,64 @@ static void convolution_captured_pixel_packing_matches_oracle()
     }
 }
 
+/* Full BAREMETAL conv.c replay: odd input width and both channel counts
+ * cross DIM. Flattened weights are HWIO, bias is acc_t (32-bit). */
+static void convolution_captured_baremetal_matches_oracle()
+{
+    constexpr uint64_t batches = 2, in_dim = 17, inch = 18, och = 19;
+    constexpr uint64_t kernel = 3, od = 9;
+    const Matrix input = random_matrix(batches * in_dim * in_dim, inch, 201, -2, 2);
+    const Matrix weights = random_matrix(kernel * kernel * inch, och, 202, -2, 2);
+    const Matrix bias = random_matrix(1, och, 203, -2, 2);
+    Matrix want(batches * od * od, std::vector<int64_t>(och));
+    for (uint64_t b = 0; b < batches; ++b)
+        for (uint64_t y = 0; y < od; ++y)
+            for (uint64_t x = 0; x < od; ++x)
+                for (uint64_t oc = 0; oc < och; ++oc) {
+                    int32_t sum = int32_t(bias[0][oc]);
+                    for (uint64_t ky = 0; ky < kernel; ++ky)
+                        for (uint64_t kx = 0; kx < kernel; ++kx) {
+                            const int64_t iy = int64_t(y * 2 + ky) - 1;
+                            const int64_t ix = int64_t(x * 2 + kx) - 1;
+                            if (iy < 0 || ix < 0 || iy >= int64_t(in_dim) || ix >= int64_t(in_dim))
+                                continue;
+                            for (uint64_t ic = 0; ic < inch; ++ic)
+                                sum += int32_t(input[(b * in_dim + iy) * in_dim + ix][ic] *
+                                               weights[(ky * kernel + kx) * inch + ic][oc]);
+                        }
+                    want[(b * od + y) * od + x][oc] =
+                        sum > 127 ? 127 : (sum < -128 ? -128 : sum);
+                }
+
+    for (const bool serial : {true, false})
+        for (const Tick memory_latency : {0, 100, 1000, 10000, 100000}) {
+            Rig rig(16, gemmini_d16(), serial, 1 << 20, memory_latency);
+            store(rig.host, 0x10000, inch, input, 1);
+            store(rig.host, 0x20000, och, weights, 1);
+            store(rig.host, 0x30000, och * 4, bias, 4);
+            rig.cmd(7, 0, 0);
+            rig.cmd(0, 0x2, 0x3f80000000000013);
+            rig.cmd(0, 0x20004, 0x1000000000000);
+            rig.cmd(16, 0x13001200110002, 0x1000200090009);
+            rig.cmd(17, 0x3000100010000, 0x2000900090013);
+            rig.cmd(18, 0x3000300120001, 0x2000100020000);
+            rig.cmd(19, 0x9000000000001, 0x12001300130009);
+            rig.cmd(20, 0x20000, 0x40000);
+            rig.cmd(21, 0x30000, 0x10000);
+            rig.cmd(15, 0x50100, 0x1);
+            CHECK(rig.next_id == 11);
+
+            /* Acceptance is asynchronous, including in serial mode. A CPU
+             * must wait for completion before comparing output bytes. */
+            rig.host.run(0);
+            CHECK(rig.host.accepts.size() == 10);
+            CHECK(!rig.device.quiescent());
+            CHECK(load(rig.host, 0x40000, och, batches * od * od, och, 1) != want);
+            rig.run_clean();
+            CHECK(load(rig.host, 0x40000, och, batches * od * od, och, 1) == want);
+        }
+}
+
 static void convolution_unsupported_flags_fault()
 {
     for (const auto &flags : std::vector<std::pair<uint64_t, uint64_t>>{
@@ -1277,6 +1336,7 @@ int main()
     convolution_matches_oracle();
     convolution_captured_strides_match_oracle();
     convolution_captured_pixel_packing_matches_oracle();
+    convolution_captured_baremetal_matches_oracle();
     convolution_unsupported_flags_fault();
     convolution_spatial_tiles_and_partitions();
     convolution_channel_slices_accumulate();
