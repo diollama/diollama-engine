@@ -582,7 +582,7 @@ static void faults_do_not_stop_the_model()
 
     rig.cmd(22, 0, 0);                         /* unsupported clock gating   */
     rig.mvin(0x1000, spad(0), 16, 4);           /* before any CONFIG_LD       */
-    rig.cmd(8, 0, 4);                           /* unsupported residual add   */
+    rig.cmd(8, 0, 3);                           /* two WS transposes          */
     rig.cmd(2, 0x1000, T(0, 16, 4), true, 5);   /* MVIN framed with xd=1      */
     rig.config_ld(0, 16);
     rig.config_st(16);
@@ -657,7 +657,9 @@ struct Recorder final : TraceSink
 
 /* NHWC inputs and HWIO kernels. CPU oracle indexes original image coordinates;
  * it never constructs the padded scratchpad representation used by the model. */
-static void convolution_matches_oracle()
+enum class ConvCase { Ordinary, Pooled, Dilated };
+
+static void convolution_matches_oracle(ConvCase mode = ConvCase::Ordinary)
 {
     for (const bool serial : {true, false})
         for (const uint64_t stride : {1, 2})
@@ -665,9 +667,15 @@ static void convolution_matches_oracle()
                 constexpr uint64_t batches = 2, in_dim = 5, och = 21, kernel = 3;
                 const uint64_t inch = flags >> 8 ? 3 : 19;
                 const bool no_bias = flags & 1;
-                constexpr uint64_t is = 23, ws = 25, os = 27, pad = 1;
-                const uint64_t od = (in_dim + 2 * pad - kernel) / stride + 1;
-                const uint64_t trailing = od * stride + kernel - 1 - pad - in_dim;
+                const bool pool = mode == ConvCase::Pooled;
+                const uint64_t dilation = mode == ConvCase::Dilated ? 2 : 1;
+                if (mode != ConvCase::Ordinary && (stride != 2 || flags != (pool ? 0x300 : 0)))
+                    continue; /* gemmini.h disables first-layer packing for dilation */
+                constexpr uint64_t is = 23, ws = 25, os = 27;
+                const uint64_t pad = dilation, span = (kernel - 1) * dilation + 1;
+                const uint64_t od = (in_dim + 2 * pad - span) / stride + 1;
+                const uint64_t trailing = od * stride + span - 1 - pad - in_dim;
+                const uint64_t pd = pool ? (od + 2 - 3) / 2 + 1 : od;
                 const Matrix input = random_matrix(batches * in_dim * in_dim, inch, 141, -1, 1);
                 const Matrix weights = random_matrix(kernel * kernel * inch, och, 142, -1, 1);
                 const Matrix bias = random_matrix(1, och, 143, -5, 5);
@@ -679,16 +687,40 @@ static void convolution_matches_oracle()
                                 int64_t sum = no_bias ? 0 : bias[0][oc];
                                 for (uint64_t ky = 0; ky < kernel; ++ky)
                                     for (uint64_t kx = 0; kx < kernel; ++kx) {
-                                        const int64_t iy = int64_t(y * stride + ky) - int64_t(pad);
-                                        const int64_t ix = int64_t(x * stride + kx) - int64_t(pad);
+                                         const int64_t iy = int64_t(y * stride + ky * dilation) - int64_t(pad);
+                                         const int64_t ix = int64_t(x * stride + kx * dilation) - int64_t(pad);
                                         if (iy < 0 || ix < 0 || iy >= int64_t(in_dim) || ix >= int64_t(in_dim))
                                             continue;
                                         for (uint64_t ic = 0; ic < inch; ++ic)
                                             sum += input[(b * in_dim + iy) * in_dim + ix][ic] *
                                                    weights[(ky * kernel + kx) * inch + ic][oc];
                                     }
-                                want[(b * od + y) * od + x][oc] = saturate_signed(sum, 8);
+                                 if (pool)
+                                     sum = int64_t(std::nearbyint(sum * 0.5));
+                                 want[(b * od + y) * od + x][oc] = std::clamp<int64_t>(sum, -128, 127);
                             }
+                const auto first_pixel = want.front();
+                if (pool) {
+                    /* conv_with_pool.c: pool the already converted NHWC output.
+                     * Include zeros outside the image; never seed an interior
+                     * window with zero. */
+                    Matrix pooled(batches * pd * pd, std::vector<int64_t>(och, -128));
+                    for (uint64_t b = 0; b < batches; ++b)
+                        for (uint64_t y = 0; y < pd; ++y)
+                            for (uint64_t x = 0; x < pd; ++x)
+                                for (int wy = -1; wy <= 1; ++wy)
+                                    for (int wx = -1; wx <= 1; ++wx) {
+                                        const int iy = int(y * 2) + wy, ix = int(x * 2) + wx;
+                                        auto &dst = pooled[(b * pd + y) * pd + x];
+                                        for (uint64_t ch = 0; ch < och; ++ch) {
+                                            int64_t v = 0;
+                                            if (iy >= 0 && ix >= 0 && iy < int(od) && ix < int(od))
+                                                v = want[(b * od + iy) * od + ix][ch];
+                                            dst[ch] = std::max(dst[ch], v);
+                                        }
+                                    }
+                    want = std::move(pooled);
+                }
 
                 Rig rig(16, gemmini_d16(), serial);
                 Recorder rec;
@@ -697,21 +729,21 @@ static void convolution_matches_oracle()
                 store(rig.host, 0x20000, ws, weights, 1);
                 store(rig.host, 0x30000, och * 4, bias, 4);
                 rig.config_ex(stride);
-                rig.config_st(os);
+                rig.config_st(os, 0, pool ? 0x3f000000u : FP32_ONE);
                 rig.cmd(16, och << 48 | inch << 32 | in_dim << 16 | batches,
-                        pad << 48 | stride << 32 | od << 16 | od);
-                rig.cmd(17, kernel << 48 | 1ull << 32 | 1ull << 16,
-                        batches << 48 | od << 32 | od << 16 | och);
+                        pad << 48 | stride << 32 | pd << 16 | od);
+                rig.cmd(17, kernel << 48 | (pool ? 3ull << 32 | 2ull << 16 | 1 : 1ull << 32 | 1ull << 16),
+                        batches << 48 | pd << 32 | pd << 16 | och);
                 rig.cmd(18, kernel << 48 | kernel << 32 | inch << 16 | pad,
-                        trailing << 48 | pad << 32 | trailing << 16);
-                rig.cmd(19, od << 48 | 1,
+                        trailing << 48 | pad << 32 | trailing << 16 | pool);
+                rig.cmd(19, od << 48 | (pool ? 2ull << 32 | 1ull << 21 | 2ull << 10 : 0) | dilation,
                         is << 48 | ws << 32 | os << 16 | od);
                 rig.cmd(20, 0x20000, 0x40000);
                 rig.cmd(21, 0x30000, 0x10000);
-                rig.cmd(15, flags, 1);
+                rig.cmd(15, flags, !pool);
                 const uint64_t loop_id = rig.next_id - 1;
                 rig.run_clean();
-                CHECK(load(rig.host, 0x40000, os, batches * od * od, och, 1) == want);
+                CHECK(load(rig.host, 0x40000, os, batches * pd * pd, och, 1) == want);
                 Tick loop_done = 0, last_child = 0;
                 for (const auto &event : rec.commands) {
                     if (event.stage != Stage::Retired)
@@ -722,6 +754,16 @@ static void convolution_matches_oracle()
                         last_child = std::max(last_child, event.tick);
                 }
                 CHECK(loop_done == last_child && loop_done > 0);
+                if (pool) {
+                    /* LoopConvSt's post-config disables pooling but preserves
+                     * the conversion scale. A raw store must now emit one pixel. */
+                    rig.host.write_bytes(0x50000 + os, {0x55});
+                    rig.mvout(0x50000, acc(0), 16, 1);
+                    rig.run_clean();
+                    CHECK(load(rig.host, 0x50000, os, 1, 16, 1)[0] ==
+                          std::vector<int64_t>(first_pixel.begin(), first_pixel.begin() + 16));
+                    CHECK(rig.host.read_bytes(0x50000 + os, 1)[0] == 0x55);
+                }
             }
 }
 
@@ -881,16 +923,136 @@ static void convolution_captured_baremetal_matches_oracle()
         }
 }
 
+/* tiled_conv_dw selects the channel in all four DRAM pointers; the packed
+ * three-pixel PRELOAD consumes three consecutive taps, not an HWIO row. */
+static void depthwise_channel_slices_match_oracle()
+{
+    constexpr uint64_t chs = 17, side = 5, od = 3, taps = 3;
+    const Matrix input = random_matrix(side * side, chs, 111, -7, 7);
+    const Matrix weights = random_matrix(chs, taps * taps, 112, -3, 3);
+    const Matrix bias = random_matrix(1, chs, 113, -11, 11);
+    Matrix want(od * od, bias.front());
+    for (int y = 0; y < int(od); ++y)
+        for (int x = 0; x < int(od); ++x)
+            for (unsigned ch = 0; ch < chs; ++ch) {
+                auto &sum = want[y * od + x][ch];
+                for (int ky = 0; ky < 3; ++ky)
+                    for (int kx = 0; kx < 3; ++kx) {
+                        const int iy = y * 2 + ky - 1, ix = x * 2 + kx - 1;
+                        if (iy >= 0 && iy < int(side) && ix >= 0 && ix < int(side))
+                            sum += input[iy * side + ix][ch] * weights[ch][ky * taps + kx];
+                    }
+                sum = std::clamp<int64_t>(sum, -128, 127);
+            }
+    for (bool serial : {false, true}) {
+        Rig rig(16, gemmini_d16(), serial);
+        store(rig.host, 0x1000, chs, input, 1);
+        store(rig.host, 0x2000, 9, weights, 1);
+        store(rig.host, 0x3000, chs * 4, bias, 4);
+        rig.config_ex(2);
+        rig.config_st(chs);
+        rig.cmd(16, chs << 48 | chs << 32 | side << 16 | 1, 1ull << 48 | 2ull << 32 | od << 16 | od);
+        rig.cmd(17, taps << 48 | 1ull << 32 | 1ull << 16, 1ull << 48 | od << 32 | od << 16 | 1);
+        rig.cmd(18, taps << 48 | taps << 32 | 1ull << 16 | 1, 2ull << 48 | 1ull << 32 | 2ull << 16);
+        rig.cmd(19, od << 48 | 1, chs << 48 | 1ull << 32 | chs << 16 | od);
+        for (uint64_t ch = 0; ch < chs; ++ch) {
+            rig.cmd(20, 0x2000 + ch * 9, 0x4000 + ch);
+            rig.cmd(21, 0x3000 + ch * 4, 0x1000 + ch);
+            rig.cmd(15, 3 << 8 | 1 << 6, 1);
+        }
+        rig.run_clean();
+        CHECK(load(rig.host, 0x4000, chs, od * od, chs, 1) == want);
+    }
+}
+
+static void mvout_pools_converted_lanes()
+{
+    for (bool serial : {true, false}) {
+        Rig rig(16, gemmini_d16(), serial);
+        /* Negative scale distinguishes max(convert(x)) from convert(max(x)).
+         * The last channel also distinguishes ReLU before/after scale. */
+        const Matrix input = {{3, 513, -5}, {5, 600, -7}, {9, 300, 3},
+                              {7, 301, 5}, {11, 299, 3}, {15, 513, 7}};
+        store(rig.host, 0x1000, 12, input, 4);
+        rig.config_ld(0, 12);
+        rig.mvin(0x1000, acc(17), 3, 6);
+        rig.host.write_bytes(0x2000, std::vector<uint8_t>(24, 0x55));
+        /* 2x2 window, left pad 1, one row of three pooled pixels. Also
+         * request a second row (bottom pad), with DRAM pitch of five pixels. */
+        rig.cmd(0, 3ull << 56 | 2ull << 48 | 3ull << 40 | 2ull << 32 | 5ull << 24 |
+                   1u << 10 | 2u << 6 | 1u << 4 | 6, 0xbf000000ull << 32 | 3);
+        rig.mvout(0x2000, acc(17), 3, 0);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x2000, 3, 3, 3, 1) ==
+              Matrix({{0, 0, 0}, {-2, -128, 0}, {-2, -128, 0}}));
+        CHECK(load(rig.host, 0x200f, 3, 3, 3, 1) == Matrix(3, std::vector<int64_t>(3, 0)));
+        CHECK(rig.host.read_bytes(0x2009, 6) == std::vector<uint8_t>(6, 0x55));
+
+        /* DMA.scala pools the low 16 signed bytes of full-width data, not
+         * signed words. A trailing garbage request writes input-width length. */
+        rig.cmd(0, 3ull << 56 | 2ull << 48 | 3ull << 40 | 1ull << 32 | 3ull << 24 |
+                   2u << 6 | 1u << 4 | 2, FP32_ONE << 32 | 12);
+        rig.host.write_bytes(0x3000, std::vector<uint8_t>(36, 0xaa));
+        rig.mvout(0x3000, acc(17, false, true), 3, 0);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x3000, 12, 1, 3, 4) == Matrix({{11, 600, 5}}));
+        CHECK(rig.host.read_bytes(0x3018, 4) == std::vector<uint8_t>({15, 0, 0, 0xaa}));
+
+        /* Zero stride and nonzero size is a 1-D store, not max pooling. */
+        rig.cmd(0, 3ull << 56 | 2ull << 48 | 5ull << 24 | 1u << 6 | 2, FP32_ONE << 32 | 12);
+        rig.mvout(0x4000, acc(17, false, true), 3, 0);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x4000, 12, 3, 3, 4) == Matrix(input.begin(), input.begin() + 3));
+        CHECK(load(rig.host, 0x403c, 12, 3, 3, 4) == Matrix(input.begin() + 3, input.end()));
+    }
+}
+
+/* gemmini.h sp_tiled_resadd: K=0, two independently scaled narrow
+ * ACC loads, and an ordinary scaled store. Include a J tail beyond the
+ * 64-byte DMA block and untouched stride padding in the comparison. */
+static void loop_ws_resadd_matches_oracle()
+{
+    constexpr unsigned rows = 19, cols = 67;
+    const Matrix a = random_matrix(rows, cols, 121, -127, 127);
+    const Matrix b = random_matrix(rows, cols, 122, -127, 127);
+    for (bool serial : {false, true})
+        for (unsigned stride : {cols, cols + 8}) {
+            Rig rig(16, gemmini_d16(), serial);
+            store(rig.host, 0x1000, stride, a, 1);
+            store(rig.host, 0x2000, stride, b, 1);
+            const bool relu = stride != cols;
+            Matrix want(rows, std::vector<int64_t>(stride, -33));
+            store(rig.host, 0x3000, stride, want, 1);
+            rig.config_st(stride, relu, 0x3f000000u);
+            rig.config_ex();
+            rig.cmd(0, 0x40000000ull << 32 | 16u << 16 | 1u << 8 | 5, stride);
+            rig.cmd(0, 0xbf800000ull << 32 | 16u << 16 | 1u << 8 | 13, stride);
+            rig.cmd(9, 13u << 16 | 13, 5u << 16 | 2);
+            rig.cmd(10, 0x1000, 0x2000);
+            rig.cmd(11, 0, 0x3000);
+            rig.cmd(12, stride, stride);
+            rig.cmd(13, 0, stride);
+            rig.cmd(8, uint64_t(relu) << 8, 4);
+            rig.run_clean();
+            for (unsigned y = 0; y < rows; ++y)
+                for (unsigned x = 0; x < cols; ++x) {
+                    auto sum = std::clamp<int64_t>(2 * a[y][x], -128, 127) - b[y][x];
+                    want[y][x] = std::max<int64_t>(relu ? 0 : -128, int64_t(std::nearbyint(sum * 0.5)));
+                }
+            CHECK(load(rig.host, 0x3000, stride, rows, stride, 1) == want);
+        }
+}
+
 static void convolution_unsupported_flags_fault()
 {
     for (const auto &flags : std::vector<std::pair<uint64_t, uint64_t>>{
-             {0, 0}, {0, 3}, {64, 1}, {3u << 16, 1}, {3u << 18, 1}, {1u << 20, 1}, {0x3e, 0}}) {
+             {0, 3}, {0, 0x11}, {3u << 16, 1}, {3u << 18, 1}, {1u << 20, 1}}) {
         Rig rig;
         rig.cmd(19, 1, 0);
         rig.cmd(15, flags.first, flags.second);
         rig.host.run();
         CHECK(rig.host.faults.size() == 1);
-        CHECK(rig.host.faults[0].reason == "LOOP_CONV unsupported pooling/dilation/layout/flags");
+        CHECK(rig.host.faults[0].reason == "LOOP_CONV unsupported layout/flags");
         CHECK(rig.device.quiescent());
     }
 }
@@ -922,8 +1084,8 @@ static void convolution_training_flags_are_ignored()
     }
     rig.cmd(19, 2ull << 48 | 2, 1ull << 48 | 1ull << 32 | 1ull << 16 | 2);
     rig.cmd(15, 1, 1);                             /* kernel_dilation = 2, not masked */
-    rig.host.run();
-    CHECK(rig.host.faults.size() == 1);
+    rig.run_clean();                               /* 1x1 dilation cannot change any tap */
+    CHECK(load(rig.host, output - 0x100, 1, 4, 1, 1) == Matrix({{-9}, {3}, {12}, {21}}));
     CHECK(rig.device.ignored_training_conv_commands() == ignored);
 }
 
@@ -1611,6 +1773,11 @@ static void ws_stay_and_spad()
 
 int main()
 {
+    loop_ws_resadd_matches_oracle();
+    mvout_pools_converted_lanes();
+    convolution_matches_oracle(ConvCase::Pooled);
+    depthwise_channel_slices_match_oracle();
+    convolution_matches_oracle(ConvCase::Dilated);
     os_padded_chain();
     os_spatial_width();
     os_transposer_conflict();

@@ -23,6 +23,11 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t in_channels = field(c.rs1[0], 32), out_channels = field(c.rs1[0], 48);
     const uint64_t out_dim = field(c.rs2[0], 0), stride = field(c.rs2[0], 32);
     const uint64_t kernel_dim = field(c.rs1[1], 48);
+    const uint64_t dilation = c.rs1[3] & 0x3ff;
+    const uint64_t pool_dim = field(c.rs2[0], 16);
+    const uint64_t pool_size = field(c.rs1[1], 32), pool_stride = field(c.rs1[1], 16);
+    const uint64_t porows = field(c.rs2[1], 32), pocols = field(c.rs2[1], 16);
+    const uint64_t plpad = field(c.rs2[2], 0), pupad = (c.rs1[3] >> 21) & 0x7ff;
     const uint64_t batches = field(c.rs2[1], 48), orows = field(c.rs1[3], 48);
     const uint64_t ocols = field(c.rs2[3], 0), ochs = field(c.rs2[1], 0);
     const uint64_t krows = field(c.rs1[2], 48), kcols = field(c.rs1[2], 32);
@@ -43,30 +48,23 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t pixels = std::max<uint64_t>(1, (rs1 >> 8) & 0xff);
     const uint64_t a_id = (rs1 >> 18) & 3, b_id = (rs1 >> 16) & 3;
     const bool no_bias = rs1 & 1;
+    const bool dw = rs1 & 64, no_pool = rs2 & 1;
     auto reject = [&](const char *reason) {
         raise_fault(q.command.command_id, reason);
         trace_command(q, Stage::Retired, true);
     };
 
-    /* Depthwise convolution, pooling, downsampling and kernel dilation
-     * have different generators. */
-    if ((rs1 & ~uint64_t{0xfff01}) || (rs2 & ~uint64_t{0x19}) ||
-        !(rs2 & 1) || ((rs2 >> 3) & 3) > 1 ||
-        (c.rs1[3] & 0x3ff) != 1 || a_id > 2 || b_id > 2) {
-        reject("LOOP_CONV unsupported pooling/dilation/layout/flags");
-        return;
-    }
-    if (field(c.rs2[2], 0) || (c.rs1[3] & 0x0000fffffffffc00ull) ||
-        field(c.rs2[1], 32) != orows || field(c.rs2[1], 16) != ocols) {
-        reject("LOOP_CONV pooling bounds unsupported");
+    if ((rs1 & ~uint64_t{0xfff41}) || (rs2 & ~uint64_t{0x19}) ||
+        ((rs2 >> 3) & 3) > 1 || a_id > 2 || b_id > 2) {
+        reject("LOOP_CONV unsupported layout/flags");
         return;
     }
     if (!batch_size || !in_dim || !in_channels || !out_channels || !out_dim ||
-        !stride || !kernel_dim || !batches || !orows || !ocols || !ochs ||
+        !stride || !kernel_dim || !dilation || !batches || !orows || !ocols || !ochs ||
         !krows || !kcols || !kchs || batches > batch_size ||
         krows > kernel_dim || kcols > kernel_dim || kchs > in_channels ||
         ochs > out_channels || orows > out_dim || ocols > out_dim ||
-        in_stride < in_channels || weight_stride < out_channels || out_stride < out_channels) {
+        in_stride < in_channels || (!dw && weight_stride < out_channels) || out_stride < out_channels) {
         reject("LOOP_CONV invalid dimensions or strides");
         return;
     }
@@ -78,8 +76,8 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
         return;
     }
     /* RTL includes the unused trailing stride-1 input pixels in each tile. */
-    const uint64_t irows = orows * stride + krows - 1;
-    const uint64_t icols = ocols * stride + kcols - 1;
+    const uint64_t irows = orows * stride + (krows - 1) * dilation;
+    const uint64_t icols = ocols * stride + (kcols - 1) * dilation;
     if (upad + dpad >= irows || lpad + rpad >= icols ||
         irows - upad - dpad > in_dim || icols - lpad - rpad > in_dim) {
         reject("LOOP_CONV invalid input padding");
@@ -166,17 +164,21 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     }
     /* LdWeight: HWIO, with output-channel blocks separated by weight_rows. */
     if (weights) {
-        config_ld(1, weight_rows, weight_stride * in_bytes);
+        config_ld(1, weight_rows, (dw ? 1 : weight_stride) * in_bytes);
         const uint64_t step = std::min(ochs, uint64_t(max_blocks(config_.input_bits)) * dim);
         for (uint64_t ch = 0; ch < ochs; ch += step)
             for (uint64_t kr = 0; kr < krows; ++kr)
                 for (uint64_t kc = 0; kc < kcols; ++kc)
-                    for (uint64_t k = 0; k < kchs; k += dim)
+                    for (uint64_t k = 0; k < kchs; k += dim) {
+                        /* For DW, software already selected this channel's
+                         * contiguous KxK kernel. The mesh layout is unchanged. */
+                        const uint64_t tap = kr * kernel_dim + kc;
+                        const uint64_t offset = dw ? tap : (tap * in_channels + k) * weight_stride + ch;
                         emit(Funct::Mvin2,
-                             dram(weights, ((kr * kernel_dim * in_channels + kc * in_channels + k) *
-                                             weight_stride + ch) * in_bytes),
+                             dram(weights, offset * in_bytes),
                              T(b_start + ch / dim * weight_rows + (kr * kcols + kc) * kchs + k,
                                std::min(step, ochs - ch), std::min(dim, kchs - k)));
+                    }
     }
     /* Execute: reuse each weight tile over batches and output pixels. */
     for (uint64_t ch = 0; ch < ochs; ch += dim)
@@ -192,7 +194,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                                 const uint64_t K = std::min(pixels, kcols - kc) *
                                                    std::min(dim, kchs - k);
                                 const uint64_t a = a_start + k / dim * input_rows + b * irows * icols +
-                                                   (r * stride + kr) * icols + col * stride + kc;
+                                                   (r * stride + kr * dilation) * icols + col * stride + kc * dilation;
                                 const uint64_t w = b_start + ch / dim * weight_rows +
                                                    (kr * kcols + kc) * kchs + k;
                                 const uint64_t out = c_start + ch / dim * output_rows +
@@ -203,7 +205,23 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                                      T(a, K, I), T(garbage, J, I));
                             }
     /* St: pixel packing changes K only; ACC and MVOUT keep ordinary pixels. */
-    if (output)
+    if (output && !no_pool) {
+        /* LoopConvSt: preserve scale in both CONFIG_STs. Hardware narrows
+         * each field separately; right/bottom padding is implicit in orows/
+         * ocols. Outer pool_padding is already in software's tile bounds. */
+        const uint64_t st = 2 | ((rs2 >> 3) & 3) << 2;
+        const uint64_t st2 = 0xffffffffull << 32 | out_stride * in_bytes;
+        emit(Funct::Config, st | (pool_stride & 3) << 4 | (pool_size & 3) << 6 |
+             (pupad & 3) << 8 | (plpad & 3) << 10 | (pool_dim & 255) << 24 |
+             (porows & 255) << 32 | (pocols & 255) << 40 |
+             (orows & 255) << 48 | (ocols & 255) << 56, st2);
+        for (uint64_t b = 0; b < batches; ++b)
+            for (uint64_t ch = 0; ch < ochs; ch += dim)
+                emit(Funct::Mvout, output + (b * pool_dim * pool_dim * out_stride + ch) * in_bytes,
+                     T(acc | (c_start + ch / dim * output_rows + b * orows * ocols),
+                       std::min(dim, ochs - ch), 0));
+        emit(Funct::Config, st, st2);
+    } else if (output)
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < orows; ++r)
                 for (uint64_t col = 0; col < ocols; col += dim)

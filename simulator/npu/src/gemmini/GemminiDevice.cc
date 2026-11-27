@@ -371,6 +371,11 @@ bool GemminiDevice::enqueue(const Queued &q)
             }
             break;
         }
+        case ConfigKind::Store: {
+            const auto f = isa::decode_config_st(q.command.rs1, q.command.rs2);
+            alloc_store_rows_ = f.pool_stride || f.pool_size ? f.orows * f.ocols : 0;
+            break;
+        }
         default:
             break;
         }
@@ -421,9 +426,9 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
 
     /* Only LayerNorm/Softmax switch LoopMatmul from the ordinary store to
      * the normalization sequence. IGELU uses the ordinary store path. */
-    if ((f.a_transpose && f.b_transpose) || f.is_resadd ||
+    if ((f.a_transpose && f.b_transpose) ||
         (f.activation > 1 && f.activation != IGELU)) {
-        raise_fault(loop_id, "LOOP_WS dual transpose/resadd/normalization unsupported");
+        raise_fault(loop_id, "LOOP_WS dual transpose/normalization unsupported");
         trace_command(q, Stage::Retired, true);
         return;
     }
@@ -431,7 +436,8 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
     const uint64_t dim  = config_.dim;
     const uint64_t I = b.i, J = b.j, K = b.k;
     const uint64_t pad_i = b.pad_i, pad_j = b.pad_j, pad_k = b.pad_k;
-    if (!I || !J || !K || pad_i >= dim || pad_j >= dim || pad_k >= dim) {
+    if (!I || !J || (!f.is_resadd && (!K || pad_k >= dim)) || pad_i >= dim || pad_j >= dim ||
+        (f.is_resadd && I * J * dim > mem_.acc_rows() / 2)) {
         raise_fault(loop_id, "LOOP_WS invalid bounds");
         trace_command(q, Stage::Retired, true);
         return;
@@ -492,12 +498,14 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
             }
     }
 
-    const uint64_t a_width = f.a_transpose ? I : K;
-    const uint64_t b_width = f.b_transpose ? K : J;
+    const uint64_t ak = f.is_resadd ? J : K, bk = f.is_resadd ? I : K;
+    const uint64_t a_width = f.a_transpose ? I : ak;
+    const uint64_t b_width = f.b_transpose ? bk : J;
     const uint64_t a_step = std::min(a_width, blocks_in);
     const uint64_t b_step = std::min(b_width, blocks_in);
     const uint64_t c_step = f.full_c ? 1 : std::min(J, blocks_in);
-    std::vector<bool> a_loaded(I * K, false), b_loaded(K * J, false);
+    std::vector<bool> a_loaded(I * ak, false), b_loaded(bk * J, false);
+    const uint64_t resadd_base = slot * (mem_.acc_rows() / 2);
 
     auto load_a = [&](uint64_t i, uint64_t k) {
         const uint64_t row = f.a_transpose ? k : i;
@@ -507,10 +515,12 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
             return;
         a_loaded[row * a_width + cb] = true;
         const uint64_t n    = std::min(a_step, a_width - cb);
-        const uint64_t cols = n * dim - (cb + n >= a_width ? (f.a_transpose ? pad_i : pad_k) : 0);
+        const uint64_t a_pad = f.is_resadd ? pad_j : pad_k;
+        const uint64_t cols = n * dim - (cb + n >= a_width ? (f.a_transpose ? pad_i : a_pad) : 0);
+        const uint64_t base = f.is_resadd ? resadd_base : a_start;
         emit(Funct::Mvin, dram(loop_.a, (row * loop_.a_stride + cb) * dim * in_bytes),
-             T(local(a_start + (row * a_width + cb) * dim, false), cols,
-               f.a_transpose ? rows_of(k, K, pad_k) : rows_of(i, I, pad_i)));
+             T(local(base + (row * a_width + cb) * dim, f.is_resadd), cols,
+               f.a_transpose ? rows_of(k, ak, a_pad) : rows_of(i, I, pad_i)));
     };
     auto load_b = [&](uint64_t k, uint64_t j) {
         const uint64_t row = f.b_transpose ? j : k;
@@ -520,19 +530,51 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
             return;
         b_loaded[row * b_width + cb] = true;
         const uint64_t n    = std::min(b_step, b_width - cb);
-        const uint64_t cols = n * dim - (cb + n >= b_width ? (f.b_transpose ? pad_k : pad_j) : 0);
+        const uint64_t b_pad = f.is_resadd ? pad_i : pad_k;
+        const uint64_t cols = n * dim - (cb + n >= b_width ? (f.b_transpose ? b_pad : pad_j) : 0);
+        const uint64_t base = f.is_resadd ? resadd_base : b_start;
         emit(Funct::Mvin2, dram(loop_.b, (row * loop_.b_stride + cb) * dim * in_bytes),
-             T(local(b_start + (row * b_width + cb) * dim, false), cols, dim));
+             T(local(base + (row * b_width + cb) * dim, f.is_resadd, f.is_resadd), cols, dim));
     };
     auto store_c = [&](uint64_t i, uint64_t jb) {
         const uint64_t n    = std::min(c_step, J - jb);
         const uint64_t cols = n * dim - (jb + n >= J ? pad_j : 0);
         emit(Funct::Mvout,
              dram(loop_.c, (i * loop_.c_stride + jb) * dim * (f.full_c ? acc_bytes : in_bytes)),
-             T(local(c_start + (i * J + jb) * dim, true, false, f.full_c), cols, rows_of(i, I, pad_i)));
+             T(local((f.is_resadd ? resadd_base : c_start) + (i * J + jb) * dim,
+                     true, false, f.full_c), cols, rows_of(i, I, pad_i)));
     };
 
-    for (uint64_t k = 0; k < K; ++k)
+    if (f.is_resadd) {
+        /* LoopMatmul's forceA: initialize ACC before the same loop's
+         * accumulating B loads. StC tracks ldB instead of the mesh. */
+        for (uint64_t j = 0; j < J; ++j)
+            for (uint64_t i = 0; i < I; ++i)
+                load_a(i, j);
+        uint64_t ci = 0, cj = 0;
+        const uint64_t di = f.b_transpose ? b_step : 1;
+        const uint64_t dj = f.b_transpose ? 1 : b_step;
+        for (uint64_t i = 0; i < I; i += di)
+            for (uint64_t j = 0; j < J; j += dj) {
+                load_b(i, j);
+                const bool end_row = j + dj >= J;
+                const uint64_t next_i = end_row ? i + di : i;
+                const uint64_t next_j = end_row ? 0 : j + dj;
+                /* StC has arbiter priority and iterates i fastest. Drain
+                 * eligible stores before issuing the next B load (632-636). */
+                while (loop_.c && cj < J &&
+                       (!loop_.b || next_i >= I || next_i > ci ||
+                        (next_i == ci && next_j >= std::min(J, cj + c_step)))) {
+                    store_c(ci, cj);
+                    if (++ci == I) {
+                        ci = 0;
+                        cj += c_step;
+                    }
+                }
+            }
+    }
+
+    for (uint64_t k = 0; !f.is_resadd && k < K; ++k)
         for (uint64_t j = 0; j < J; ++j)
             for (uint64_t i = 0; i < I; ++i) {
                 if (i == 0)
@@ -716,7 +758,8 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
         const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
         e.queue = Queue::Store;
-        e.opa   = range(c.rs2, (blocks ? blocks - 1 : 0) * config_.dim + m.rows);
+        e.opa   = range(c.rs2, alloc_store_rows_ ? alloc_store_rows_ :
+                            (blocks ? blocks - 1 : 0) * config_.dim + m.rows);
         break;
     }
     case Funct::Preload:
@@ -1035,7 +1078,8 @@ uint32_t GemminiDevice::max_blocks(uint32_t elem_bits) const
  * plan_transfer - split cur().rows into DMA requests.
  * Row r lives at @base + r * @stride; each request is at most dma_max_bytes.
  */
-bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride)
+bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
+                                  uint32_t tile_cols, uint32_t image_cols)
 {
     cur().op = op;
     for (uint32_t r = 0; r < cur().rows.size(); ++r) {
@@ -1043,7 +1087,8 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride)
 
         /* The whole row, last byte included, must sit below 2^64. */
         uint64_t row_base;
-        if (__builtin_mul_overflow(uint64_t(r), stride, &row_base) ||
+        const uint64_t pixel = tile_cols ? uint64_t(r / tile_cols) * image_cols + r % tile_cols : r;
+        if (__builtin_mul_overflow(pixel, stride, &row_base) ||
             __builtin_add_overflow(row_base, base, &row_base) ||
             bytes - 1 > UINT64_MAX - row_base) {
             cur().to_submit.clear();
@@ -1219,50 +1264,94 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
     const uint32_t dim       = config_.dim;
     const uint32_t blocks    = blocks_for(src.cols, dim);
     const uint32_t elem_bits = full ? config_.accumulator_bits : config_.input_bits;
-    if (src.rows == 0 || src.rows > dim || src.cols == 0 ||
-        src.address.row + uint64_t(blocks - 1) * dim + src.rows > available)
+    const auto &st = store_.config;
+    const bool pool = st.pool_stride != 0;
+    const bool spatial = pool || st.pool_size != 0;  /* stride zero: RTL 1-D MVOUT */
+    const uint32_t local_rows = spatial ? st.orows * st.ocols : src.rows;
+    if (!local_rows || (!spatial && src.rows > dim) || !src.cols ||
+        src.address.row + uint64_t(blocks - 1) * dim + local_rows > available)
         return reject("MVOUT shape or range outside local memory");
+    if ((spatial || full) && blocks > 1)
+        return reject("spatial/full-width MVOUT requires a single channel block");
+    if (spatial && (config_.input_bits % 8 || (full && elem_bits < config_.input_bits)))
+        return reject("spatial MVOUT requires byte lanes that fit the read port");
+    if (spatial && !pool && local_rows > (1u << 12))
+        return reject("1-D MVOUT exceeds the StoreController row counter");
+    if (pool && (!st.pool_size || !st.porows || !st.pocols))
+        return reject("empty MVOUT pool window or output tile");
     if (blocks > max_blocks(elem_bits))
         return reject("MVOUT wider than the DMA block limit");
     /* Baseline AccumulatorScale falls through to identity for activation
      * 2/3/4 (normalizations disabled). CONFIG_ST supplies only the low
      * two bits; CONFIG_NORM, which could set the high bit, still faults. */
-    if (from_acc && !full && store_.activation >= 2 && store_.activation <= 4 && !front().parent)
+    if (from_acc && !full && st.activation >= 2 && st.activation <= 4 && !front().parent)
         ++ignored_activation_commands_;      /* count ISA commands, not generated stores */
 
     /* Float acc_scale_t (gemmini_params.h ACC_SCALE): round half to even of
      * float(acc) * scale. A CONFIG_ST that never set a scale means 1.0. */
     const uint32_t scale_bits = store_.acc_scale_bits.value_or(FP32_ONE);
-    float scale;
-    std::memcpy(&scale, &scale_bits, sizeof scale);
-
     std::vector<int64_t> block(dim), values(std::size_t(blocks) * dim);
-
-    cur().rows.assign(src.rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits), 0));
-    for (uint32_t r = 0; r < src.rows; ++r) {
-        for (uint32_t b = 0; b < blocks; ++b) {
-            const uint64_t row = src.address.row + uint64_t(b) * dim + r;
-
-            if (!from_acc) {
-                mem_.read_spad(row, block.data());
-            } else {
-                mem_.read_acc(row, block.data());
-                if (!full)
-                    for (auto &v : block) {
-                        if (scale_bits != FP32_ONE)
-                            v = int64_t(std::nearbyint(float(v) * scale));
-                        if (store_.activation == 1)
-                            v = std::max<int64_t>(v, 0);
+    auto read_block = [&](uint64_t offset) {
+        const uint64_t row = src.address.row + offset;
+        if (!from_acc)
+            mem_.read_spad(row, block.data());
+        else {
+            mem_.read_acc(row, block.data());
+            if (!full) {
+                for (auto &v : block)
+                    if (st.activation == 1)
+                        v = std::max<int64_t>(v, 0);
+                if (scale_bits != FP32_ONE)
+                    scale_row(block, scale_bits, config_.input_bits);
+                else
+                    for (auto &v : block)
                         v = saturate_signed(v, config_.input_bits);
-                    }
             }
-            std::copy(block.begin(), block.end(), values.begin() + std::size_t(b) * dim);
         }
-        pack_elements(cur().rows[r].data(), values.data(), src.cols, elem_bits);
+    };
+    const uint32_t rows = pool ? st.porows * st.pocols : local_rows;
+    cur().rows.assign(rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits)));
+    std::vector<uint8_t> sample(pool && full ? packed_bytes(dim, elem_bits) : 0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        auto &out = cur().rows[r];
+        if (!pool) {
+            for (uint32_t b = 0; b < blocks; ++b) {
+                read_block(uint64_t(b) * dim + r);
+                std::copy(block.begin(), block.end(), values.begin() + std::size_t(b) * dim);
+            }
+            pack_elements(out.data(), values.data(), src.cols, elem_bits);
+            continue;
+        }
+        /* StreamWriter compares DIM signed input-width lanes, even on a
+         * full ACC read. Higher bits retain the FIRST sample in the window;
+         * the LAST request (possibly garbage) determines the write length. */
+        for (int wy = 0; wy < st.pool_size; ++wy)
+            for (int wx = 0; wx < st.pool_size; ++wx) {
+                const int y = int(r / st.pocols) * st.pool_stride + wy - st.upad;
+                const int x = int(r % st.pocols) * st.pool_stride + wx - st.lpad;
+                const bool pad = y < 0 || y >= st.orows || x < 0 || x >= st.ocols;
+                if (pad)
+                    std::fill(block.begin(), block.end(), 0);
+                else
+                    read_block(y * st.ocols + x);
+                if (full) {
+                    pack_elements(sample.data(), block.data(), dim, elem_bits);
+                    if (!wy && !wx)
+                        std::copy_n(sample.begin(), out.size(), out.begin());
+                    unpack_elements(sample.data(), block.data(), dim, config_.input_bits);
+                    if (pad && wy + 1 == st.pool_size && wx + 1 == st.pool_size)
+                        out.resize(packed_bytes(src.cols, config_.input_bits));
+                }
+                for (uint32_t i = 0; i < dim; ++i)
+                    values[i] = !wy && !wx ? block[i] : std::max(values[i], block[i]);
+            }
+        const auto lanes = std::min<std::size_t>(dim, out.size() * 8 / config_.input_bits);
+        pack_elements(out.data(), values.data(), lanes, config_.input_bits);
     }
 
     active_->phase = Phase::Memory;
-    if (!plan_transfer(MemoryOp::Write, cmd.rs1, store_.stride))
+    if (!plan_transfer(MemoryOp::Write, cmd.rs1, st.dram_stride_bytes,
+                       spatial ? (pool ? st.pocols : st.ocols) : 0, st.pool_out_dim))
         return reject("MVOUT DRAM range wraps past 2^64");
 }
 
@@ -1309,12 +1398,8 @@ void GemminiDevice::do_config(const RawCommand &cmd)
     }
     case ConfigKind::Store: {
         const auto f = isa::decode_config_st(cmd.rs1, cmd.rs2);
-        if (f.pool_stride || f.pool_size || f.upad || f.lpad || f.pool_out_dim ||
-            f.porows || f.pocols || f.orows || f.ocols)
-            return fault("pooling not modeled yet");
         store_.valid      = true;
-        store_.activation = f.activation;
-        store_.stride     = f.dram_stride_bytes;
+        store_.config     = f;
         if (f.acc_scale_bits != SCALE_KEEP)
             store_.acc_scale_bits = f.acc_scale_bits;
         return;

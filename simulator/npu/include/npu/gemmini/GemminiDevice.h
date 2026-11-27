@@ -10,7 +10,7 @@
  *   COMPUTE_ACCUMULATE                  or the accumulator
  *   FLUSH                               no effect (no TLB is modeled)
  *   LOOP_WS + its 5 CONFIG commands     expanded like RTL LoopMatmul
- *   LOOP_CONV_WS + 6 CONFIG commands    ordinary NHWC/HWIO, no pooling/dilation
+ *   LOOP_CONV_WS + 6 CONFIG commands    NHWC, depthwise, kernel dilation, max pool
  *   COUNTER                            RS occupancy, snapshots and responses
  *
  * WS supports either A or B transposed, with logical command dimensions.
@@ -122,8 +122,7 @@ private:
     struct StoreState
     {
         bool                    valid      = false;
-        uint8_t                 activation = 0;
-        uint32_t                stride     = 0;
+        isa::ConfigStFields     config{};
         std::optional<uint32_t> acc_scale_bits;
     };
 
@@ -266,7 +265,8 @@ private:
     void start_mvin(const RawCommand &cmd, const LoadState &ld);
     void start_mvout(const RawCommand &cmd);
     void apply_mvin();
-    bool plan_transfer(MemoryOp op, uint64_t base, uint64_t stride);
+    bool plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
+                       uint32_t tile_cols = 0, uint32_t image_cols = 0);
     void submit_chunks();
 
     void do_config(const RawCommand &cmd);
@@ -333,6 +333,7 @@ private:
     bool     alloc_a_transpose_     = false;
     bool     alloc_b_transpose_     = false;
     bool     alloc_ws_              = false;
+    uint32_t alloc_store_rows_      = 0;  /* pooled MVOUT ignores operand.rows */
 
     /* CounterFile: selectors survive reset; snapshots do not; configure and
      * reset zero a counter (CounterFile.scala). External selectors 1/2/3 are
