@@ -23,6 +23,10 @@
  *   7. Device state (local memory, configuration, queues) is not
  *      serialized. A host must not checkpoint, restore or switch CPUs
  *      in a run that contains a Device.
+ *   8. schedule_wakeup() is sent once per tick and never repeated, so a
+ *      host must keep every requested tick, not only the earliest one.
+ *      (A gem5 host that kept one event and dropped later ticks left the
+ *      device waiting forever.)
  *
  * Device implements 1-3 once for every model (non-virtual entry points that
  * call protected hooks), so a Gemmini or PoTAL model only describes its own

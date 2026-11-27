@@ -24,6 +24,9 @@ LDLIBS := -lm
 
 all: $(TESTS:%=$(OUT)/%)
 
+# The test body is compiled only for full-width ACC reads.
+$(OUT)/mvin_mvout_acc_full: CFLAGS += -DACC_READ_FULL_WIDTH
+
 $(OUT)/inc/include:
 	@mkdir -p $(OUT)/inc
 	ln -sfn $(abspath $(GEMMINI_INCLUDE)) $@

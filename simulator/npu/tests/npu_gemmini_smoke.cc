@@ -110,9 +110,9 @@ struct Rig
                    uint64_t(block_stride) << 16 | FP32_ONE << 32,
             stride);
     }
-    void config_st(uint32_t stride, uint32_t activation = 0)
+    void config_st(uint32_t stride, uint32_t activation = 0, uint32_t scale_bits = FP32_ONE)
     {
-        cmd(0, 2 | uint64_t(activation) << 2, stride | FP32_ONE << 32);
+        cmd(0, 2 | uint64_t(activation) << 2, stride | uint64_t(scale_bits) << 32);
     }
     void mvin(uint64_t dram, uint32_t local, uint16_t cols, uint16_t rows, uint32_t funct = 2)
     {
@@ -127,9 +127,10 @@ struct Rig
     {
         cmd(6, T(b, b_cols, b_rows), T(c, c_cols, c_rows));
     }
-    void compute(bool flip, uint32_t a, uint16_t a_cols, uint16_t a_rows)
+    void compute(bool flip, uint32_t a, uint16_t a_cols, uint16_t a_rows,
+                 uint32_t d = GARBAGE, uint16_t d_cols = 0, uint16_t d_rows = 0)
     {
-        cmd(flip ? 4 : 5, T(a, a_cols, a_rows), T(GARBAGE, 0, 0));
+        cmd(flip ? 4 : 5, T(a, a_cols, a_rows), T(d, d_cols, d_rows));
     }
 
     void run_clean()
@@ -510,6 +511,74 @@ static void block_stride_narrowed()
     }
 }
 
+/*
+ * MVOUT from ACC with scale 0.5: float multiply, round half to even
+ * (1.5 -> 2, 2.5 -> 2, -1.5 -> -2), then int8 saturation.
+ */
+static void acc_scale_rounds_half_even()
+{
+    Rig rig;
+    const std::vector<int64_t> in  = {1, 3, 5, -1, -3, 255, -255, 7};
+    const std::vector<int64_t> out = {0, 2, 2,  0, -2, 127, -128, 4};
+    Matrix m(1, std::vector<int64_t>(16, 0));
+    std::copy(in.begin(), in.end(), m[0].begin());
+    store(rig.host, 0x1000, 64, m, 4);
+
+    rig.config_ld(0, 64);
+    rig.config_st(16, 0, 0x3f000000u);                 /* 0.5f */
+    rig.mvin(0x1000, acc(0), 16, 1);
+    rig.mvout(0x2000, acc(0), 16, 1);
+    rig.run_clean();
+
+    const Matrix got = load(rig.host, 0x2000, 16, 1, 16, 1);
+    for (uint32_t c = 0; c < 16; ++c)
+        CHECK(got[0][c] == (c < out.size() ? out[c] : 0));
+}
+
+/*
+ * WS bias: C = A * B + D, where D covers only 2 rows x 3 cols; the rest of
+ * C gets no bias even though the SPAD rows around D hold nonzero data.
+ * A bias tile in ACC is refused.
+ */
+static void compute_adds_partial_bias()
+{
+    Rig rig;
+    const Matrix a = random_matrix(4, 4, 21, -3, 3);
+    const Matrix b = random_matrix(4, 4, 22, -3, 3);
+    const Matrix d = random_matrix(4, 4, 23, 1, 5);
+    store(rig.host, 0x1000, 16, a, 1);
+    store(rig.host, 0x1100, 16, b, 1);
+    store(rig.host, 0x1200, 16, d, 1);
+
+    rig.config_ex();
+    rig.config_ld(0, 16);
+    rig.config_st(16);
+    rig.mvin(0x1000, spad(0), 4, 4);
+    rig.mvin(0x1100, spad(16), 4, 4);
+    rig.mvin(0x1200, spad(32), 4, 4);
+    rig.preload(spad(16), 4, 4, acc(0), 4, 4);
+    rig.compute(true, spad(0), 4, 4, spad(32), 3, 2);
+    rig.mvout(0x2000, acc(0), 4, 4);
+    rig.run_clean();
+
+    const Matrix got = load(rig.host, 0x2000, 16, 4, 4, 1);
+    for (uint32_t i = 0; i < 4; ++i)
+        for (uint32_t j = 0; j < 4; ++j) {
+            int64_t want = (i < 2 && j < 3) ? d[i][j] : 0;
+            for (uint32_t k = 0; k < 4; ++k)
+                want += a[i][k] * b[k][j];
+            CHECK(got[i][j] == want);
+        }
+
+    Rig bad;
+    bad.config_ex();
+    bad.preload(spad(16), 4, 4, acc(0), 4, 4);
+    bad.compute(true, spad(0), 4, 4, acc(8), 4, 4);
+    bad.host.run();
+    CHECK(bad.host.faults.size() == 1);
+    CHECK(bad.host.faults[0].reason == std::string("COMPUTE bias D must be a SPAD tile"));
+}
+
 int main()
 {
     round_trip_and_timing();
@@ -523,6 +592,8 @@ int main()
     wide_precision_wraps();
     dma_range_wrap_faults();
     block_stride_narrowed();
+    acc_scale_rounds_half_even();
+    compute_adds_partial_bias();
     std::cout << "NPU_GEMMINI_PASS\n";
     return 0;
 }
