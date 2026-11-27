@@ -33,7 +33,13 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t out_stride = field(c.rs2[3], 16);
     const uint64_t weights = c.rs1[4], output = c.rs2[4];
     const uint64_t bias = c.rs1[5], input = c.rs2[5];
-    const uint64_t rs1 = q.command.rs1, rs2 = q.command.rs2;
+    /* LoopConv.scala gates these six bits with has_training_convs. Kernel
+     * dilation in CONFIG_4 is separate and remains active in baseline RTL. */
+    constexpr uint64_t training_rs1 = 0x3e, training_rs2 = 1u << 2;
+    if ((q.command.rs1 & training_rs1) || (q.command.rs2 & training_rs2))
+        ++ignored_training_conv_commands_;
+    const uint64_t rs1 = q.command.rs1 & ~training_rs1;
+    const uint64_t rs2 = q.command.rs2 & ~training_rs2;
     const uint64_t pixels = std::max<uint64_t>(1, (rs1 >> 8) & 0xff);
     const uint64_t a_id = (rs1 >> 18) & 3, b_id = (rs1 >> 16) & 3;
     const bool no_bias = rs1 & 1;
@@ -42,8 +48,8 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
         trace_command(q, Stage::Retired, true);
     };
 
-    /* Training layouts, rotation, depthwise convolution,
-     * pooling, downsampling and either dilation have different generators. */
+    /* Depthwise convolution, pooling, downsampling and kernel dilation
+     * have different generators. */
     if ((rs1 & ~uint64_t{0xfff01}) || (rs2 & ~uint64_t{0x19}) ||
         !(rs2 & 1) || ((rs2 >> 3) & 3) > 1 ||
         (c.rs1[3] & 0x3ff) != 1 || a_id > 2 || b_id > 2) {

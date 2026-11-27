@@ -39,9 +39,11 @@ LDLIBS := -lm
 
 ifeq ($(BAREMETAL),1)
 # Code at the board's DRAM base 0x80000000, data and a 64 KiB stack above it.
+# crt0-semihost exits with main's return value; the default crt0 spins after
+# main returns, which hangs tests that end with `return 0` (conv*.c).
 CC := riscv64-unknown-elf-gcc
 CFLAGS := $(filter-out -static,$(CFLAGS)) -mabi=lp64d -mcmodel=medany \
-          -DBAREMETAL --specs=picolibc.specs --oslib=semihost \
+          -DBAREMETAL --specs=picolibc.specs --oslib=semihost --crt0=semihost \
           -Wl,--defsym=__flash=0x80000000 -Wl,--defsym=__flash_size=0x1000000 \
           -Wl,--defsym=__ram=0x81000000 -Wl,--defsym=__ram_size=0x4000000 \
           -Wl,--defsym=__stack_size=0x10000
@@ -65,15 +67,21 @@ $(OUT)/conv $(OUT)/conv%: CFLAGS += -DBAREMETAL
 # The test body is compiled only for full-width ACC reads.
 $(OUT)/mvin_mvout_acc_full: CFLAGS += -DACC_READ_FULL_WIDTH
 
-# bareMetalC/conv.c checks output_mat right after tiled_conv_auto, and
-# tiled_conv (unlike tiled_matmul_outer) ends without gemmini_fence, so the
-# check races the accelerator. Build a copy with a fence before the check.
-$(OUT)/src/conv.c: $(GEMMINI_TESTS)/bareMetalC/conv.c
+# These tests check Gemmini's output right after a gemmini.h routine that,
+# unlike tiled_matmul_outer, ends without gemmini_fence (tiled_conv,
+# tiled_global_average), so the check races the accelerator. Each is built
+# from a copy with gemmini_fence() inserted before the line matching
+# FENCE_BEFORE_<test>.
+FENCED := conv global_average
+FENCE_BEFORE_conv := uint64_t end_gemmini = read_cycles();
+FENCE_BEFORE_global_average := if (!is_same(
+
+$(FENCED:%=$(OUT)/src/%.c): $(OUT)/src/%.c: $(GEMMINI_TESTS)/bareMetalC/%.c
 	@mkdir -p $(@D)
-	sed 's/^\([[:space:]]*\)uint64_t end_gemmini = read_cycles();/\1gemmini_fence();\n&/' $< > $@
+	sed 's/^\([[:space:]]*\)$(FENCE_BEFORE_$*)/\1gemmini_fence();\n&/' $< > $@
 	grep -q 'gemmini_fence();' $@
 
-$(OUT)/conv: $(OUT)/src/conv.c gemmini_cycles.c | $(OUT)/inc/include
+$(FENCED:%=$(OUT)/%): $(OUT)/%: $(OUT)/src/%.c gemmini_cycles.c | $(OUT)/inc/include
 	$(CC) $(CFLAGS) $< gemmini_cycles.c $(LDLIBS) -o $@
 
 $(OUT)/inc/include:

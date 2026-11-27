@@ -1,5 +1,5 @@
 /*
- * GemminiDevice.cc - functional Gemmini WS model with serial timing.
+ * GemminiDevice.cc - functional Gemmini OS/WS model with pipelined timing.
  *
  * Each command moves through up to three phases:
  *
@@ -13,8 +13,10 @@
 #include "npu/gemmini/GemminiDevice.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 
 namespace socmulator::npu::gemmini
@@ -28,8 +30,31 @@ using isa::MatrixOperand;
 namespace
 {
 
-constexpr uint32_t FP32_ONE     = 0x3f800000u;   /* 1.0f: the only scale modeled */
+constexpr uint32_t FP32_ONE     = 0x3f800000u;
 constexpr uint32_t SCALE_KEEP   = 0xffffffffu;   /* CONFIG_ST: keep previous scale */
+constexpr uint8_t IGELU         = 3;
+
+/* Configs.scala mvin_scale_args / acc_scale_args: convert to fp32, FMA
+ * with +0, round to even, then saturate to the narrow port's width.
+ * RecFNToIN also returns signed limits for infinities, and max for NaN. */
+void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits)
+{
+    float scale;
+    std::memcpy(&scale, &scale_bits, sizeof scale);
+    std::fenv_t env;
+    std::feholdexcept(&env);
+    std::fesetround(FE_TONEAREST);
+    for (auto &v : elems) {
+        const float product = std::fma(float(v), scale, 0.0f);
+        if (std::isnan(product) || product >= float(signed_max(bits)))
+            v = signed_max(bits);
+        else if (product <= float(signed_min(bits)))
+            v = signed_min(bits);
+        else
+            v = int64_t(std::nearbyint(product));
+    }
+    std::fesetenv(&env);
+}
 
 /* Trace identity of a command: the unit that runs it and its mnemonic. */
 struct TraceId
@@ -111,8 +136,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       config_(config),
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),
-      mem_(config, AccumulatePolicy::Wrap),
-      weights_(std::size_t(config.dim) * config.dim, 0)
+      mem_(config, AccumulatePolicy::Wrap)
 {
     if (config.architecture() != Architecture::Gemmini)
         throw std::invalid_argument("GemminiDevice needs a Gemmini configuration");
@@ -335,6 +359,7 @@ bool GemminiDevice::enqueue(const Queued &q)
             if (!f.set_only_strides) {
                 alloc_a_transpose_ = f.a_transpose;
                 alloc_b_transpose_ = f.b_transpose;
+                alloc_ws_ = f.weight_stationary;
             }
             break;
         }
@@ -394,7 +419,10 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
     const auto &b  = loop_.bounds;
     const uint64_t loop_id = q.command.command_id;
 
-    if ((f.a_transpose && f.b_transpose) || f.is_resadd || f.activation > 1) {
+    /* Only LayerNorm/Softmax switch LoopMatmul from the ordinary store to
+     * the normalization sequence. IGELU uses the ordinary store path. */
+    if ((f.a_transpose && f.b_transpose) || f.is_resadd ||
+        (f.activation > 1 && f.activation != IGELU)) {
         raise_fault(loop_id, "LOOP_WS dual transpose/resadd/normalization unsupported");
         trace_command(q, Stage::Retired, true);
         return;
@@ -408,6 +436,8 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
         trace_command(q, Stage::Retired, true);
         return;
     }
+    if (f.activation == IGELU)
+        ++ignored_activation_commands_;
 
     const uint64_t half    = mem_.spad_rows() / 2;
     const uint64_t slot    = loops_started_++ % 2;
@@ -657,16 +687,20 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
         r.acc   = m.address.is_acc;
         r.start = m.address.row;
         r.end   = m.address.row + rows;
+        if (e.queue == Queue::Execute && r.end > (r.acc ? mem_.acc_rows() : mem_.spad_rows())) {
+            r.start = 0;     /* one conservative interval for a wrapped tile */
+            r.end = r.acc ? mem_.acc_rows() : mem_.spad_rows();
+        }
         return r;
     };
-    auto operand = [&](uint64_t reg) { return isa::decode_matrix_operand(reg, layout_); };
+    auto operand = [&](uint64_t reg) { return mesh_operand(reg); };
 
     switch (q.funct) {
     case Funct::Mvin:
     case Funct::Mvin2:
     case Funct::Mvin3: {
         const uint32_t id     = q.funct == Funct::Mvin ? 0 : q.funct == Funct::Mvin2 ? 1 : 2;
-        const auto     m      = operand(c.rs2);
+        const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
         e.queue      = Queue::Load;
         e.opa        = range(c.rs2, (blocks ? blocks - 1 : 0) * alloc_block_stride_[id] + m.rows);
@@ -679,22 +713,33 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
         break;
     }
     case Funct::Mvout: {
-        const auto     m      = operand(c.rs2);
+        const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
         e.queue = Queue::Store;
         e.opa   = range(c.rs2, (blocks ? blocks - 1 : 0) * config_.dim + m.rows);
         break;
     }
     case Funct::Preload:
-        e.opa        = range(c.rs2, uint64_t(operand(c.rs2).rows) * alloc_c_stride_);
-        e.opb        = range(c.rs1, alloc_b_transpose_ ? operand(c.rs1).cols : operand(c.rs1).rows);
+        e.opa = range(c.rs2, uint64_t(operand(c.rs2).rows) * std::max<uint16_t>(1, alloc_c_stride_));
+        if (!alloc_ws_ && e.opa.valid) {
+            /* OS counts backwards: base + DIM-1 - counter*c_stride. */
+            const uint64_t capacity = e.opa.acc ? mem_.acc_rows() : mem_.spad_rows();
+            const uint64_t end = uint64_t(operand(c.rs2).address.row) + config_.dim;
+            const uint64_t offset = uint64_t(config_.dim - 1) * alloc_c_stride_;
+            const bool wraps = end <= offset || end > capacity;
+            e.opa.start = wraps ? 0 : end - 1 - offset;
+            e.opa.end = wraps ? capacity : end;
+        }
+        e.opb = range(c.rs1, alloc_ws_ && alloc_b_transpose_ ?
+                              operand(c.rs1).cols : operand(c.rs1).rows);
         e.opa_is_dst = true;
         break;
     case Funct::ComputePreloaded:
     case Funct::ComputeAccumulate:
         e.opa = range(c.rs1, uint64_t(alloc_a_transpose_ ? operand(c.rs1).cols :
-                                                        operand(c.rs1).rows) * alloc_a_stride_);
-        e.opb = range(c.rs2, operand(c.rs2).rows);
+                                                        operand(c.rs1).rows) * std::max<uint16_t>(1, alloc_a_stride_));
+        e.opb = range(c.rs2, !alloc_ws_ && alloc_b_transpose_ ?
+                             operand(c.rs2).cols : operand(c.rs2).rows);
         break;
     case Funct::Config:
         switch (isa::decode_config_kind(c.rs1)) {
@@ -779,6 +824,12 @@ void GemminiDevice::try_issue()
                 break;
 
             const bool blocked = std::any_of(rs_.begin(), it, [&](const Entry &o) {
+                /* CONFIG changes the writeback controls too; it may not
+                 * overtake an older mesh result (ExecuteController:541). */
+                if (queue == Queue::Execute && o.queue == queue &&
+                    (o.q.funct == Funct::Config || (it->q.funct == Funct::Config &&
+                                                    o.seq != pending_preload_ && o.seq != delayed_preload_)))
+                    return true;
                 return conflicts(*it, o) ||
                        (queue != Queue::Execute && o.queue == queue && o.issued &&
                         it->opa.overlaps(o.opa));
@@ -876,15 +927,15 @@ void GemminiDevice::start_unit(Unit &unit)
     /* PRELOAD joins the next COMPUTE's mesh pass: it only records B's
      * rows and lands one latency later, before that COMPUTE. */
     case Funct::Preload: {
-        const auto b = isa::decode_matrix_operand(q.command.rs1, layout_);
+        const auto b = mesh_operand(q.command.rs1);
         ex_b_rows_   = b.address.garbage ? 0 : b.rows;
         schedule_finish(timing_.ex_latency_cycles);
         return;
     }
     case Funct::ComputePreloaded:
     case Funct::ComputeAccumulate: {
-        const auto     a    = isa::decode_matrix_operand(q.command.rs1, layout_);
-        const uint64_t rows = exec_.a_transpose || exec_.b_transpose ? config_.dim :
+        const auto     a    = mesh_operand(q.command.rs1);
+        const uint64_t rows = !exec_.weight_stationary || exec_.a_transpose || exec_.b_transpose ? config_.dim :
                              std::max<uint64_t>({a.rows, ex_b_rows_, timing_.ex_min_rows});
         ex_b_rows_ = 0;
         port_free_[int(Queue::Execute)] = edge_after_cycles(rows);
@@ -924,7 +975,8 @@ void GemminiDevice::finish_unit(Unit &unit)
         default:                       break;   /* effect already applied */
         }
     }
-    find(seq)->faulted = cur().faulted;
+    const bool faulted = cur().faulted;
+    find(seq)->faulted = faulted;
     const Queue queue = unit.queue;
     unit       = Unit{};
     unit.queue = queue;
@@ -932,13 +984,37 @@ void GemminiDevice::finish_unit(Unit &unit)
 
     const bool compute = q.funct == Funct::ComputePreloaded ||
                          q.funct == Funct::ComputeAccumulate;
+    if (q.funct == Funct::Config && queue == Queue::Execute) {
+        for (auto *id : {&pending_preload_, &delayed_preload_}) {
+            if (*id)
+                complete(**id);
+            id->reset();
+        }
+    }
+    if (delayed_preload_ && (compute || (q.funct == Funct::Preload && !os_delayed_))) {
+        complete(*delayed_preload_);
+        delayed_preload_.reset();
+    }
     if (q.funct == Funct::Preload && !timing_.serial) {
-        if (pending_preload_)
-            complete(*pending_preload_);
-        pending_preload_ = seq;
+        if (pending_preload_) {
+            if (os_delayed_) {
+                if (delayed_preload_)
+                    complete(*delayed_preload_);
+                delayed_preload_ = pending_preload_;
+            } else
+                complete(*pending_preload_);
+        }
+        pending_preload_.reset();
+        if (!faulted)
+            pending_preload_ = seq;
+        else
+            complete(seq);
     } else {
         if (compute && pending_preload_) {
-            complete(*pending_preload_);
+            if (os_delayed_)
+                delayed_preload_ = pending_preload_;
+            else
+                complete(*pending_preload_);
             pending_preload_.reset();
         }
         complete(seq);
@@ -947,15 +1023,6 @@ void GemminiDevice::finish_unit(Unit &unit)
 }
 
 /* ---- helpers ------------------------------------------------------------------ */
-
-/* Rows m.row, m.row + step, ... (m.rows of them) all exist in the memory. */
-bool GemminiDevice::fits(const MatrixOperand &m, uint64_t row_step,
-                         uint64_t rows_available) const
-{
-    if (m.rows == 0 || m.rows > config_.dim || m.cols == 0)
-        return false;
-    return m.address.row + uint64_t(m.rows - 1) * row_step < rows_available;
-}
 
 /* DIM-wide blocks one DMA move may carry (RTL: MAX_BLOCK_LEN, at least 1). */
 uint32_t GemminiDevice::max_blocks(uint32_t elem_bits) const
@@ -1054,6 +1121,11 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
     const bool     to_acc    = dst.address.is_acc;
     const uint32_t elem_bits = to_acc && !ld.shrink ? config_.accumulator_bits
                                                     : config_.input_bits;
+    /* Scratchpad.scala: SPAD and narrow ACC use the input scaler before
+     * PixelRepeater. Full-width ACC and the zero writer bypass it. */
+    const bool scaled = cmd.rs1 != 0 && (!to_acc || ld.shrink) && ld.scale_bits != FP32_ONE;
+    if (scaled && elem_bits != 8)
+        return reject("MVIN scaling only modeled for INT8 inputs");
     const uint32_t blocks    = blocks_for(dst.cols, config_.dim);
     const uint64_t available = to_acc ? mem_.acc_rows() : mem_.spad_rows();
 
@@ -1065,13 +1137,16 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
         return reject("MVIN block stride smaller than rows");
     if (dst.address.row + uint64_t(blocks - 1) * ld.block_stride + dst.rows > available)
         return reject("MVIN past the end of local memory");
-    if (ld.pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * ld.pixel_repeats > config_.dim))
+    const uint8_t pixel_repeats = cmd.rs1 != 0 && to_acc && !ld.shrink ? 1 : ld.pixel_repeats;
+    if (pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * pixel_repeats > config_.dim))
         return reject("MVIN pixel packing outside SPAD row");
 
     cur().dst          = dst;
     cur().elem_bits    = elem_bits;
     cur().block_stride = ld.block_stride;
-    cur().pixel_repeats = ld.pixel_repeats;
+    cur().pixel_repeats = pixel_repeats;
+    if (scaled)
+        cur().mvin_scale_bits = ld.scale_bits;
     cur().rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
 
     if (cmd.rs1 == 0) {                        /* zero-fill: no memory access */
@@ -1093,6 +1168,8 @@ void GemminiDevice::apply_mvin()
 
     for (uint32_t r = 0; r < dst.rows; ++r) {
         unpack_elements(cur().rows[r].data(), elems.data(), dst.cols, cur().elem_bits);
+        if (cur().mvin_scale_bits)
+            scale_row(elems, *cur().mvin_scale_bits, 8);
 
         for (uint32_t b = 0; b * dim < dst.cols; ++b) {
             const uint32_t count = std::min(dim, uint32_t(dst.cols) - b * dim);
@@ -1123,8 +1200,8 @@ void GemminiDevice::apply_mvin()
  * several DIM-wide blocks; block b of row r is local row
  * local + b * DIM + r (the RTL default store block stride).
  * From ACC: read_full writes accumulator-width values; otherwise each value
- * is scaled (1.0 only), passed through the activation and clipped to the
- * input width, as the store path does. Done only when every write is acked.
+ * goes through the store activation/scale path and is clipped to the
+ * input width. Done only when every write is acked.
  */
 void GemminiDevice::start_mvout(const RawCommand &cmd)
 {
@@ -1147,8 +1224,11 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
         return reject("MVOUT shape or range outside local memory");
     if (blocks > max_blocks(elem_bits))
         return reject("MVOUT wider than the DMA block limit");
-    if (from_acc && !full && store_.activation > 1)
-        return reject("MVOUT activation other than none/ReLU not modeled");
+    /* Baseline AccumulatorScale falls through to identity for activation
+     * 2/3/4 (normalizations disabled). CONFIG_ST supplies only the low
+     * two bits; CONFIG_NORM, which could set the high bit, still faults. */
+    if (from_acc && !full && store_.activation >= 2 && store_.activation <= 4 && !front().parent)
+        ++ignored_activation_commands_;      /* count ISA commands, not generated stores */
 
     /* Float acc_scale_t (gemmini_params.h ACC_SCALE): round half to even of
      * float(acc) * scale. A CONFIG_ST that never set a scale means 1.0. */
@@ -1193,26 +1273,38 @@ void GemminiDevice::do_config(const RawCommand &cmd)
     switch (isa::decode_config_kind(cmd.rs1)) {
     case ConfigKind::Execute: {
         const auto f = isa::decode_config_ex(cmd.rs1, cmd.rs2);
-        if (!f.set_only_strides && f.weight_stationary && f.a_transpose && f.b_transpose)
-            return fault("WS has only one transposer");
+        if (!f.set_only_strides && f.b_transpose &&
+            (f.weight_stationary ? f.a_transpose : !f.a_transpose))
+            return fault(f.weight_stationary ? "WS has only one transposer" : "OS has only one transposer");
+        /* CONFIG cannot carry a pending tag across a dataflow change.
+         * With no intervening multiply its flush has no defined A/B tile. */
+        if ((preload_ && !preload_->address.garbage) || (os_delayed_ && !os_delayed_->address.garbage))
+            fault("CONFIG_EX draining a PRELOAD without defined multiply operands");
+        preload_.reset();
+        os_delayed_.reset();
+        fused_preload_ = false;
         exec_.a_stride = f.a_stride;
         exec_.c_stride = f.c_stride;
         if (!f.set_only_strides) {
             exec_.weight_stationary = f.weight_stationary;
             exec_.a_transpose = f.a_transpose;
             exec_.b_transpose = f.b_transpose;
+            exec_.shift = f.in_shift & ((1u << log2_up(config_.accumulator_bits)) - 1);
+            exec_.activation = f.activation;
+            exec_.scale_bits = f.acc_scale_bits;
+            if (exec_.weight_stationary)
+                flush_flip_ = false;
         }
-        exec_.valid = true;
+        exec_.valid = exec_.valid || !f.set_only_strides;
         return;
     }
     case ConfigKind::Load: {
         const auto f = isa::decode_config_ld(cmd.rs1, cmd.rs2);
         if (f.state_id > 2)
             return fault("CONFIG_LD state id 3 does not exist");
-        if (f.scale_bits != FP32_ONE)
-            return fault("MVIN scale other than 1.0 not modeled yet");
         load_[f.state_id] = {true, f.shrink, narrow_block_stride(f.block_stride, mem_),
-                             f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats)};
+                             f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats),
+                             f.scale_bits};
         return;
     }
     case ConfigKind::Store: {
@@ -1232,132 +1324,239 @@ void GemminiDevice::do_config(const RawCommand &cmd)
     }
 }
 
-/* ---- PRELOAD / COMPUTE (weight stationary) ------------------------------------ */
+/* ---- PRELOAD / COMPUTE ----------------------------------------------------- */
 
-/*
- * PRELOAD rs1 = T(B, cols = J, rows = K), rs2 = T(C, cols = J, rows = I).
- * Stages new weights (or "keep current" when B is garbage) and the output
- * target for the next COMPUTE. B is read now, in program order.
- */
+MatrixOperand GemminiDevice::mesh_operand(uint64_t reg) const
+{
+    auto m = isa::decode_matrix_operand(reg, layout_);
+    /* EX:154-168 slices log2Up(DIM+1) bits, not all 16 bits of each
+     * software field. DIM is a power of two. */
+    m.rows &= 2 * config_.dim - 1;
+    m.cols &= 2 * config_.dim - 1;
+    return m;
+}
+
+/* Command dimensions are logical. EX swaps the physical read dimensions
+ * before zero-padding; the OS array consumes A down columns by default. */
+bool GemminiDevice::read_tile(MatrixOperand m, bool transpose, uint16_t stride, Tile &tile)
+{
+    const uint32_t dim = config_.dim;
+    tile.assign(std::size_t(dim) * dim, 0);
+    if (m.address.garbage)
+        return true;
+    if (transpose)
+        std::swap(m.rows, m.cols);
+    if (m.rows > dim || m.cols > dim) {
+        fault("mesh input larger than DIM");
+        return false;
+    }
+    std::vector<int64_t> row(dim);
+    for (uint32_t i = 0; i < m.rows; ++i) {
+        const uint64_t address = m.address.row + uint64_t(i) * stride;
+        if (m.address.is_acc) {
+            /* EX always requests the small result, even with read_full set.
+             * AccumulatorScale: activation, EX fp32 scale/RNE, input clip. */
+            mem_.read_acc(address % mem_.acc_rows(), row.data());
+            if (exec_.activation == 1)
+                for (auto &v : row)
+                    v = std::max<int64_t>(0, v);
+            scale_row(row, exec_.scale_bits, config_.input_bits);
+        } else {
+            mem_.read_spad(address % mem_.spad_rows(), row.data());
+        }
+        for (uint32_t j = 0; j < m.cols; ++j)
+            tile[transpose ? j * dim + i : i * dim + j] = row[j];
+    }
+    return true;
+}
+
+/* Arithmetic.scala:97-108: rounding bit && (sticky bits || retained LSB).
+ * Magnitude arithmetic also handles INT64_MIN and negative ties. */
+static int64_t rounded_shift(int64_t v, uint32_t shift)
+{
+    if (!shift)
+        return v;
+    const uint64_t mag = v < 0 ? -uint64_t(v) : uint64_t(v);
+    const uint64_t half = uint64_t{1} << (shift - 1);
+    const uint64_t rem = mag & (half * 2 - 1);
+    const uint64_t q = mag >> shift;
+    const int64_t result = int64_t(q + (rem > half || (rem == half && (q & 1))));
+    return v < 0 ? -result : result;
+}
+
+void GemminiDevice::write_tile(const MatrixOperand &c, const Tile &tile, uint32_t rows,
+                               uint32_t shift)
+{
+    if (c.address.garbage || !c.cols || !c.rows)
+        return;
+    if (tile.empty())
+        return fault("mesh output depends on undefined PE contents");
+    if (c.address.is_acc && c.address.accumulate && c.rows > 1 && rows > 1 &&
+        exec_.c_stride % mem_.acc_rows() == 0)
+        return fault("consecutive mesh rows accumulate to the same ACC address");
+    std::vector<int64_t> row(c.cols);
+    for (uint32_t counter = 0; counter < rows; ++counter) {
+        const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
+        if (i >= c.rows)
+            continue;
+        const uint64_t offset = uint64_t(counter) * exec_.c_stride;
+        const uint64_t addr = c.address.row + (exec_.weight_stationary ? offset : rows - 1 - offset);
+        for (uint32_t j = 0; j < c.cols; ++j) {
+            const auto v = rounded_shift(tile[i * config_.dim + j], shift);
+            row[j] = saturate_signed(v, c.address.is_acc ? config_.array_output_bits : config_.input_bits);
+            if (!c.address.is_acc && exec_.activation == 1)
+                row[j] = std::max<int64_t>(0, row[j]);
+        }
+        if (c.address.is_acc)
+            mem_.write_acc(addr % mem_.acc_rows(), row.data(), c.cols, c.address.accumulate);
+        else
+            mem_.write_spad(addr % mem_.spad_rows(), row.data(), c.cols);
+    }
+}
+
 void GemminiDevice::do_preload(const RawCommand &cmd)
 {
     if (!exec_.valid)
         return fault("PRELOAD before CONFIG_EX");
-    if (!exec_.weight_stationary)
-        return fault("output-stationary dataflow not modeled yet");
+    const auto d = mesh_operand(cmd.rs1);
+    const auto c = mesh_operand(cmd.rs2);
+    const bool ws = exec_.weight_stationary;
+    if (!c.address.garbage && (c.rows > config_.dim || c.cols > config_.dim))
+        return fault("mesh output larger than DIM");
+    Tile next;
+    if (!read_tile(d, ws && exec_.b_transpose, 1, next))
+        return;
 
-    const auto b = isa::decode_matrix_operand(cmd.rs1, layout_);
-    const auto c = isa::decode_matrix_operand(cmd.rs2, layout_);
-    const uint32_t dim = config_.dim;
-
-    Preloaded p;
-    p.c               = c;
-    p.weights_garbage = b.address.garbage;
-
-    if (!b.address.garbage) {
-        if (b.address.is_acc)
-            return fault("PRELOAD weights from ACC not modeled");
-        auto physical = b;
-        if (exec_.b_transpose)
-            std::swap(physical.rows, physical.cols);
-        if (physical.cols > dim || !fits(physical, 1, mem_.spad_rows()))
-            return fault("PRELOAD weights outside SPAD");
-
-        p.weights.assign(std::size_t(dim) * dim, 0);   /* rows/cols past B stay 0 */
-        std::vector<int64_t> row(dim);
-        for (uint32_t k = 0; k < physical.rows; ++k) {
-            mem_.read_spad(b.address.row + k, row.data());
-            for (uint32_t j = 0; j < physical.cols; ++j)
-                p.weights[exec_.b_transpose ? std::size_t(j) * dim + k :
-                                             std::size_t(k) * dim + j] = row[j];
+    /* Back-to-back PRELOADs are two single-preload passes, not a queue
+     * of weights. The earlier tag identifies the NEXT pass in WS and
+     * the pass after that in OS (MeshWithDelays.scala:218-235). */
+    if (preload_ && ws && !preload_->address.garbage) {
+        if (exec_.a_transpose) {
+            /* The transposer prefetched this command's rs1 as the A operand. */
+            Tile a;
+            if (!read_tile(d, true, exec_.a_stride, a))
+                return;
+            write_tile(*preload_, mesh_product(a, held_, Tile(next.size(), 0)), config_.dim, 0);
+        } else {
+            write_tile(*preload_, Tile(next.size(), 0), config_.dim, 0);
         }
     }
-
-    if (!c.address.garbage) {
-        if (!c.address.is_acc)
-            return fault("COMPUTE output into SPAD not modeled yet");
-        if (c.cols > dim || !fits(c, exec_.c_stride, mem_.acc_rows()))
-            return fault("PRELOAD output outside ACC");
+    if (!ws) {
+        if (!fused_preload_) {
+            if (flush_flip_)
+                held_.swap(incoming_);
+            if (os_delayed_)
+                write_tile(*os_delayed_, incoming_, config_.dim, flush_flip_ ? exec_.shift : 0);
+            os_delayed_ = preload_;
+        }
+        fused_preload_ = false;
+        flush_flip_ = !c.address.garbage;
     }
-    preload_ = std::move(p);
+    incoming_ = std::move(next);
+    preload_ = c;
 }
 
-/*
- * COMPUTE rs1 = T(A, cols = K, rows = I), rs2 = T(D, ...) (D must be garbage).
- *   flip (COMPUTE_PRELOADED):  the preloaded weights enter the array
- *   stay (COMPUTE_ACCUMULATE): the array keeps its current weights
- * out[i][j] = sum_k A[i][k] * W[k][j], kept within array_output_bits, then
- * written (or added, per the C address) to ACC row c + i * c_stride.
- */
+/* EX can fuse COMPUTE / PRELOAD only with the following compute in view
+ * and without a pending output alias (ExecuteController.scala:220-228,
+ * 599-621). Otherwise use its single-multiply and flush path. */
+const GemminiDevice::Entry *GemminiDevice::overlapping_preload(const MatrixOperand &tag) const
+{
+    auto p = std::find_if(rs_.begin(), rs_.end(), [&](const Entry &e) { return e.seq > active_->seq; });
+    if (p == rs_.end() || p->q.funct != Funct::Preload)
+        return nullptr;
+    auto m = std::next(p);
+    if (m == rs_.end() || (m->q.funct != Funct::ComputePreloaded && m->q.funct != Funct::ComputeAccumulate))
+        return nullptr;
+    auto aliases = [&](uint64_t reg) {
+        const auto src = isa::decode_matrix_operand(reg, layout_).address;
+        return !tag.address.garbage && src.is_acc == tag.address.is_acc && src.data == tag.address.data;
+    };
+    return aliases(p->q.command.rs1) || aliases(m->q.command.rs1) || aliases(m->q.command.rs2) ?
+        nullptr : &*p;
+}
+
+GemminiDevice::Tile GemminiDevice::mesh_product(const Tile &a, const Tile &b, const Tile &d) const
+{
+    const uint32_t dim = config_.dim;
+    if (d.empty())
+        return {};   /* adding to an uninitialized PE does not initialize it */
+    if (a.empty() || b.empty()) {
+        const auto &other = a.empty() ? b : a;
+        if (other.empty() || std::any_of(other.begin(), other.end(), [](int64_t x) { return x != 0; }))
+            return {};
+        return d;
+    }
+    Tile result = d;
+    for (uint32_t i = 0; i < dim; ++i)
+        for (uint32_t j = 0; j < dim; ++j) {
+            uint64_t sum = uint64_t(d[i * dim + j]);
+            for (uint32_t k = 0; k < dim; ++k)
+                sum += uint64_t(a[i * dim + k]) * uint64_t(b[k * dim + j]);
+            /* MacUnit.out_d is outputType even for BOTH/OS. Modulo
+             * addition lets us narrow once, including on a PE stay. */
+            result[i * dim + j] = wrap_signed(int64_t(sum), config_.array_output_bits);
+        }
+    return result;
+}
+
 void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
 {
-    if (!preload_)
-        return fault("COMPUTE without a PRELOAD");
-
-    const Preloaded p = std::move(*preload_);
+    if (!exec_.valid)
+        return fault("COMPUTE before CONFIG_EX");
+    const auto a = mesh_operand(cmd.rs1);
+    const auto b = mesh_operand(cmd.rs2);
+    const bool ws = exec_.weight_stationary;
+    const auto tag = preload_;
     preload_.reset();
 
-    if (flip) {
-        if (p.weights_garbage)
-            std::fill(weights_.begin(), weights_.end(), 0);
-        else
-            weights_ = p.weights;
-        have_weights_ = true;
-    } else {
-        if (!p.weights_garbage)
-            return fault("new weights before COMPUTE_ACCUMULATE not modeled");
-        if (!have_weights_)
-            return fault("COMPUTE_ACCUMULATE with no weights loaded");
-    }
+    Tile av, bv;
+    if (!read_tile(a, exec_.a_transpose, exec_.a_stride, av) ||
+        !read_tile(b, !ws && exec_.b_transpose, 1, bv))
+        return;
+    /* A single multiply cannot feed an operand through the transposer
+     * in the same pass. Without a preload the previous single multiply
+     * fed zeros to that input (ExecuteController.scala:895-898). */
+    if (!tag && (ws ? exec_.a_transpose : !exec_.a_transpose))
+        std::fill(av.begin(), av.end(), 0);
+    else if (a.address.garbage && a.rows && a.cols)
+        av.clear();  /* dataA has no accumulate_zeros mux (EX:832-838) */
+    if (!tag && !ws && exec_.b_transpose)
+        std::fill(bv.begin(), bv.end(), 0);
 
-    const auto a = isa::decode_matrix_operand(cmd.rs1, layout_);
-    const auto d = isa::decode_matrix_operand(cmd.rs2, layout_);
+    if (flip)
+        held_.swap(incoming_);
+    if (os_delayed_) {
+        write_tile(*os_delayed_, incoming_, config_.dim, flip ? exec_.shift : 0);
+        os_delayed_.reset();
+    }
+    /* No D read in a standalone multiply. A following preload replaces
+     * this bank; don't expose stale weights on an unpaired flip. */
+    incoming_.clear();
     const uint32_t dim = config_.dim;
-
-    if (!d.address.garbage &&
-        (d.address.is_acc || d.cols > dim || !fits(d, 1, mem_.spad_rows())))
-        return fault("COMPUTE bias D must be a SPAD tile");
-    if (a.address.garbage || a.address.is_acc)
-        return fault("COMPUTE A operand must be in SPAD");
-    auto physical_a = a;
-    if (exec_.a_transpose)
-        std::swap(physical_a.rows, physical_a.cols);
-    if (physical_a.cols > dim || !fits(physical_a, exec_.a_stride, mem_.spad_rows()))
-        return fault("COMPUTE A operand outside SPAD");
-    if (p.c.address.garbage)
-        return;                                /* result discarded */
-
-    /* Command sizes remain logical; EX swaps them for physical SPAD reads. */
-    std::vector<int64_t> a_values(std::size_t(dim) * dim, 0), a_row(dim), d_row(dim), out(dim);
-    for (uint32_t r = 0; r < physical_a.rows; ++r) {
-        mem_.read_spad(a.address.row + uint64_t(r) * exec_.a_stride, a_row.data());
-        for (uint32_t c = 0; c < physical_a.cols; ++c)
-            a_values[exec_.a_transpose ? std::size_t(c) * dim + r :
-                                        std::size_t(r) * dim + c] = a_row[c];
-    }
-    const uint32_t rows = std::min(a.rows, p.c.rows);
-
-    for (uint32_t i = 0; i < rows; ++i) {
-
-        /* WS bias: D row i enters the array with the partial sums; rows and
-         * columns past the D tile contribute 0. */
-        std::fill(d_row.begin(), d_row.end(), 0);
-        if (!d.address.garbage && i < d.rows) {
-            mem_.read_spad(d.address.row + i, d_row.data());
-            std::fill(d_row.begin() + d.cols, d_row.end(), 0);
+    const Entry *next = tag ? overlapping_preload(*tag) : nullptr;
+    if (ws) {
+        /* On a dataflow switch the selected register may contain an OS
+         * sum. PE.scala:121,127 reinterprets its low inputType bits. */
+        for (auto &w : held_)
+            w = wrap_signed(w, config_.input_bits);
+        const bool feeding_d = next && !isa::decode_matrix_operand(next->q.command.rs1, layout_).address.garbage;
+        const uint32_t rows = feeding_d || exec_.a_transpose || exec_.b_transpose ? dim :
+            std::min(dim, std::max<uint32_t>({a.address.garbage ? 1u : a.rows,
+                                              b.address.garbage ? 1u : b.rows, 4u}));
+        if (tag)
+            write_tile(*tag, mesh_product(av, held_, bv), rows, 0);
+    } else {
+        held_ = mesh_product(av, bv, held_);
+        /* Garbage tag: no flush; keep the unshifted result for STAY.
+         * A real tag drains with a propagate flip before its RS retires. */
+        if (next) {
+            fused_preload_ = true;
+            os_delayed_ = tag;
+        } else if (tag && !tag->address.garbage) {
+            held_.swap(incoming_);
+            write_tile(*tag, incoming_, dim, exec_.shift);
+            incoming_.clear();
         }
-
-        for (uint32_t j = 0; j < p.c.cols; ++j) {
-            /* Modulo 2^64, exact before the array_output_bits (<= 64) wrap,
-             * so wide inputs never overflow signed arithmetic. */
-            uint64_t sum = uint64_t(d_row[j]);
-            for (uint32_t k = 0; k < a.cols; ++k)
-                sum += uint64_t(a_values[std::size_t(i) * dim + k]) *
-                       uint64_t(weights_[std::size_t(k) * dim + j]);
-            out[j] = wrap_signed(int64_t(sum), config_.array_output_bits);
-        }
-        mem_.write_acc(p.c.address.row + uint64_t(i) * exec_.c_stride,
-                       out.data(), p.c.cols, p.c.address.accumulate);
     }
 }
 

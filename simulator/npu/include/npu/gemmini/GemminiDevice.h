@@ -1,13 +1,13 @@
 /*
- * GemminiDevice.h - first Gemmini model: functional WS path, serial timing.
+ * GemminiDevice.h - functional Gemmini model with transaction-level timing.
  *
  * Supported commands (Gemmini RTL 185293e semantics, isa-contract.md):
  *
  *   CONFIG_EX / CONFIG_LD / CONFIG_ST   state updates
  *   MVIN / MVIN2 / MVIN3                DRAM -> SPAD or ACC, real payload
  *   MVOUT                               SPAD or ACC -> DRAM, real payload
- *   PRELOAD, COMPUTE_PRELOADED,         weight-stationary matrix multiply
- *   COMPUTE_ACCUMULATE                  into the accumulator
+ *   PRELOAD, COMPUTE_PRELOADED,         OS / WS matrix multiply into SPAD
+ *   COMPUTE_ACCUMULATE                  or the accumulator
  *   FLUSH                               no effect (no TLB is modeled)
  *   LOOP_WS + its 5 CONFIG commands     expanded like RTL LoopMatmul
  *   LOOP_CONV_WS + 6 CONFIG commands    ordinary NHWC/HWIO, no pooling/dilation
@@ -93,6 +93,10 @@ public:
     /* Read-only view of SPAD/ACC, for tests and debugging. */
     const LocalMemory &local_memory() const noexcept { return mem_; }
 
+    /* Simulator diagnostics, not architectural COUNTER events. */
+    uint64_t ignored_training_conv_commands() const noexcept { return ignored_training_conv_commands_; }
+    uint64_t ignored_activation_commands() const noexcept { return ignored_activation_commands_; }
+
 private:
     /* ---- Device hooks ------------------------------------------------- */
     Accept              accept(const RawCommand &command) override;
@@ -112,6 +116,7 @@ private:
         uint16_t block_stride = 0;
         uint64_t stride       = 0;         /* DRAM bytes between rows      */
         uint8_t  pixel_repeats = 1;
+        uint32_t scale_bits    = 0;
     };
 
     struct StoreState
@@ -128,16 +133,14 @@ private:
         bool     weight_stationary = false;
         bool     a_transpose       = false;
         bool     b_transpose       = false;
+        uint8_t  activation        = 0;
+        uint32_t shift             = 0;
+        uint32_t scale_bits        = 0;
         uint16_t a_stride          = 0;
         uint16_t c_stride          = 0;
     };
 
-    struct Preloaded                       /* staged by PRELOAD            */
-    {
-        bool                 weights_garbage = true;
-        std::vector<int64_t> weights;      /* DIM x DIM, row k = B row k   */
-        isa::MatrixOperand   c;            /* output target                */
-    };
+    using Tile = std::vector<int64_t>;     /* row-major, zero-padded to DIM */
 
     /* ---- the command being executed ----------------------------------- */
     enum class Phase : uint8_t { Idle, Start, Memory, Finish };
@@ -160,6 +163,7 @@ private:
         uint32_t           elem_bits    = 0;
         uint16_t           block_stride = 0;
         uint8_t            pixel_repeats = 1;
+        std::optional<uint32_t> mvin_scale_bits;
 
         std::vector<std::vector<uint8_t>>    rows;       /* staging buffers */
         std::deque<Chunk>                    to_submit;
@@ -269,7 +273,11 @@ private:
     void do_preload(const RawCommand &cmd);
     void do_compute(const RawCommand &cmd, bool flip);
 
-    bool fits(const isa::MatrixOperand &m, uint64_t row_step, uint64_t rows_available) const;
+    isa::MatrixOperand mesh_operand(uint64_t reg) const;
+    bool read_tile(isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
+    Tile mesh_product(const Tile &a, const Tile &b, const Tile &d) const;
+    const Entry *overlapping_preload(const isa::MatrixOperand &tag) const;
+    void write_tile(const isa::MatrixOperand &c, const Tile &tile, uint32_t rows, uint32_t shift);
     uint32_t max_blocks(uint32_t elem_bits) const;
 
     NpuConfig               config_;
@@ -280,9 +288,12 @@ private:
     LoadState                load_[3];
     StoreState               store_;
     ExecState                exec_;
-    std::optional<Preloaded> preload_;
-    std::vector<int64_t>     weights_;         /* weights in the array */
-    bool                     have_weights_ = false;
+    std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */
+    std::optional<isa::MatrixOperand> os_delayed_; /* OS tag lags WS by one pass */
+    bool                     fused_preload_ = false;
+    Tile                     held_, incoming_;    /* active / propagating PE banks;
+                                                     empty = no defined contents */
+    bool                     flush_flip_ = false;
 
     std::deque<Entry>       rs_;               /* accepted, not completed */
     std::vector<Unit>       units_;            /* every slot, all queues  */
@@ -292,6 +303,7 @@ private:
     Unit                   *active_ = nullptr;
     uint64_t                next_seq_ = 1;
     std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE  */
+    std::optional<uint64_t> delayed_preload_;  /* OS tag still in flight  */
 
     LoopConfig                                loop_;
     std::deque<Queued>                        generated_;   /* not yet in RS */
@@ -309,6 +321,8 @@ private:
     } conv_;
     uint64_t conv_started_     = 0;
     uint64_t conv_c_partition_ = 0;
+    uint64_t ignored_training_conv_commands_ = 0;
+    uint64_t ignored_activation_commands_ = 0;
 
     /* CONFIG values as seen at allocation, for operand ranges (the RTL
      * reads its config registers the same way). */
@@ -318,6 +332,7 @@ private:
     uint16_t alloc_c_stride_        = 1;
     bool     alloc_a_transpose_     = false;
     bool     alloc_b_transpose_     = false;
+    bool     alloc_ws_              = false;
 
     /* CounterFile: selectors survive reset; snapshots do not; configure and
      * reset zero a counter (CounterFile.scala). External selectors 1/2/3 are

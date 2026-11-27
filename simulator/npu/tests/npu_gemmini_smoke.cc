@@ -10,6 +10,8 @@
 #include "npu/TogsimTrace.h"
 #include "npu/gemmini/GemminiDevice.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -344,6 +346,51 @@ static void multi_block_mvin()
             for (uint32_t c = 0; c < count; ++c)
                 CHECK(row[c] == b[r][blk * 16 + c]);
         }
+}
+
+static void mvin_scale_rounds_and_routes_by_input_width()
+{
+    Rig rig(16, gemmini_d16(), false, 1 << 20, 10000);
+    const Matrix input = {{-128, -85, -5, -3, -1, 1, 3, 5, 85, 127}};
+    const Matrix half = {{-64, -42, -2, -2, 0, 0, 2, 2, 42, 64}};
+    const Matrix one_and_half = {{-128, -128, -8, -4, -2, 2, 4, 8, 127, 127}};
+    const Matrix negative_double = {{127, 127, 10, 6, 2, -2, -6, -10, -128, -128}};
+    const Matrix wide = {{-301, 301}};
+    store(rig.host, 0x1000, 10, input, 1);
+    store(rig.host, 0x1100, 8, wide, 4);
+    store(rig.host, 0x1200, 2, {{3, -5}}, 1);
+    rig.cmd(0, 0x3f000000ull << 32 | 1u << 8 | 1, 10);           /* MVIN: 0.5 */
+    rig.cmd(0, 0x3fc00000ull << 32 | 1u << 8 | 1u << 3 | 1, 8); /* MVIN2: 1.5 */
+    rig.cmd(0, 0xc0000000ull << 32 | 1u << 8 | 2u << 3 | 5, 10); /* MVIN3: -2, shrink */
+    rig.mvin(0x1000, spad(0), 10, 1);
+    rig.mvin(0x1000, spad(16), 10, 1, 1);
+    rig.mvin(0x1000, acc(0), 10, 1, 14);
+    rig.mvin(0x1100, acc(1), 2, 1, 1);
+
+    /* State 0 changes while its earlier read is in flight. The repeater
+     * shifts the already-scaled pixel into the preceding SPAD row. */
+    /* 3 * 0x3f555556 is just above 2.5 in exact arithmetic, but rounds
+     * to 2.5 in FP32 before the FP-to-int conversion. */
+    rig.cmd(0, 0x3f555556ull << 32 | 2u << 8 | 1, 2);
+    rig.mvin(0x1200, spad(33), 2, 1);
+    rig.cmd(0, 0x7f800000ull << 32 | 1u << 8 | 1, 2);            /* +Inf */
+    rig.mvin(0x1200, spad(48), 2, 1);
+    rig.mvin(0, spad(49), 2, 1);                                 /* zero writer */
+    rig.config_st(40);
+    rig.mvout(0x2000, spad(0), 10, 1);
+    rig.mvout(0x2100, spad(16), 10, 1);
+    rig.mvout(0x2200, acc(0, false, true), 10, 1);
+    rig.mvout(0x2300, acc(1, false, true), 2, 1);
+    rig.mvout(0x2400, spad(32), 4, 2);
+    rig.mvout(0x2500, spad(48), 2, 2);
+    rig.run_clean();
+
+    CHECK(load(rig.host, 0x2000, 40, 1, 10, 1) == half);
+    CHECK(load(rig.host, 0x2100, 40, 1, 10, 1) == one_and_half);
+    CHECK(load(rig.host, 0x2200, 40, 1, 10, 4) == negative_double);
+    CHECK(load(rig.host, 0x2300, 40, 1, 2, 4) == wide);
+    CHECK(load(rig.host, 0x2400, 40, 2, 4, 1) == Matrix({{0, 0, 2, -4}, {2, -4, 0, 0}}));
+    CHECK(load(rig.host, 0x2500, 40, 2, 2, 1) == Matrix({{127, -128}, {0, 0}}));
 }
 
 /* ACC: 32-bit MVIN, accumulate, full-width and narrowed (clip, ReLU) MVOUT. */
@@ -837,8 +884,7 @@ static void convolution_captured_baremetal_matches_oracle()
 static void convolution_unsupported_flags_fault()
 {
     for (const auto &flags : std::vector<std::pair<uint64_t, uint64_t>>{
-             {0, 0}, {0, 3}, {0, 5}, {2, 1}, {4, 1}, {8, 1}, {16, 1},
-             {32, 1}, {64, 1}, {3u << 16, 1}, {3u << 18, 1}, {1u << 20, 1}}) {
+             {0, 0}, {0, 3}, {64, 1}, {3u << 16, 1}, {3u << 18, 1}, {1u << 20, 1}, {0x3e, 0}}) {
         Rig rig;
         rig.cmd(19, 1, 0);
         rig.cmd(15, flags.first, flags.second);
@@ -847,6 +893,38 @@ static void convolution_unsupported_flags_fault()
         CHECK(rig.host.faults[0].reason == "LOOP_CONV unsupported pooling/dilation/layout/flags");
         CHECK(rig.device.quiescent());
     }
+}
+
+static void convolution_training_flags_are_ignored()
+{
+    Rig rig;
+    store(rig.host, 0x1000, 1, {{-3}, {1}, {4}, {7}}, 1);
+    store(rig.host, 0x2000, 1, {{3}}, 1);
+    rig.config_ex();
+    rig.config_st(1);
+    rig.cmd(16, 1ull << 48 | 1ull << 32 | 2ull << 16 | 1, 1ull << 32 | 2ull << 16 | 2);
+    rig.cmd(17, 1ull << 48 | 1ull << 32 | 1ull << 16, 1ull << 48 | 2ull << 32 | 2ull << 16 | 1);
+    rig.cmd(18, 1ull << 48 | 1ull << 32 | 1ull << 16, 0);
+    rig.cmd(19, 2ull << 48 | 1, 1ull << 48 | 1ull << 32 | 1ull << 16 | 2);
+    rig.cmd(21, 0x3000, 0x1000);
+
+    uint64_t output = 0x4000;
+    uint64_t ignored = 0;
+    for (const auto &flags : std::vector<std::pair<uint64_t, uint64_t>>{
+             {0, 1}, {2, 1}, {4, 1}, {8, 1}, {16, 1}, {32, 1}, {0, 5}, {0x3e, 5}}) {
+        rig.cmd(20, 0x2000, output);
+        rig.cmd(15, flags.first | 1, flags.second); /* no bias */
+        rig.run_clean();
+        CHECK(load(rig.host, output, 1, 4, 1, 1) == Matrix({{-9}, {3}, {12}, {21}}));
+        ignored += flags.first != 0 || flags.second != 1;
+        CHECK(rig.device.ignored_training_conv_commands() == ignored);
+        output += 0x100;
+    }
+    rig.cmd(19, 2ull << 48 | 2, 1ull << 48 | 1ull << 32 | 1ull << 16 | 2);
+    rig.cmd(15, 1, 1);                             /* kernel_dilation = 2, not masked */
+    rig.host.run();
+    CHECK(rig.host.faults.size() == 1);
+    CHECK(rig.device.ignored_training_conv_commands() == ignored);
 }
 
 /* Width crosses DIM; three queued loops reuse both local-memory halves.
@@ -1020,10 +1098,63 @@ static void acc_scale_rounds_half_even()
         CHECK(got[0][c] == (c < out.size() ? out[c] : 0));
 }
 
+static void mvout_baseline_activations_only_scale_and_clip()
+{
+    Rig rig;
+    const Matrix in = {{-301, -5, -3, -1, 0, 1, 3, 5, 301}};
+    const Matrix want = {{-128, -2, -2, 0, 0, 0, 2, 2, 127}};
+    store(rig.host, 0x1000, 36, in, 4);
+    rig.config_ld(0, 36);
+    rig.mvin(0x1000, acc(0), 9, 1);
+    uint64_t ignored = 0;
+    for (const uint32_t act : {0, 2, 3}) {
+        rig.config_st(9, act, 0x3f000000u);
+        rig.mvout(0x2000 + 16 * act, acc(0), 9, 1);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x2000 + 16 * act, 9, 1, 9, 1) == want);
+        ignored += act != 0;
+        CHECK(rig.device.ignored_activation_commands() == ignored);
+    }
+    rig.mvout(0x3000, acc(0, false, true), 9, 1);
+    rig.run_clean();
+    CHECK(load(rig.host, 0x3000, 9, 1, 9, 4) == in);
+    CHECK(rig.device.ignored_activation_commands() == ignored);
+    rig.cmd(0, 3u | 1u << 16, 0);                   /* CONFIG_NORM cannot select act 4 */
+    rig.host.run();
+    CHECK(rig.host.faults.size() == 1);
+}
+
+static void loop_ws_igelu_uses_baseline_store()
+{
+    Rig rig;
+    store(rig.host, 0x1000, 1, {{3}}, 1);
+    store(rig.host, 0x2000, 4, {{-100, -1, 1, 100}}, 1);
+    rig.config_ex();
+    rig.config_ld(0, 1, 16);
+    rig.config_ld(1, 4, 16);
+    rig.cmd(9, 15ull << 32 | 12ull << 16 | 15, 1ull << 32 | 1ull << 16 | 1);
+    rig.cmd(10, 0x1000, 0x2000);
+    rig.cmd(12, 1, 4);
+    rig.cmd(13, 4, 4);
+    for (const uint32_t act : {0, 3}) {
+        rig.config_st(4, act, 0x3f000000u);
+        rig.cmd(11, 0, 0x4000 + 16 * act);
+        rig.cmd(8, act << 8, 0);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x4000 + 16 * act, 4, 1, 4, 1) == Matrix({{-128, -2, 2, 127}}));
+        CHECK(rig.device.ignored_activation_commands() == (act == 3 ? 1u : 0u));
+    }
+    rig.cmd(8, 2u << 8, 0);
+    rig.cmd(8, 4u << 8, 0);
+    rig.host.run();
+    CHECK(rig.host.faults.size() == 2);
+    CHECK(rig.device.ignored_activation_commands() == 1);
+}
+
 /*
  * WS bias: C = A * B + D, where D covers only 2 rows x 3 cols; the rest of
  * C gets no bias even though the SPAD rows around D hold nonzero data.
- * A bias tile in ACC is refused.
+ * The ACC bias path is checked separately with non-identity execute scale.
  */
 static void compute_adds_partial_bias()
 {
@@ -1055,13 +1186,6 @@ static void compute_adds_partial_bias()
             CHECK(got[i][j] == want);
         }
 
-    Rig bad;
-    bad.config_ex();
-    bad.preload(spad(16), 4, 4, acc(0), 4, 4);
-    bad.compute(true, spad(0), 4, 4, acc(8), 4, 4);
-    bad.host.run();
-    CHECK(bad.host.faults.size() == 1);
-    CHECK(bad.host.faults[0].reason == std::string("COMPUTE bias D must be a SPAD tile"));
 }
 
 static std::size_t count(const std::string &text, const std::string &what)
@@ -1328,8 +1452,170 @@ static void counters_count_internal_events()
     CHECK(counter(0u << 4) == 0);
 }
 
+/* matmul_os.c's garbage C keeps the sum in the array until the last K
+ * block. Padded D has an extra row and column not covered by the product. */
+static void os_padded_chain()
+{
+    for (bool serial : {false, true})
+        for (int mode = 0; mode < 3; ++mode)
+            for (bool to_acc : {false, true}) {
+                const bool ta = mode != 0, tb = mode == 2;
+                const Matrix a = {{3, -5, 2}, {-9, 1, 4}};
+                const Matrix b = {{1, 76, -87}, {0, -51, 43}, {-2, 25, -62}};
+                const Matrix d = {{2, 1, -5, 5}, {4, -3, 1, -3}, {-7, 3, -1, 9}};
+                const Matrix ap = ta ? transpose(a) : a, bp = tb ? transpose(b) : b;
+                Rig rig(16, gemmini_d16(), serial);
+                rig.config_ld(0, 16);
+                for (const auto &[row, m] : std::map<int, Matrix>{{0, ap}, {16, bp}, {32, d}}) {
+                    store(rig.host, 0x1000 + row * 16, 16, m, 1);
+                    rig.mvin(0x1000 + row * 16, spad(row), m[0].size(), m.size());
+                }
+                rig.cmd(0, FP32_ONE << 32 | 1u << 16 | unsigned(tb) << 9 |
+                           unsigned(ta) << 8 | 1u << 3, 1ull << 48 | 1);
+                rig.cmd(0, 1u << 16 | 1u << 7, 1ull << 48);   /* only strides */
+                rig.preload(spad(32), 4, 3, GARBAGE, 4, 3);
+                rig.compute(true, spad(0), 3, 2, spad(16), 3, 3);
+                rig.preload(GARBAGE, 0, 0, to_acc ? acc(64) : spad(64), 4, 3);
+                rig.compute(false, spad(0), 3, 2, spad(16), 3, 3);
+                if (to_acc) {
+                    rig.preload(spad(32), 4, 3, acc(64, true), 4, 3);
+                    rig.compute(true, spad(0), 3, 2, GARBAGE, 3, 3);
+                }
+                const unsigned bytes = to_acc ? 4 : 1;
+                rig.config_st(4 * bytes);
+                rig.mvout(0x4000, to_acc ? acc(64, false, true) : spad(64), 4, 3);
+                rig.run_clean();
+                const Matrix ab = gemm(a, b);
+                Matrix want = d;
+                for (unsigned i = 0; i < 3; ++i)
+                    for (unsigned j = 0; j < 4; ++j) {
+                        const double half_d = d[i][j] / 2.0;
+                        const int64_t v = std::llrint(half_d + (i < 2 && j < 3 ? ab[i][j] : 0));
+                        want[i][j] = to_acc ? v + std::llrint(half_d) :
+                                              std::clamp<int64_t>(v, 0, 127);
+                    }
+                CHECK(load(rig.host, 0x4000, 4 * bytes, 3, 4, bytes) == want);
+            }
+}
+
+/* Two 16-term blocks of (-128)^2 give exactly +2^19. The MAC output
+ * wire is SInt20 even in BOTH/OS. It wraps BEFORE the rounded shift. */
+static void os_spatial_width()
+{
+    for (bool serial : {false, true}) {
+        Rig rig(16, gemmini_d16(), serial);
+        const Matrix m(16, std::vector<int64_t>(16, -128));
+        store(rig.host, 0x1000, 16, m, 1);
+        rig.config_ld(0, 16);
+        rig.mvin(0x1000, spad(0), 16, 16);
+        rig.cmd(0, FP32_ONE << 32 | 1u << 16, 1ull << 48 | 33); /* 5-bit shift = 1 */
+        for (int k = 0; k < 2; ++k) {
+            rig.preload(GARBAGE, 16, 16, k ? acc(0) : GARBAGE, 1, 1);
+            rig.compute(!k, spad(0), 48, 1, spad(0), 1, 16); /* 5-bit column field: 16 */
+        }
+        rig.config_st(4);
+        rig.mvout(0x2000, acc(0, false, true), 1, 1);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x2000, 4, 1, 1, 4)[0][0] == -262144);
+
+        /* Two real tags around a STAY: the first sees the propagating
+         * D, without a shift; the second drains the still-active sum.
+         * OS stride 2 places logical row zero at base + 15 - 2*15. */
+        store(rig.host, 0x3000, 1, {{3}, {-7}}, 1);
+        rig.config_ld(0, 1);
+        rig.mvin(0x3000, spad(32), 1, 2);
+        rig.cmd(0, FP32_ONE << 32 | 1u << 16, 2ull << 48 | 1);
+        rig.preload(GARBAGE, 0, 0, acc(64), 1, 1);
+        rig.compute(true, spad(32), 1, 1, spad(32), 1, 1);
+        rig.preload(spad(33), 1, 1, acc(96), 1, 1);
+        rig.compute(false, spad(32), 1, 1, spad(32), 1, 1);
+        rig.mvout(0x4000, acc(49, false, true), 1, 1);
+        rig.mvout(0x5000, acc(81, false, true), 1, 1);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x4000, 4, 1, 1, 4)[0][0] == -7);
+        CHECK(load(rig.host, 0x5000, 4, 1, 1, 4)[0][0] == 9);
+    }
+}
+
+static void os_transposer_conflict()
+{
+    Rig rig;
+    rig.cmd(0, FP32_ONE << 32 | 1u << 16 | 1u << 9, 1ull << 48);
+    rig.host.run();
+    CHECK(rig.host.faults.size() == 1);
+}
+
+/* CONFIG_EX, not CONFIG_ST, scales ACC reads. Negative scale distinguishes
+ * ReLU before scaling on reads from ReLU after clipping on SPAD writes. */
+static void ws_acc_operands()
+{
+    for (bool serial : {false, true}) {
+        Rig rig(16, gemmini_d16(), serial);
+        const Matrix x = {{3, -40, 999}, {5, 255, 1}, {-70, 7, 12}};
+        store(rig.host, 0x1000, 12, x, 4);
+        rig.config_ld(0, 12);
+        rig.mvin(0x1000, acc(0), 3, 3);
+        rig.cmd(0, 0xbf000000ull << 32 | 1u << 16 | 1u << 3 | 4, 1ull << 48 | 9);
+        rig.preload(acc(0, false, true), 3, 3, acc(16), 3, 3);
+        rig.compute(true, acc(0), 3, 3, acc(0), 3, 3);
+        rig.config_st(12);
+        rig.mvout(0x2000, acc(16, false, true), 3, 3);
+        rig.run_clean();
+        const Matrix scaled = {{-2, 0, -128}, {-2, -128, 0}, {0, -4, -6}};
+        Matrix want = gemm(scaled, scaled);
+        for (unsigned i = 0; i < 3; ++i)
+            for (unsigned j = 0; j < 3; ++j)
+                want[i][j] += scaled[i][j];
+        CHECK(load(rig.host, 0x2000, 12, 3, 3, 4) == want);
+    }
+}
+
+static void ws_stay_and_spad()
+{
+    for (bool serial : {false, true}) {
+        Rig rig(16, gemmini_d16(), serial);
+        const Matrix a = {{-9, 7}}, b = {{15, -13}, {-3, 21}}, d = {{1, 2}, {5, -7}};
+        store(rig.host, 0x1000, 2, a, 1);
+        store(rig.host, 0x1100, 2, b, 1);
+        store(rig.host, 0x1200, 2, d, 1);
+        rig.config_ld(0, 2);
+        rig.mvin(0x1000, spad(0), 2, 1);
+        rig.mvin(0x1100, spad(16), 2, 2);
+        rig.mvin(0x1200, spad(32), 2, 2);
+        rig.cmd(0, FP32_ONE << 32 | 1u << 16 | 1u << 3 | 4, 1ull << 48 | 4);
+        rig.preload(spad(16), 2, 2, GARBAGE, 2, 1);
+        rig.compute(true, spad(0), 2, 1);
+        rig.compute(false, spad(0), 2, 1);     /* single mul: no output tag */
+        rig.preload(spad(32), 2, 2, spad(0), 2, 2);
+        rig.compute(false, spad(0), 2, 1, spad(32), 2, 2);
+        rig.config_st(2);
+        rig.mvout(0x2000, spad(0), 2, 2);
+        rig.run_clean();
+        const Matrix want = {{0, 127}, {5, 0}};    /* A padded on row 1; no shift in WS */
+        CHECK(load(rig.host, 0x2000, 2, 2, 2, 1) == want);
+
+        /* Consecutive single PRELOADs: the zero A/B of the second
+         * pass produce zero under the first tag; the FLIP uses only
+         * the second weights. Read the previous (SPAD) result as A. */
+        rig.preload(spad(16), 2, 2, spad(48), 2, 1);
+        rig.preload(spad(32), 2, 2, acc(0), 2, 1);
+        rig.compute(true, spad(0), 2, 1);
+        rig.mvout(0x3000, spad(48), 2, 1);
+        rig.config_st(8);
+        rig.mvout(0x4000, acc(0, false, true), 2, 1);
+        rig.run_clean();
+        CHECK(load(rig.host, 0x3000, 2, 1, 2, 1) == Matrix({{0, 0}}));
+        CHECK(load(rig.host, 0x4000, 8, 1, 2, 4) == Matrix({{635, -889}}));
+    }
+}
+
 int main()
 {
+    os_padded_chain();
+    os_spatial_width();
+    os_transposer_conflict();
+    ws_acc_operands();
+    ws_stay_and_spad();
     transposed_operands_match_oracle();
     counters_respond_and_snapshot();
     counters_count_internal_events();
@@ -1338,10 +1624,12 @@ int main()
     convolution_captured_pixel_packing_matches_oracle();
     convolution_captured_baremetal_matches_oracle();
     convolution_unsupported_flags_fault();
+    convolution_training_flags_are_ignored();
     convolution_spatial_tiles_and_partitions();
     convolution_channel_slices_accumulate();
     round_trip_and_timing();
     multi_block_mvin();
+    mvin_scale_rounds_and_routes_by_input_width();
     accumulator_paths();
     gemm_single_tile();
     gemm_multi_k();
@@ -1352,6 +1640,8 @@ int main()
     dma_range_wrap_faults();
     block_stride_narrowed();
     acc_scale_rounds_half_even();
+    mvout_baseline_activations_only_scale_and_clip();
+    loop_ws_igelu_uses_baseline_store();
     store_queue_backpressure();
     parallel_matches_serial();
     loop_ws_matches_oracle();
