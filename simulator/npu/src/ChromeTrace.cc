@@ -85,10 +85,11 @@ void ChromeTraceWriter::command(const CommandEvent &e)
     std::snprintf(line, sizeof line,
                   "{\"ph\":\"X\",\"pid\":1,\"tid\":%d,\"name\":\"%s\","
                   "\"ts\":%.6f,\"dur\":%.6f,\"args\":{\"command_id\":%" PRIu64
-                  ",\"hart\":%" PRIu32 ",\"queue_wait_us\":%.6f,\"faulted\":%s}}",
+                  ",\"hart\":%" PRIu32 ",\"queue_wait_us\":%.6f,\"faulted\":%s"
+                  ",\"parent_id\":%" PRIu64 "}}",
                   tid(e.unit), e.name, us(start), us(e.tick - start),
                   e.command_id, e.hart_id, us(start - queued),
-                  e.faulted ? "true" : "false");
+                  e.faulted ? "true" : "false", e.parent_id);
     emit(line);
 
     if (issued != issued_.end())

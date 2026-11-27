@@ -48,6 +48,7 @@ struct CommandEvent
     Unit        unit       = Unit::Config;
     Stage       stage      = Stage::Accepted;
     bool        faulted    = false;     /* Retired with no effect       */
+    uint64_t    parent_id  = 0;         /* generating command (LOOP_WS) */
 };
 
 struct MemoryEvent

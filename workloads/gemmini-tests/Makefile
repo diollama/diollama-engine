@@ -13,7 +13,9 @@ CC := riscv64-linux-gnu-gcc
 OUT ?= build
 
 TESTS ?= mvin_mvout mvin_mvout_stride mvin_mvout_block_stride \
-         mvin_mvout_zeros mvin_mvout_acc mvin_mvout_acc_full matmul_ws
+         mvin_mvout_zeros mvin_mvout_acc mvin_mvout_acc_full matmul_ws \
+         tiled_matmul_ws tiled_matmul_ws_full_C tiled_matmul_ws_low_D \
+         tiled_matmul_ws_At tiled_matmul_ws_Bt
 
 CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
           -DPREALLOCATE=1 -DMULTITHREAD=1 -DPRINT_TILE=0 \
@@ -24,6 +26,10 @@ LDLIBS := -lm
 
 all: $(TESTS:%=$(OUT)/%)
 
+# tiled_* tests: the Linux sizes (512^3) take hours on gem5 Minor; BAREMETAL
+# selects their 64^3 sizes (it otherwise only skips mlockall).
+$(OUT)/tiled_%: CFLAGS += -DBAREMETAL
+
 # The test body is compiled only for full-width ACC reads.
 $(OUT)/mvin_mvout_acc_full: CFLAGS += -DACC_READ_FULL_WIDTH
 
@@ -31,8 +37,8 @@ $(OUT)/inc/include:
 	@mkdir -p $(OUT)/inc
 	ln -sfn $(abspath $(GEMMINI_INCLUDE)) $@
 
-$(OUT)/%: $(GEMMINI_TESTS)/bareMetalC/%.c | $(OUT)/inc/include
-	$(CC) $(CFLAGS) $< $(LDLIBS) -o $@
+$(OUT)/%: $(GEMMINI_TESTS)/bareMetalC/%.c gemmini_cycles.c | $(OUT)/inc/include
+	$(CC) $(CFLAGS) $< gemmini_cycles.c $(LDLIBS) -o $@
 
 clean:
 	rm -rf $(OUT)

@@ -472,7 +472,7 @@ static void faults_do_not_stop_the_model()
 
     rig.cmd(126, 0, 0, true, 5);                /* COUNTER: not modeled yet   */
     rig.mvin(0x1000, spad(0), 16, 4);           /* before any CONFIG_LD       */
-    rig.cmd(8, 0, 0);                           /* LOOP_WS: not modeled yet   */
+    rig.cmd(8, 0, 1);                           /* LOOP_WS with A transpose   */
     rig.cmd(2, 0x1000, T(0, 16, 4), true, 5);   /* MVIN framed with xd=1      */
     rig.config_ld(0, 16);
     rig.config_st(16);
@@ -772,6 +772,60 @@ static void parallel_matches_serial()
     CHECK(end[1] < end[0]);
 }
 
+/*
+ * LOOP_WS, set up as gemmini.h tiled_matmul_outer does: C = A * B + D with
+ * I x J x K = 2 x 2 x 3 tiles, padding on every dimension (27 x 29 x 41),
+ * int32 bias D and full-width C. Checked against the CPU oracle in serial
+ * and parallel mode; LOOP_WS itself retires after its last MVOUT.
+ */
+static void loop_ws_matches_oracle()
+{
+    constexpr uint64_t M = 27, N = 29, KD = 41;            /* real sizes   */
+    constexpr uint64_t A_S = 48, B_S = 32, D_S = 32, C_S = 32;  /* elements */
+    const Matrix a = random_matrix(M, KD, 61, -3, 3);
+    const Matrix b = random_matrix(KD, N, 62, -3, 3);
+    const Matrix d = random_matrix(M, N, 63, -50, 50);
+    Matrix want = gemm(a, b);
+    for (uint64_t i = 0; i < M; ++i)
+        for (uint64_t j = 0; j < N; ++j)
+            want[i][j] += d[i][j];
+
+    for (const bool serial : {true, false}) {
+        Rig      rig(16, gemmini_d16(), serial);
+        Recorder rec;
+        rig.device.set_trace(&rec);
+        store(rig.host, 0x10000, A_S, a, 1);
+        store(rig.host, 0x20000, B_S, b, 1);
+        store(rig.host, 0x30000, D_S * 4, d, 4);
+
+        rig.config_ex();
+        rig.config_st(C_S * 4);
+        rig.config_ld(0, A_S, 16);
+        rig.config_ld(1, B_S, 16);
+        rig.config_ld(2, D_S * 4, 16);
+        rig.cmd(9, 7ull << 32 | 3ull << 16 | 5, 3ull << 32 | 2ull << 16 | 2);  /* pads, bounds */
+        rig.cmd(10, 0x10000, 0x20000);                    /* A, B          */
+        rig.cmd(11, 0x30000, 0x40000);                    /* D, C          */
+        rig.cmd(12, A_S, B_S);
+        rig.cmd(13, D_S, C_S);
+        rig.cmd(8, 1u << 1 | 1u, 0);                      /* full_C, ex_accumulate */
+        const uint64_t loop_id = rig.next_id - 1;
+        rig.run_clean();
+
+        CHECK(load(rig.host, 0x40000, C_S * 4, M, N, 4) == want);
+
+        Tick loop_done = 0, last_generated = 0;
+        for (const auto &e : rec.commands)
+            if (e.stage == Stage::Retired) {
+                if (e.command_id == loop_id)
+                    loop_done = e.tick;
+                if (e.parent_id == loop_id)
+                    last_generated = std::max(last_generated, e.tick);
+            }
+        CHECK(last_generated > 0 && loop_done == last_generated);
+    }
+}
+
 int main()
 {
     round_trip_and_timing();
@@ -788,6 +842,7 @@ int main()
     acc_scale_rounds_half_even();
     store_queue_backpressure();
     parallel_matches_serial();
+    loop_ws_matches_oracle();
     compute_adds_partial_bias();
     trace_lifecycle_and_dma();
     std::cout << "NPU_GEMMINI_PASS\n";

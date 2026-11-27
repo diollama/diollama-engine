@@ -50,6 +50,12 @@ TraceId trace_id(Funct funct)
     case Funct::ComputeAccumulate: return {Unit::Execute, "COMPUTE_ACCUMULATED"};
     case Funct::Config:            return {Unit::Config,  "CONFIG"};
     case Funct::Flush:             return {Unit::Config,  "FLUSH"};
+    case Funct::LoopWs:            return {Unit::Config,  "LOOP_WS"};
+    case Funct::LoopWsBounds:
+    case Funct::LoopWsAddrsAB:
+    case Funct::LoopWsAddrsDC:
+    case Funct::LoopWsStridesAB:
+    case Funct::LoopWsStridesDC:   return {Unit::Config,  "LOOP_WS_CONFIG"};
     default:                       return {Unit::Config,  "OTHER"};
     }
 }
@@ -111,7 +117,10 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
 
 /*
  * A command enters the RS queue of its unit, or Stalls when that queue is
- * full. FLUSH has no unit (no TLB is modeled) and retires at once.
+ * full. FLUSH (no TLB is modeled) and the LOOP_WS_CONFIG_* commands only
+ * change state and retire at once. LOOP_WS expands into generated
+ * commands that enter the RS as it has room; a later raw command waits
+ * (Stall) until all of them are in, so program order holds.
  */
 Accept GemminiDevice::accept(const RawCommand &command)
 {
@@ -122,30 +131,71 @@ Accept GemminiDevice::accept(const RawCommand &command)
     }
 
     const Queued q{command, decoded.funct};
-    if (q.funct == Funct::Flush) {
+    auto retire_now = [&] {
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
         trace_command(q, Stage::Retired);
         return Accept::Accepted;
+    };
+
+    switch (q.funct) {
+    case Funct::Flush:
+        return retire_now();
+    case Funct::LoopWsBounds:
+        loop_.bounds = isa::decode_loop_ws_bounds(command.rs1, command.rs2);
+        return retire_now();
+    case Funct::LoopWsAddrsAB:
+        loop_.a = command.rs1;
+        loop_.b = command.rs2;
+        return retire_now();
+    case Funct::LoopWsAddrsDC:
+        loop_.d = command.rs1;
+        loop_.c = command.rs2;
+        return retire_now();
+    case Funct::LoopWsStridesAB:
+        loop_.a_stride = command.rs1;
+        loop_.b_stride = command.rs2;
+        return retire_now();
+    case Funct::LoopWsStridesDC:
+        loop_.d_stride = command.rs1;
+        loop_.c_stride = command.rs2;
+        return retire_now();
+    case Funct::LoopWs:
+        trace_command(q, Stage::Accepted);
+        trace_command(q, Stage::Issued);
+        expand_loop_ws(q);
+        feed();
+        return Accept::Accepted;
+    default:
+        break;
     }
 
+    if (!generated_.empty() || !enqueue(q))
+        return Accept::Stall;
+    try_issue();
+    return Accept::Accepted;
+}
+
+/* Put @q into its RS queue if that queue has room. */
+bool GemminiDevice::enqueue(const Queued &q)
+{
     Entry e = make_entry(q);
     const auto used = std::count_if(rs_.begin(), rs_.end(),
                                     [&](const Entry &o) { return o.queue == e.queue; });
     if (uint32_t(used) >= capacity(e.queue))
-        return Accept::Stall;
+        return false;
 
     /* Later operand ranges see this CONFIG's strides (RTL: config regs). */
     if (q.funct == Funct::Config) {
-        switch (isa::decode_config_kind(command.rs1)) {
+        switch (isa::decode_config_kind(q.command.rs1)) {
         case ConfigKind::Execute: {
-            const auto f = isa::decode_config_ex(command.rs1, command.rs2);
+            const auto f = isa::decode_config_ex(q.command.rs1, q.command.rs2);
             alloc_a_stride_ = f.a_stride;
             alloc_c_stride_ = f.c_stride;
             break;
         }
         case ConfigKind::Load: {
-            const auto f = isa::decode_config_ld(command.rs1, command.rs2);
+            const auto f = isa::decode_config_ld(q.command.rs1, q.command.rs2);
             if (f.state_id <= 2)
                 alloc_block_stride_[f.state_id] = narrow_block_stride(f.block_stride, mem_);
             break;
@@ -158,8 +208,172 @@ Accept GemminiDevice::accept(const RawCommand &command)
     e.seq = next_seq_++;
     rs_.push_back(e);
     trace_command(q, Stage::Accepted);
+    return true;
+}
+
+/* Move generated LOOP_WS commands into the RS, in order, while it has room. */
+void GemminiDevice::feed()
+{
+    while (!generated_.empty() && enqueue(generated_.front()))
+        generated_.pop_front();
+    if (generated_.empty())
+        unstall();                         /* raw commands may follow now */
     try_issue();
-    return Accept::Accepted;
+}
+
+/* ---- LOOP_WS ------------------------------------------------------------------ */
+
+/*
+ * expand_loop_ws - the command stream RTL LoopMatmul generates for one
+ * LOOP_WS (LoopMatmul.scala: LdA, LdB, LdD, Execute, StC), C = A * B + D:
+ *
+ *   SPAD     two concurrent-loop halves; loop n uses half n % 2 unless
+ *            a_spad_id / b_spad_id select one. A tiles from the bottom of
+ *            the half, the K x J B tiles end at its top.
+ *   ACC      C (and D) tiles at c_start + (i * J + j) * DIM; c_start
+ *            alternates between the two ACC halves for loops with C.
+ *   order    all D loads (MVIN3), then execute in k, j, i order (i
+ *            fastest): the B and A tiles a step needs are loaded just
+ *            before it, PRELOAD (B only when i == 0, else keep weights),
+ *            COMPUTE (flip when i == 0, else stay); after the last k of a
+ *            C block, its MVOUT.
+ *
+ * The RTL generators run concurrently behind an arbiter; here they are
+ * serialized into one stream and the RS supplies the overlap. As in the
+ * RTL, each B load moves DIM rows even on the last K tile.
+ */
+void GemminiDevice::expand_loop_ws(const Queued &q)
+{
+    const auto f   = isa::decode_loop_ws(q.command.rs1, q.command.rs2);
+    const auto &b  = loop_.bounds;
+    const uint64_t loop_id = q.command.command_id;
+
+    if (f.a_transpose || f.b_transpose || f.is_resadd || f.activation > 1) {
+        raise_fault(loop_id, "LOOP_WS transpose/resadd/normalization not modeled yet");
+        trace_command(q, Stage::Retired, true);
+        return;
+    }
+
+    const uint64_t dim  = config_.dim;
+    const uint64_t I = b.i, J = b.j, K = b.k;
+    const uint64_t pad_i = b.pad_i, pad_j = b.pad_j, pad_k = b.pad_k;
+
+    const uint64_t half    = mem_.spad_rows() / 2;
+    const uint64_t slot    = loops_started_++ % 2;
+    const uint64_t a_start = f.a_spad_id == 0 ? slot * half : (f.a_spad_id - 1) * half;
+    const uint64_t b_end   = f.b_spad_id == 0 ? (slot + 1) * half : f.b_spad_id * half;
+    const uint64_t b_start = b_end - K * J * dim;
+    const uint64_t c_start = c_partition_;
+    if (loop_.c != 0)
+        c_partition_ = (c_partition_ + mem_.acc_rows() / 2) % mem_.acc_rows();
+
+    const uint64_t in_bytes  = config_.input_bits / 8;
+    const uint64_t acc_bytes = config_.accumulator_bits / 8;
+    const uint64_t blocks_in  = max_blocks(config_.input_bits);
+    const uint64_t blocks_acc = max_blocks(config_.accumulator_bits);
+
+    auto local = [](uint64_t row, bool acc, bool accumulate = false, bool full = false) {
+        return uint32_t(row) | uint32_t(acc) << 31 | uint32_t(accumulate) << 30 |
+               uint32_t(full) << 29;
+    };
+    constexpr uint32_t GARBAGE = 0xffffffffu;
+    auto T = [](uint32_t addr, uint64_t cols, uint64_t rows) {
+        return rows << 48 | cols << 32 | addr;
+    };
+    auto dram = [](uint64_t base, uint64_t offset) {
+        return base + (offset & 0xffffffffull);   /* LoopMatmul.castDramOffset */
+    };
+    auto emit = [&](Funct funct, uint64_t rs1, uint64_t rs2) {
+        RawCommand c;
+        c.command_id  = uint64_t{1} << 63 | next_internal_++;
+        c.hart_id     = q.command.hart_id;
+        c.instruction = uint32_t(funct) << 25 | 1u << 13 | 1u << 12 | 0x7b;
+        c.rs1         = rs1;
+        c.rs2         = rs2;
+        generated_.push_back({c, funct, loop_id});
+    };
+    auto rows_of = [&](uint64_t it, uint64_t max, uint64_t pad) {
+        return dim - (it == max - 1 ? pad : 0);
+    };
+
+    const std::size_t before = generated_.size();
+
+    /* LdD: j in blocks, i fastest. */
+    if (loop_.d != 0) {
+        const uint64_t step = std::min(J, f.low_d ? blocks_in : blocks_acc);
+        for (uint64_t j = 0; j < J; j += step)
+            for (uint64_t i = 0; i < I; ++i) {
+                const uint64_t n    = std::min(step, J - j);
+                const uint64_t cols = n * dim - (j + n >= J ? pad_j : 0);
+                emit(Funct::Mvin3,
+                     dram(loop_.d, (i * loop_.d_stride + j) * dim * (f.low_d ? in_bytes : acc_bytes)),
+                     T(local(c_start + (i * J + j) * dim, true), cols, rows_of(i, I, pad_i)));
+            }
+    }
+
+    const uint64_t a_step = std::min(K, blocks_in);
+    const uint64_t b_step = std::min(J, blocks_in);
+    const uint64_t c_step = f.full_c ? 1 : std::min(J, blocks_in);
+    std::vector<bool> a_loaded(I * K, false), b_loaded(K * J, false);
+
+    auto load_a = [&](uint64_t i, uint64_t k) {
+        const uint64_t kb = k - k % a_step;
+        if (loop_.a == 0 || a_loaded[i * K + kb])
+            return;
+        a_loaded[i * K + kb] = true;
+        const uint64_t n    = std::min(a_step, K - kb);
+        const uint64_t cols = n * dim - (kb + n >= K ? pad_k : 0);
+        emit(Funct::Mvin, dram(loop_.a, (i * loop_.a_stride + kb) * dim * in_bytes),
+             T(local(a_start + (i * K + kb) * dim, false), cols, rows_of(i, I, pad_i)));
+    };
+    auto load_b = [&](uint64_t k, uint64_t j) {
+        const uint64_t jb = j - j % b_step;
+        if (loop_.b == 0 || b_loaded[k * J + jb])
+            return;
+        b_loaded[k * J + jb] = true;
+        const uint64_t n    = std::min(b_step, J - jb);
+        const uint64_t cols = n * dim - (jb + n >= J ? pad_j : 0);
+        emit(Funct::Mvin2, dram(loop_.b, (k * loop_.b_stride + jb) * dim * in_bytes),
+             T(local(b_start + (k * J + jb) * dim, false), cols, dim));
+    };
+    auto store_c = [&](uint64_t i, uint64_t jb) {
+        const uint64_t n    = std::min(c_step, J - jb);
+        const uint64_t cols = n * dim - (jb + n >= J ? pad_j : 0);
+        emit(Funct::Mvout,
+             dram(loop_.c, (i * loop_.c_stride + jb) * dim * (f.full_c ? acc_bytes : in_bytes)),
+             T(local(c_start + (i * J + jb) * dim, true, false, f.full_c), cols, rows_of(i, I, pad_i)));
+    };
+
+    for (uint64_t k = 0; k < K; ++k)
+        for (uint64_t j = 0; j < J; ++j)
+            for (uint64_t i = 0; i < I; ++i) {
+                if (i == 0)
+                    load_b(k, j);
+                load_a(i, k);
+
+                const uint64_t a_cols = rows_of(k, K, pad_k);
+                const uint64_t a_rows = rows_of(i, I, pad_i);
+                const uint64_t b_cols = rows_of(j, J, pad_j);
+                const uint64_t b_rows = rows_of(k, K, pad_k);
+                const uint32_t b_addr = i == 0 ? local(b_start + (k * J + j) * dim, false)
+                                               : GARBAGE;
+                emit(Funct::Preload, T(b_addr, b_cols, b_rows),
+                     T(local(c_start + (i * J + j) * dim, true, f.ex_accumulate || k != 0),
+                       b_cols, a_rows));
+                emit(i == 0 ? Funct::ComputePreloaded : Funct::ComputeAccumulate,
+                     T(local(a_start + (i * K + k) * dim, false), a_cols, a_rows),
+                     T(GARBAGE, dim, dim));
+
+                const bool block_done = (j + 1) % c_step == 0 || j == J - 1;
+                if (k == K - 1 && loop_.c != 0 && block_done)
+                    store_c(i, j - j % c_step);
+            }
+
+    const uint64_t count = generated_.size() - before;
+    if (count == 0)
+        trace_command(q, Stage::Retired);
+    else
+        loops_[loop_id] = {q, count};
 }
 
 /* Earliest Start/Finish of any unit; units waiting on DMA have none. */
@@ -285,10 +499,13 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
         e.opa_is_dst = true;
         break;
     }
-    case Funct::Mvout:
+    case Funct::Mvout: {
+        const auto     m      = operand(c.rs2);
+        const uint64_t blocks = blocks_for(m.cols, config_.dim);
         e.queue = Queue::Store;
-        e.opa   = range(c.rs2, operand(c.rs2).rows);
+        e.opa   = range(c.rs2, (blocks ? blocks - 1 : 0) * config_.dim + m.rows);
         break;
+    }
     case Funct::Preload:
         e.opa        = range(c.rs2, uint64_t(operand(c.rs2).rows) * alloc_c_stride_);
         e.opb        = range(c.rs1, operand(c.rs1).rows);
@@ -387,8 +604,17 @@ void GemminiDevice::complete(uint64_t seq)
     if (it == rs_.end())
         throw std::logic_error("GemminiDevice: unknown RS entry");
     trace_command(it->q, Stage::Retired, it->faulted);
+    const uint64_t parent = it->q.parent;
     rs_.erase(it);
     unstall();
+
+    if (parent) {
+        const auto loop = loops_.find(parent);
+        if (--loop->second.left == 0) {
+            trace_command(loop->second.q, Stage::Retired);
+            loops_.erase(loop);
+        }
+    }
 }
 
 /* ---- command lifecycle ----------------------------------------------------- */
@@ -402,7 +628,7 @@ void GemminiDevice::schedule_finish(uint64_t cycles)
 void GemminiDevice::fault(const char *reason)
 {
     cur().faulted = true;
-    raise_fault(front().command.command_id, reason);
+    raise_fault(front().parent ? front().parent : front().command.command_id, reason);
 }
 
 /* Fault while starting a command: it retires at once with no effect. */
@@ -451,7 +677,7 @@ void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted) co
 {
     const TraceId id = trace_id(q.funct);
     trace(CommandEvent{0, q.command.command_id, q.command.hart_id, id.name,
-                       id.unit, stage, faulted});
+                       id.unit, stage, faulted, q.parent});
 }
 
 /*
@@ -491,7 +717,7 @@ void GemminiDevice::finish_unit(Unit &unit)
         }
         complete(seq);
     }
-    try_issue();
+    feed();
 }
 
 /* ---- helpers ------------------------------------------------------------------ */
@@ -634,7 +860,9 @@ void GemminiDevice::apply_mvin()
 }
 
 /*
- * MVOUT rs1 = DRAM address, rs2 = T(local, cols, rows); one block (cols <= DIM).
+ * MVOUT rs1 = DRAM address, rs2 = T(local, cols, rows). cols may span
+ * several DIM-wide blocks; block b of row r is local row
+ * local + b * DIM + r (the RTL default store block stride).
  * From ACC: read_full writes accumulator-width values; otherwise each value
  * is scaled (1.0 only), passed through the activation and clipped to the
  * input width, as the store path does. Done only when every write is acked.
@@ -647,15 +875,19 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
         return reject("MVOUT before CONFIG_ST");
     if (src.address.garbage)
         return reject("MVOUT from a garbage address");
-    if (src.cols > config_.dim)
-        return reject("multi-block MVOUT not modeled yet");
 
     const bool     from_acc  = src.address.is_acc;
     const bool     full      = from_acc && src.address.read_full;
     const uint64_t available = from_acc ? mem_.acc_rows() : mem_.spad_rows();
 
-    if (!fits(src, 1, available))
+    const uint32_t dim       = config_.dim;
+    const uint32_t blocks    = blocks_for(src.cols, dim);
+    const uint32_t elem_bits = full ? config_.accumulator_bits : config_.input_bits;
+    if (src.rows == 0 || src.rows > dim || src.cols == 0 ||
+        src.address.row + uint64_t(blocks - 1) * dim + src.rows > available)
         return reject("MVOUT shape or range outside local memory");
+    if (blocks > max_blocks(elem_bits))
+        return reject("MVOUT wider than the DMA block limit");
     if (from_acc && !full && store_.activation > 1)
         return reject("MVOUT activation other than none/ReLU not modeled");
 
@@ -665,25 +897,27 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
     float scale;
     std::memcpy(&scale, &scale_bits, sizeof scale);
 
-    const uint32_t elem_bits = full ? config_.accumulator_bits : config_.input_bits;
-    std::vector<int64_t> values(config_.dim);
+    std::vector<int64_t> block(dim), values(std::size_t(blocks) * dim);
 
     cur().rows.assign(src.rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits), 0));
     for (uint32_t r = 0; r < src.rows; ++r) {
-        const uint64_t row = src.address.row + r;
+        for (uint32_t b = 0; b < blocks; ++b) {
+            const uint64_t row = src.address.row + uint64_t(b) * dim + r;
 
-        if (!from_acc) {
-            mem_.read_spad(row, values.data());
-        } else {
-            mem_.read_acc(row, values.data());
-            if (!full)
-                for (auto &v : values) {
-                    if (scale_bits != FP32_ONE)
-                        v = int64_t(std::nearbyint(float(v) * scale));
-                    if (store_.activation == 1)
-                        v = std::max<int64_t>(v, 0);
-                    v = saturate_signed(v, config_.input_bits);
-                }
+            if (!from_acc) {
+                mem_.read_spad(row, block.data());
+            } else {
+                mem_.read_acc(row, block.data());
+                if (!full)
+                    for (auto &v : block) {
+                        if (scale_bits != FP32_ONE)
+                            v = int64_t(std::nearbyint(float(v) * scale));
+                        if (store_.activation == 1)
+                            v = std::max<int64_t>(v, 0);
+                        v = saturate_signed(v, config_.input_bits);
+                    }
+            }
+            std::copy(block.begin(), block.end(), values.begin() + std::size_t(b) * dim);
         }
         pack_elements(cur().rows[r].data(), values.data(), src.cols, elem_bits);
     }

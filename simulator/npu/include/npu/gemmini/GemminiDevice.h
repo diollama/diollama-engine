@@ -9,6 +9,7 @@
  *   PRELOAD, COMPUTE_PRELOADED,         weight-stationary matrix multiply
  *   COMPUTE_ACCUMULATE                  into the accumulator
  *   FLUSH                               no effect (no TLB is modeled)
+ *   LOOP_WS + its 5 CONFIG commands     expanded like RTL LoopMatmul
  *
  * Anything else, or a supported command in a configuration this model
  * does not reproduce yet, raises a ModelFault and is dropped. The model
@@ -81,7 +82,10 @@ private:
     std::optional<Tick> next_event() const override;
     void                process_event() override;
     void                memory_responded() override;
-    bool                work_pending() const override { return !rs_.empty(); }
+    bool work_pending() const override
+    {
+        return !rs_.empty() || !generated_.empty() || !loops_.empty();
+    }
 
     /* ---- architectural state set by CONFIG ---------------------------- */
     struct LoadState                       /* one per MVIN, MVIN2, MVIN3   */
@@ -146,6 +150,22 @@ private:
     {
         RawCommand command;
         isa::Funct funct;
+        uint64_t   parent = 0;             /* LOOP_WS that generated it    */
+    };
+
+    /* LOOP_WS_CONFIG_* registers (RTL LoopMatmul loop_being_configured). */
+    struct LoopConfig
+    {
+        isa::LoopWsBounds bounds;
+        uint64_t a = 0, b = 0, d = 0, c = 0;              /* DRAM bases    */
+        uint64_t a_stride = 0, b_stride = 0;               /* elements      */
+        uint64_t d_stride = 0, c_stride = 0;
+    };
+
+    struct RunningLoop
+    {
+        Queued   q;
+        uint64_t left = 0;                 /* generated, not completed     */
     };
 
     /* ---- reservation station -------------------------------------------- */
@@ -188,6 +208,9 @@ private:
     };
 
     /* ---- execution ------------------------------------------------------ */
+    bool  enqueue(const Queued &q);
+    void  feed();
+    void  expand_loop_ws(const Queued &q);
     Entry make_entry(const Queued &q);
     bool  conflicts(const Entry &newer, const Entry &older) const;
     void  try_issue();
@@ -236,6 +259,13 @@ private:
     Unit                   *active_ = nullptr;
     uint64_t                next_seq_ = 1;
     std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE  */
+
+    LoopConfig                                loop_;
+    std::deque<Queued>                        generated_;   /* not yet in RS */
+    std::unordered_map<uint64_t, RunningLoop> loops_;       /* by LOOP_WS id */
+    uint64_t                                  loops_started_ = 0;
+    uint64_t                                  c_partition_   = 0;
+    uint64_t                                  next_internal_ = 1;
 
     /* CONFIG values as seen at allocation, for operand ranges (the RTL
      * reads its config registers the same way). */
