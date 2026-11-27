@@ -15,20 +15,34 @@ GEMMINI_INCLUDE ?= $(DYN)/reference/RISC-V-DynDNN-gemmini-include
 BAREMETAL ?= 0
 OUT ?= build
 
-TESTS ?= mvin_mvout mvin_mvout_stride mvin_mvout_block_stride \
-         mvin_mvout_zeros mvin_mvout_acc mvin_mvout_acc_full matmul_ws \
-         tiled_matmul_ws tiled_matmul_ws_full_C tiled_matmul_ws_low_D \
-         tiled_matmul_ws_At tiled_matmul_ws_Bt \
-         conv conv_rect gemmini_counter
+# Every bareMetalC test that is valid for the AISA target config
+# (GemminiCustomConfigs.customConfig = baselineInferenceConfig), i.e. all of
+# them except EXCLUDED below.
+ALL_TESTS := $(notdir $(basename $(wildcard $(GEMMINI_TESTS)/bareMetalC/*.c)))
 
-# Not listed: bareMetalC/conv_stride.c passes WEIGHT_STRIDE (32) for a
-# weights_mat declared with OUT_STRIDE (20) columns, and its init_random
-# writes one element past each buffer, so it fails on RTL semantics too.
-#
-# gemmini_counter is timing-sensitive: it expects its MVINs still sending
-# when the snapshot is taken. In this model the loads finish while the core
-# waits on the full store queue, so it reads 128 three times and exits 1;
-# the rd values themselves are correct.
+# The target config has has_training_convs = false: LoopConv masks the
+# transposed-layout, input-dilation and rot180 bits, so these tests compute
+# an ordinary convolution and cannot match their own references, on RTL too.
+EXCLUDED := conv_trans_input_3120 conv_trans_input_3120_with_kernel_dilation \
+            conv_trans_output_1203 conv_trans_weight_0132 \
+            conv_trans_weight_1203 conv_with_input_dilation \
+            conv_with_input_dilation_and_neg_padding \
+            conv_with_input_dilation_and_rot180 conv_with_rot180
+
+# No normalization unit (has_normalizations = false): AccumulatorScale
+# passes IGELU/LAYERNORM/SOFTMAX through, and gemmini_params.h lacks the
+# FULL_BIAS_WIDTH these tests need, so their bodies compile to nothing.
+EXCLUDED += tiled_matmul_ws_igelu tiled_matmul_ws_layernorm \
+            tiled_matmul_ws_softmax
+
+# Upstream test bugs. conv_stride.c passes WEIGHT_STRIDE (32) for a
+# weights_mat declared with OUT_STRIDE (20) columns and its init_random
+# writes one element past each buffer. transpose_scale.c calls
+# gemmini_extended_config_ex with 8 arguments; the macro takes 6 in both
+# this header set and the upstream include/gemmini.h, so it does not build.
+EXCLUDED += conv_stride transpose_scale
+
+TESTS ?= $(filter-out $(EXCLUDED),$(ALL_TESTS))
 
 CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
           -DPREALLOCATE=1 -DMULTITHREAD=1 -DPRINT_TILE=0 \
