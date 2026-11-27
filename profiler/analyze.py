@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""SoC breakdown of one SoCmulator gem5 run.
+
+    analyze.py <gem5 outdir> [--trace trace.json] [--stats stats.txt] [--json]
+
+Reads the Chrome/Perfetto trace written with --trace and gem5's stats.txt
+and reports, over the simulated time:
+
+  time       how much the core ran alone, the NPU ran alone, both overlapped,
+             or neither (core parked while the NPU idles)
+  units      per NPU controller (LOAD / EXECUTE / STORE / CONFIG): commands,
+             busy time (union of command slices, Issued -> Retired),
+             utilization over the whole run and over the NPU's active span
+             (first LOAD/EXECUTE/STORE or DMA start to last end; CONFIG
+             commands at program start would stretch it), mean RS queue wait
+  dma        requests, bytes, achieved bandwidth, request latency
+  waits      core time parked per reason (FENCE_WAIT, RS_FULL, RD_WAIT)
+
+Only the Python standard library is used.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HART_TID_BASE = 16
+UNIT_TRACKS = ("LOAD", "EXECUTE", "STORE", "CONFIG")
+LOOP_NAMES = ("LOOP_WS",)  # spans its generated commands; not unit work
+
+
+def union(intervals):
+    """Merge [start, end) intervals into a sorted, disjoint list."""
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def length(intervals):
+    return sum(end - start for start, end in intervals)
+
+
+def intersect(a, b):
+    """Intersection of two disjoint sorted interval lists."""
+    out, i, j = [], 0, 0
+    while i < len(a) and j < len(b):
+        start, end = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        if start < end:
+            out.append([start, end])
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def percentile(values, p):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(p / 100 * len(ordered)))]
+
+
+def load_trace(path):
+    events = json.loads(Path(path).read_text())
+    track = {}
+    for e in events:
+        if e.get("ph") == "M" and e.get("name") == "thread_name":
+            track[e["tid"]] = e["args"]["name"]
+
+    units = {name: [] for name in UNIT_TRACKS}
+    loops, waits, dma_open, dma = [], [], {}, []
+    for e in events:
+        ph = e.get("ph")
+        if ph == "X":
+            span = (e["ts"], e["ts"] + e["dur"])
+            if e["tid"] >= HART_TID_BASE:
+                waits.append((e["tid"] - HART_TID_BASE, e["name"], span))
+            elif e["name"] in LOOP_NAMES:
+                loops.append(span)
+            elif track.get(e["tid"]) in units:
+                units[track[e["tid"]]].append((span, e.get("args", {})))
+        elif ph == "b":
+            dma_open[e["id"]] = e
+        elif ph == "e" and e["id"] in dma_open:
+            begin = dma_open.pop(e["id"])
+            dma.append((begin["name"], begin["ts"], e["ts"], begin["args"]["bytes"]))
+    return units, loops, waits, dma
+
+
+def load_stats(path):
+    stats = {}
+    for line in Path(path).read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and not line.startswith("-"):
+            try:
+                stats[parts[0]] = float(parts[1])
+            except ValueError:
+                pass
+    return stats
+
+
+def analyze(trace_path, stats_path):
+    units, loops, waits, dma = load_trace(trace_path)
+    stats = load_stats(stats_path)
+    freq = stats.get("simFreq", 0.0)                 # ticks per second
+    sim_us = stats.get("simTicks", 0.0) / freq * 1e6 if freq else 0.0
+    window = [[0.0, sim_us]]
+
+    every = [span for name, slices in units.items() if name != "CONFIG"
+             for span, _ in slices]
+    every += [(start, end) for _, start, end, _ in dma]
+    active = (max(e for _, e in every) - min(s for s, _ in every)) if every else 0.0
+
+    unit_report = {}
+    npu_spans = []
+    for name, slices in units.items():
+        spans = [span for span, _ in slices]
+        npu_spans += spans
+        busy = length(union(spans))
+        queue = [a.get("queue_wait_us", 0.0) for _, a in slices]
+        unit_report[name] = {
+            "commands": len(slices),
+            "busy_us": busy,
+            "utilization": busy / sim_us if sim_us else 0.0,
+            "utilization_active": busy / active if active else 0.0,
+            "mean_queue_wait_us": sum(queue) / len(queue) if queue else 0.0,
+        }
+    npu_spans += [(start, end) for _, start, end, _ in dma]
+    npu_busy = intersect(union(npu_spans), window)
+
+    parked = intersect(union([span for _, _, span in waits]), window)
+    core_running = intersect(window, complement(parked, sim_us))
+    both = length(intersect(core_running, npu_busy))
+    npu_only = length(intersect(parked, npu_busy))
+    time = {
+        "sim_us": sim_us,
+        "npu_active_span_us": active,
+        "core_only_us": length(core_running) - both,
+        "npu_only_us": npu_only,
+        "overlap_us": both,
+        "neither_us": length(parked) - npu_only,
+    }
+
+    wait_report = {}
+    for _, kind, (start, end) in waits:
+        entry = wait_report.setdefault(kind, {"count": 0, "us": 0.0})
+        entry["count"] += 1
+        entry["us"] += end - start
+
+    dma_report = {}
+    for op in ("DMA_READ", "DMA_WRITE"):
+        reqs = [(s, e, b) for name, s, e, b in dma if name == op]
+        total = sum(b for _, _, b in reqs)
+        lat = [e - s for s, e, _ in reqs]
+        active = length(union([(s, e) for s, e, _ in reqs]))
+        dma_report[op] = {
+            "requests": len(reqs),
+            "bytes": total,
+            "bandwidth_gbps_over_sim": total / sim_us / 1e3 if sim_us else 0.0,
+            "bandwidth_gbps_while_active": total / active / 1e3 if active else 0.0,
+            "mean_latency_ns": 1e3 * sum(lat) / len(lat) if lat else 0.0,
+            "p95_latency_ns": 1e3 * percentile(lat, 95),
+        }
+
+    core = {
+        "cycles": stats.get("system.cpu.numCycles", 0.0),
+        "ipc": stats.get("system.cpu.ipc", 0.0),
+        "gemmini_commands": stats.get("system.gemmini.commands", 0.0),
+        "loops": len(loops),
+        "model_faults": stats.get("system.gemmini.modelFaults", 0.0),
+    }
+    return {"core": core, "time": time, "units": unit_report,
+            "dma": dma_report, "waits": wait_report}
+
+
+def complement(intervals, end):
+    """[0, end) minus a disjoint sorted interval list."""
+    out, cursor = [], 0.0
+    for s, e in intervals:
+        if s > cursor:
+            out.append([cursor, s])
+        cursor = max(cursor, e)
+    if cursor < end:
+        out.append([cursor, end])
+    return out
+
+
+def markdown(r):
+    t, c = r["time"], r["core"]
+    pct = lambda us: 100 * us / t["sim_us"] if t["sim_us"] else 0.0
+    lines = [
+        "# SoCmulator breakdown",
+        "",
+        f"sim {t['sim_us']:.3f} us, core {c['cycles']:.0f} cycles "
+        f"(IPC {c['ipc']:.3f}), {c['gemmini_commands']:.0f} RoCC commands, "
+        f"{c['loops']} LOOP_WS, {c['model_faults']:.0f} model faults; "
+        f"NPU active span {t['npu_active_span_us']:.3f} us",
+        "",
+        "## Time",
+        "",
+        "| | us | % of sim |",
+        "|---|---:|---:|",
+    ]
+    for key, label in (("core_only_us", "core only"), ("overlap_us", "core + NPU"),
+                       ("npu_only_us", "NPU only (core parked)"),
+                       ("neither_us", "neither (core parked, NPU idle)")):
+        lines.append(f"| {label} | {t[key]:.3f} | {pct(t[key]):.1f} |")
+
+    lines += ["", "## NPU units", "",
+              "| unit | commands | busy us | util (run) | util (NPU span) | mean queue wait us |",
+              "|---|---:|---:|---:|---:|---:|"]
+    for name, u in r["units"].items():
+        lines.append(f"| {name} | {u['commands']} | {u['busy_us']:.3f} | "
+                     f"{100 * u['utilization']:.1f}% | {100 * u['utilization_active']:.1f}% | "
+                     f"{u['mean_queue_wait_us']:.3f} |")
+
+    lines += ["", "## DMA", "",
+              "| | requests | bytes | GB/s over sim | GB/s while active | "
+              "mean latency ns | p95 latency ns |",
+              "|---|---:|---:|---:|---:|---:|---:|"]
+    for op, d in r["dma"].items():
+        lines.append(f"| {op} | {d['requests']} | {d['bytes']} | "
+                     f"{d['bandwidth_gbps_over_sim']:.3f} | "
+                     f"{d['bandwidth_gbps_while_active']:.3f} | "
+                     f"{d['mean_latency_ns']:.1f} | {d['p95_latency_ns']:.1f} |")
+
+    lines += ["", "## Core waits", "", "| reason | count | us | % of sim |",
+              "|---|---:|---:|---:|"]
+    for kind, w in sorted(r["waits"].items()):
+        lines.append(f"| {kind} | {w['count']} | {w['us']:.3f} | {pct(w['us']):.1f} |")
+    if not r["waits"]:
+        lines.append("| (none) | 0 | 0 | 0 |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("outdir", type=Path)
+    p.add_argument("--trace", default="trace.json")
+    p.add_argument("--stats", default="stats.txt")
+    p.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
+    args = p.parse_args(argv)
+
+    report = analyze(args.outdir / args.trace, args.outdir / args.stats)
+    print(json.dumps(report, indent=2) if args.json else markdown(report), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
