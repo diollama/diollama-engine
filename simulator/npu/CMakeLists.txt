@@ -4,6 +4,7 @@ project(socmulator_npu LANGUAGES CXX)
 # ISA-driven NPU model. No third-party dependencies and no forced C++ ABI,
 # so it can be linked into gem5 or built standalone.
 add_library(socmulator_npu STATIC
+    src/ChromeTrace.cc
     src/Device.cc
     src/LocalMemory.cc
     src/MemoryPort.cc

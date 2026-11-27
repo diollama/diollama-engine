@@ -136,6 +136,7 @@ private:
     /* ---- execution ------------------------------------------------------ */
     void start_front();
     void finish_front();
+    void trace_command(const Queued &q, Stage stage) const;
     void schedule_finish(uint64_t cycles);
     void fault(const char *reason);
     void reject(const char *reason);

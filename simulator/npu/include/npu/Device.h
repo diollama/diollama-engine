@@ -40,6 +40,7 @@
 
 #include "npu/MemoryPort.h"
 #include "npu/Time.h"
+#include "npu/Trace.h"
 #include "npu/isa/Command.h"
 
 namespace socmulator::npu
@@ -120,6 +121,9 @@ public:
     Tick        now() const noexcept { return now_; }
     MemoryPort &memory_port() noexcept { return memory_; }
 
+    /* Report events to @sink from now on; nullptr turns tracing off. */
+    void set_trace(TraceSink *sink) noexcept { trace_ = sink; }
+
 protected:
     Device(DeviceHost &host, Clock clock, std::size_t memory_capacity);
 
@@ -156,6 +160,22 @@ protected:
 
     const Clock &clock() const noexcept { return clock_; }
 
+    /* Report @event at now() to the trace sink, if any. */
+    void trace(CommandEvent event) const
+    {
+        if (trace_) {
+            event.tick = now_;
+            trace_->command(event);
+        }
+    }
+    void trace(MemoryEvent event) const
+    {
+        if (trace_) {
+            event.tick = now_;
+            trace_->memory(event);
+        }
+    }
+
 private:
     void advance(Tick target);
     void notify_host();
@@ -166,6 +186,7 @@ private:
     Tick                now_      = 0;     /* tick of the last entry point   */
     std::optional<Tick> wakeup_;           /* last wakeup sent to the host   */
     bool                stalled_  = false; /* a Stall is waiting for unstall */
+    TraceSink          *trace_    = nullptr;
 };
 
 } /* namespace socmulator::npu */

@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -29,6 +30,7 @@
 #include "arch/riscv/rocc.hh"
 #include "base/statistics.hh"
 #include "dev/dma_device.hh"
+#include "npu/ChromeTrace.h"
 #include "npu/Device.h"
 #include "npu/gemmini/GemminiDevice.h"
 #include "params/GemminiRocc.hh"
@@ -79,7 +81,10 @@ class GemminiRocc : public ClockedObject,
     bool stalled = false;
     uint64_t nextCommandId = 1;
     std::unordered_map<uint32_t, ThreadContext *> harts;
-    std::vector<ThreadContext *> fenced;
+    std::vector<std::pair<ThreadContext *, Tick>> fenced;   /* hart, since */
+
+    std::ofstream traceFile;
+    std::unique_ptr<socmulator::npu::ChromeTraceWriter> tracer;
 
     std::set<Tick> wakeTicks;
     EventFunctionWrapper wakeEvent;
@@ -94,6 +99,7 @@ class GemminiRocc : public ClockedObject,
         statistics::Scalar dmaReadBytes;
         statistics::Scalar dmaWriteBytes;
         statistics::Scalar modelFaults;
+        statistics::Scalar fenceWaitTicks;
     } stats;
 };
 

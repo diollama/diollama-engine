@@ -20,6 +20,9 @@ class GemminiRocc(ClockedObject):
     preload_cycles_per_row = Param.Unsigned(1, "PRELOAD cycles per row")
     compute_fixed_cycles = Param.Unsigned(4, "COMPUTE fill/drain cycles")
     compute_cycles_per_row = Param.Unsigned(1, "COMPUTE cycles per A row")
+    trace_file = Param.String(
+        "", "Chrome/Perfetto trace JSON in the output dir ('' = off)"
+    )
     stop_on_fault = Param.Bool(
         True, "End the simulation on a model fault (run is invalid)"
     )

@@ -31,6 +31,29 @@ namespace
 constexpr uint32_t FP32_ONE     = 0x3f800000u;   /* 1.0f: the only scale modeled */
 constexpr uint32_t SCALE_KEEP   = 0xffffffffu;   /* CONFIG_ST: keep previous scale */
 
+/* Trace identity of a command: the unit that runs it and its mnemonic. */
+struct TraceId
+{
+    Unit        unit;
+    const char *name;
+};
+
+TraceId trace_id(Funct funct)
+{
+    switch (funct) {
+    case Funct::Mvin:              return {Unit::Load,    "MVIN"};
+    case Funct::Mvin2:             return {Unit::Load,    "MVIN2"};
+    case Funct::Mvin3:             return {Unit::Load,    "MVIN3"};
+    case Funct::Mvout:             return {Unit::Store,   "MVOUT"};
+    case Funct::Preload:           return {Unit::Execute, "PRELOAD"};
+    case Funct::ComputePreloaded:  return {Unit::Execute, "COMPUTE_PRELOADED"};
+    case Funct::ComputeAccumulate: return {Unit::Execute, "COMPUTE_ACCUMULATED"};
+    case Funct::Config:            return {Unit::Config,  "CONFIG"};
+    case Funct::Flush:             return {Unit::Config,  "FLUSH"};
+    default:                       return {Unit::Config,  "OTHER"};
+    }
+}
+
 /* Chisel log2Up: bits needed to index @n entries (at least 1). */
 uint32_t log2_up(uint64_t n)
 {
@@ -88,6 +111,7 @@ Accept GemminiDevice::accept(const RawCommand &command)
     }
 
     queue_.push_back({command, decoded.funct});
+    trace_command(queue_.back(), Stage::Accepted);
     if (phase_ == Phase::Idle) {
         phase_ = Phase::Start;
         event_ = edge_after_cycles(0);
@@ -121,6 +145,8 @@ void GemminiDevice::memory_responded()
         const Chunk chunk = it->second;
         current_.in_flight.erase(it);
         --current_.remaining;
+        trace(MemoryEvent{0, response->id, queue_.front().command.command_id,
+                          current_.op, chunk.address, chunk.size, true});
 
         if (response->status != MemoryStatus::Ok) {
             if (!current_.faulted)
@@ -166,6 +192,7 @@ void GemminiDevice::start_front()
 {
     current_ = Current{};
     const Queued &q = queue_.front();
+    trace_command(q, Stage::Issued);
 
     switch (q.funct) {
     case Funct::Mvin:  start_mvin(q.command, load_[0]); return;
@@ -198,6 +225,13 @@ void GemminiDevice::start_front()
     }
 }
 
+void GemminiDevice::trace_command(const Queued &q, Stage stage) const
+{
+    const TraceId id = trace_id(q.funct);
+    trace(CommandEvent{0, q.command.command_id, q.command.hart_id, id.name,
+                       id.unit, stage, stage == Stage::Retired && current_.faulted});
+}
+
 void GemminiDevice::finish_front()
 {
     const Queued q = queue_.front();
@@ -212,6 +246,7 @@ void GemminiDevice::finish_front()
         }
     }
 
+    trace_command(q, Stage::Retired);
     queue_.pop_front();
     unstall();
 
@@ -288,6 +323,7 @@ void GemminiDevice::submit_chunks()
         if (!id)
             return;                            /* port full: resume on a response */
         current_.in_flight.emplace(*id, c);
+        trace(MemoryEvent{0, *id, request.command_id, current_.op, c.address, c.size, false});
         current_.to_submit.pop_front();
     }
 }

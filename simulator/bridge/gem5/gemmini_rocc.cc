@@ -3,10 +3,13 @@
 #include <algorithm>
 
 #include "base/logging.hh"
+#include "base/output.hh"
 #include "base/trace.hh"
 #include "cpu/thread_context.hh"
 #include "debug/GemminiRocc.hh"
 #include "mem/page_table.hh"
+#include "sim/core.hh"
+#include "sim/cur_tick.hh"
 #include "sim/process.hh"
 #include "sim/sim_exit.hh"
 #include "sim/system.hh"
@@ -90,6 +93,16 @@ GemminiRocc::init()
 {
     ClockedObject::init();
     fatal_if(!dmaPort.isConnected(), "%s: dma port not connected", name());
+
+    /* Tick frequency is fixed by now, so ticks -> us is known. */
+    if (!params().trace_file.empty()) {
+        traceFile.open(simout.resolve(params().trace_file));
+        fatal_if(!traceFile, "%s: cannot open trace file", name());
+        tracer = std::make_unique<npu::ChromeTraceWriter>(
+            traceFile, double(sim_clock::as_int::us));
+        device.set_trace(tracer.get());
+        registerExitCallback([this] { tracer->finish(); });
+    }
 }
 
 /* ---- RoCC side ---------------------------------------------------------- */
@@ -126,7 +139,7 @@ void
 GemminiRocc::suspendUntilIdle(ThreadContext *tc)
 {
     ++stats.fences;
-    fenced.push_back(tc);
+    fenced.emplace_back(tc, curTick());
     tc->quiesce();
 }
 
@@ -149,8 +162,12 @@ GemminiRocc::wakeIdleHarts()
 {
     if (fenced.empty() || busy())
         return;
-    for (ThreadContext *tc : fenced)
+    for (auto [tc, since] : fenced) {
+        stats.fenceWaitTicks += curTick() - since;
+        if (tracer)
+            tracer->hart_wait(tc->contextId(), "FENCE_WAIT", since, curTick());
         tc->activate();
+    }
     fenced.clear();
 }
 
@@ -283,7 +300,9 @@ GemminiRocc::GemminiRoccStats::GemminiRoccStats(statistics::Group *parent)
       ADD_STAT(dmaWriteBytes, statistics::units::Byte::get(),
                "Bytes written by accelerator DMA"),
       ADD_STAT(modelFaults, statistics::units::Count::get(),
-               "Commands the model could not simulate faithfully")
+               "Commands the model could not simulate faithfully"),
+      ADD_STAT(fenceWaitTicks, statistics::units::Tick::get(),
+               "Ticks cores spent in a fence waiting for the accelerator")
 {
 }
 

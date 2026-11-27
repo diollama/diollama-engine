@@ -5,12 +5,15 @@
  * data moves through real DRAM bytes, and every matrix result is compared
  * with an independent triple-loop integer oracle written here.
  */
+#include "npu/ChromeTrace.h"
 #include "npu/StandaloneHost.h"
 #include "npu/gemmini/GemminiDevice.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -579,6 +582,88 @@ static void compute_adds_partial_bias()
     CHECK(bad.host.faults[0].reason == std::string("COMPUTE bias D must be a SPAD tile"));
 }
 
+/* Records every trace event; replays them into another sink. */
+struct Recorder final : TraceSink
+{
+    std::vector<CommandEvent> commands;
+    std::vector<MemoryEvent>  memory_events;
+
+    void command(const CommandEvent &e) override { commands.push_back(e); }
+    void memory(const MemoryEvent &e) override { memory_events.push_back(e); }
+};
+
+static std::size_t count(const std::string &text, const std::string &what)
+{
+    std::size_t n = 0;
+    for (auto at = text.find(what); at != std::string::npos; at = text.find(what, at + 1))
+        ++n;
+    return n;
+}
+
+/*
+ * Every command goes Accepted -> Issued -> Retired in tick order on the
+ * right unit; every DMA request is issued once and handled once, and the
+ * bytes add up. The Chrome writer turns them into one slice per command
+ * and one async pair per request.
+ */
+static void trace_lifecycle_and_dma()
+{
+    Rig      rig;
+    Recorder rec;
+    rig.device.set_trace(&rec);
+
+    const Matrix a = random_matrix(16, 16, 31, -128, 127);
+    store(rig.host, 0x1000, 16, a, 1);
+    rig.config_ld(0, 16);
+    rig.config_st(16);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    rig.mvout(0x2000, spad(0), 16, 16);
+    rig.run_clean();
+
+    const uint64_t n_commands = rig.next_id - 1;
+    CHECK(rec.commands.size() == 3 * n_commands);
+    for (uint64_t id = 1; id <= n_commands; ++id) {
+        std::vector<CommandEvent> life;
+        for (const auto &e : rec.commands)
+            if (e.command_id == id)
+                life.push_back(e);
+        CHECK(life.size() == 3);
+        CHECK(life[0].stage == Stage::Accepted && life[1].stage == Stage::Issued &&
+              life[2].stage == Stage::Retired);
+        CHECK(life[0].tick <= life[1].tick && life[1].tick <= life[2].tick);
+        CHECK(!life[2].faulted);
+        CHECK(life[0].unit == (id == 3 ? Unit::Load : id == 4 ? Unit::Store : Unit::Config));
+    }
+
+    std::map<uint64_t, Tick> issued;
+    uint64_t read_bytes = 0, write_bytes = 0, handled = 0;
+    for (const auto &m : rec.memory_events) {
+        if (!m.done) {
+            CHECK(issued.emplace(m.request_id, m.tick).second);
+            continue;
+        }
+        CHECK(issued.count(m.request_id) == 1 && issued[m.request_id] <= m.tick);
+        (m.op == MemoryOp::Read ? read_bytes : write_bytes) += m.size;
+        ++handled;
+    }
+    CHECK(handled == issued.size());
+    CHECK(read_bytes == 256 && write_bytes == 256);
+
+    std::ostringstream json;
+    {
+        ChromeTraceWriter writer(json, 1000.0);
+        for (const auto &e : rec.commands)
+            writer.command(e);
+        for (const auto &m : rec.memory_events)
+            writer.memory(m);
+    }
+    const std::string text = json.str();
+    CHECK(text.front() == '[' && text.substr(text.size() - 2) == "]\n");
+    CHECK(count(text, "\"ph\":\"X\"") == n_commands);
+    CHECK(count(text, "\"ph\":\"b\"") == handled);
+    CHECK(count(text, "\"ph\":\"e\"") == handled);
+}
+
 int main()
 {
     round_trip_and_timing();
@@ -594,6 +679,7 @@ int main()
     block_stride_narrowed();
     acc_scale_rounds_half_even();
     compute_adds_partial_bias();
+    trace_lifecycle_and_dma();
     std::cout << "NPU_GEMMINI_PASS\n";
     return 0;
 }

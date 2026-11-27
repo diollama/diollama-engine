@@ -19,6 +19,9 @@ parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--caches", action="store_true",
                     help="private L1I/L1D + shared L2; DMA via an IOCache on the "
                          "memory bus")
+parser.add_argument("--trace", default="",
+                    help="write a Chrome/Perfetto trace JSON to this file "
+                         "in the output directory")
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
@@ -32,7 +35,7 @@ system.mem_ranges = [AddrRange("2GiB")]
 cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU}
 system.cpu = cpu_class[args.cpu]()
 system.membus = SystemXBar()
-system.gemmini = GemminiRocc()
+system.gemmini = GemminiRocc(trace_file=args.trace)
 
 if args.caches:
     system.cpu.icache = Cache(size="32KiB", assoc=8, tag_latency=1,
