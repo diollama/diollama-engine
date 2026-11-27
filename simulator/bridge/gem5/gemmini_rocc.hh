@@ -14,7 +14,10 @@
  *             page table of the issuing hart and sent through a DmaPort
  *   fence     a fence on a hart suspends it until the device is quiescent
  *
- * Limits: the core-side wait is safe on TimingSimple and Minor (not O3).
+ * Core-side waits use commit-time fault invocation on TimingSimple, Minor,
+ * and O3. O3 issues non-speculative commands only from the ROB head.
+ *
+ * Limits:
  * Drain (CPU switch, checkpoint) completes only while the device is idle
  * and no hart is parked; device state is not serialized, so a checkpoint
  * is only meaningful before the first command.

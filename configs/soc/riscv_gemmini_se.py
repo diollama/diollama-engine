@@ -1,6 +1,6 @@
 """RISC-V core + Gemmini (RoCC) SoC in gem5 SE mode or bare metal.
 
-    gem5.opt configs/soc/riscv_gemmini_se.py [--cpu minor|timing]
+    gem5.opt configs/soc/riscv_gemmini_se.py [--cpu minor|timing|o3]
              [--caches] [--bare-metal] <binary> [args...]
 
 SE mode runs a static riscv64 Linux binary with emulated syscalls.
@@ -19,7 +19,7 @@ import m5
 from m5.objects import *
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--cpu", choices=["minor", "timing"], default="minor")
+parser.add_argument("--cpu", choices=["minor", "timing", "o3"], default="minor")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--caches", action="store_true",
                     help="private L1I/L1D + shared L2; DMA via an IOCache on the "
@@ -46,7 +46,8 @@ system.mem_mode = "timing"
 system.mem_ranges = [AddrRange(0x80000000 if args.bare_metal else 0,
                                size="2GiB")]
 
-cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU}
+cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU,
+             "o3": RiscvO3CPU}
 system.cpu = cpu_class[args.cpu]()
 system.membus = SystemXBar()
 if args.bare_metal:
