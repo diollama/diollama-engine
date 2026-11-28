@@ -14,10 +14,11 @@ static void check(bool condition, const std::string& message) {
 }
 
 static void expect_invalid(NpuConfig config, const std::string& name,
-                           const std::function<void(NpuConfig&)>& mutate) {
+                           const std::function<void(NpuConfig&)>& mutate,
+                           void (NpuConfig::*validate)() const = &NpuConfig::validate) {
   mutate(config);
   try {
-    config.validate();
+    (config.*validate)();
   } catch (const std::invalid_argument&) {
     return;
   }
@@ -118,6 +119,14 @@ int main() {
                  [](NpuConfig& c) { c.dim = 24; });
   expect_invalid(gemmini, "bank smaller than tile",
                  [](NpuConfig& c) { c.spad_bank_rows = 8; });
+  expect_invalid(gemmini, "non-power-of-two scratchpad banks",
+                 [](NpuConfig& c) { c.spad_banks = 3; });
+  expect_invalid(gemmini, "non-power-of-two DMA beat",
+                 [](NpuConfig& c) { c.dma_bus_bits = 96; });
+  expect_invalid(gemmini, "Gemmini sub-byte element offsets",
+                 [](NpuConfig& c) { c.input_bits = 4; }, &NpuConfig::validate_gemmini);
+  expect_invalid(gemmini, "Gemmini DMA packet smaller than SPAD row",
+                 [](NpuConfig& c) { c.dim = 128; }, &NpuConfig::validate_gemmini);
   expect_invalid(gemmini, "PoTAL metadata on Gemmini",
                  [](NpuConfig& c) { c.potal = PoTALMetadataConfig{256, 32, false}; });
   expect_invalid(potal, "PoTAL without metadata",

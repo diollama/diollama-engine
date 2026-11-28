@@ -26,22 +26,26 @@ namespace npu = socmulator::npu;
 namespace
 {
 
-/* Gemmini defaultConfig geometry (RTL 185293e, gemmini_params.h D16). */
 npu::NpuConfig
-gemminiDefaultConfig()
+configFrom(const GemminiRoccParams &p)
 {
     npu::NpuConfig c;
     c.isa_revision      = npu::IsaRevision::GemminiAisaV1;
-    c.input_bits        = 8;
-    c.array_output_bits = 20;
-    c.accumulator_bits  = 32;
-    c.dim               = 16;
-    c.spad_banks        = 4;
-    c.spad_bank_rows    = 4096;
-    c.acc_banks         = 2;
-    c.acc_rows          = 1024;
-    c.dma_max_bytes     = 64;
-    c.dma_bus_bits      = 128;
+    c.input_bits        = p.input_bits;
+    c.array_output_bits = p.array_output_bits;
+    c.accumulator_bits  = p.accumulator_bits;
+    c.dim               = p.dim;
+    c.spad_banks        = p.spad_banks;
+    c.spad_bank_rows    = p.spad_bank_rows;
+    c.acc_banks         = p.acc_banks;
+    c.acc_rows          = p.acc_rows;
+    c.dma_max_bytes     = p.dma_max_bytes;
+    c.dma_bus_bits      = p.dma_bus_bits;
+    try {
+        c.validate_gemmini();
+    } catch (const std::invalid_argument &e) {
+        fatal("%s: invalid Gemmini configuration: %s", p.name, e.what());
+    }
     return c;
 }
 
@@ -55,6 +59,9 @@ timingFrom(const GemminiRoccParams &p, Tick period)
     t.rs_entries_store       = p.rs_entries_store;
     t.serial                 = p.serial;
     t.dma_requests_in_flight = p.dma_requests_in_flight;
+    t.xacts_per_stream       = p.xacts_per_stream;
+    t.sp_read_delay          = p.sp_read_delay;
+    t.acc_scale_latency      = p.acc_scale_latency;
     t.config_cycles          = p.config_cycles;
     t.load_commands_in_flight  = p.load_commands_in_flight;
     t.store_commands_in_flight = p.store_commands_in_flight;
@@ -73,7 +80,7 @@ GemminiRocc::GemminiRocc(const Params &p)
       readPort(this, p.system),
       putPort(*this, p.system),
       dmaMinResponseCycles(p.dma_min_response_cycles),
-      device(*this, gemminiDefaultConfig(), timingFrom(p, clockPeriod())),
+      device(*this, configFrom(p), timingFrom(p, clockPeriod())),
       stopOnFault(p.stop_on_fault),
       dispatchEvent([this] { dispatchPosted(); }, name() + ".router"),
       wakeEvent([this] {

@@ -8,12 +8,20 @@
 #
 # GEMMINI_INCLUDE is the C gemmini.h set (RISC-V-DynDNN-gemmini-include);
 # the tests include it as "include/gemmini_testutils.h".
+# Geometry overrides use that header's int8/int32 ABI. Match them with
+# --gemmini-{dim,spad-banks,spad-bank-rows,acc-rows,dma-max-bytes} in gem5.
+# Use a separate OUT per build mode (including QUIET_TILED).
 
 DYN ?= ../../..
 GEMMINI_TESTS ?= $(DYN)/reference/gemmini-aisa-aisa-customizations/software/gemmini-rocc-tests
 GEMMINI_INCLUDE ?= $(DYN)/reference/RISC-V-DynDNN-gemmini-include
 BAREMETAL ?= 0
 OUT ?= build
+GEOMETRY := DIM BANK_NUM BANK_ROWS ACC_ROWS MAX_BYTES
+GEOM_OVERRIDES := $(foreach v,$(GEOMETRY),$(if $(GEMMINI_$(v)),$(v)))
+ifneq ($(strip $(GEOM_OVERRIDES)),)
+PARAM_HEADER := $(OUT)/inc/include/gemmini_params.h
+endif
 
 # Every bareMetalC test that is valid for the AISA target config
 # (GemminiCustomConfigs.customConfig = baselineInferenceConfig), i.e. all of
@@ -82,7 +90,7 @@ LOCAL_TESTS ?= rocc_backpressure
 
 all: $(TESTS:%=$(OUT)/%) $(LOCAL_TESTS:%=$(OUT)/%)
 
-$(OUT)/%: %.c gemmini_cycles.c | $(OUT)/inc/include
+$(OUT)/%: %.c gemmini_cycles.c $(PARAM_HEADER) | $(OUT)/inc/include
 	$(CC) $(CFLAGS) $< gemmini_cycles.c $(RUNTIME) $(LDLIBS) -o $@
 
 # tiled_* tests: the Linux sizes (512^3) take hours on gem5 Minor; BAREMETAL
@@ -109,30 +117,44 @@ $(FENCED:%=$(OUT)/src/%.c): $(OUT)/src/%.c: $(GEMMINI_TESTS)/bareMetalC/%.c
 	sed 's/^\([[:space:]]*\)$(call fence_before,$*)/\1gemmini_fence();\n&/' $< > $@
 	grep -q 'gemmini_fence();' $@
 
-$(FENCED:%=$(OUT)/%): $(OUT)/%: $(OUT)/src/%.c gemmini_cycles.c | $(OUT)/inc/include
+$(FENCED:%=$(OUT)/%): $(OUT)/%: $(OUT)/src/%.c gemmini_cycles.c $(PARAM_HEADER) | $(OUT)/inc/include
 	$(CC) $(CFLAGS) $< gemmini_cycles.c $(RUNTIME) $(LDLIBS) -o $@
 
 # QUIET_TILED=1 (timing calibration): the AISA header prints from inside
 # tiled_matmul_auto, i.e. inside the tests' measured window, and the HTIF and
 # semihosting runtimes format and emit it at very different cost. Drop only
 # that printf so RTL and gem5 time the same instruction stream.
-ifeq ($(QUIET_TILED),1)
+ifneq ($(strip $(GEOM_OVERRIDES) $(filter 1,$(QUIET_TILED))),)
 $(OUT)/inc/include:
 	@mkdir -p $@
 	ln -sf $(abspath $(GEMMINI_INCLUDE))/* $@/
+ifeq ($(QUIET_TILED),1)
 	rm $@/gemmini.h
 	grep -v 'printf("\[tiled_matmul_auto\] start' $(GEMMINI_INCLUDE)/gemmini.h > $@/gemmini.h
 	! grep -q 'tiled_matmul_auto\] start' $@/gemmini.h
+endif
 else
 $(OUT)/inc/include:
 	@mkdir -p $(OUT)/inc
 	ln -sfn $(abspath $(GEMMINI_INCLUDE)) $@
 endif
 
-$(OUT)/%: $(GEMMINI_TESTS)/bareMetalC/%.c gemmini_cycles.c | $(OUT)/inc/include
+ifneq ($(strip $(GEOM_OVERRIDES)),)
+$(PARAM_HEADER): FORCE $(GEMMINI_INCLUDE)/gemmini_params.h | $(OUT)/inc/include
+	@test ! -L $(@D) || { echo "Use a fresh OUT for Gemmini geometry overrides"; exit 1; }
+	@set -e; for value in $(foreach v,$(GEOM_OVERRIDES),'$(GEMMINI_$(v))'); do \
+		case "$$value" in ''|*[!0-9]*|0*) echo "Expected a positive decimal Gemmini geometry value"; exit 1;; esac; \
+	done
+	sed $(foreach v,$(GEOM_OVERRIDES),-e 's/^#define $(v) .*/#define $(v) $(GEMMINI_$(v))/') \
+	    -e '/^#define MAX_BLOCK_LEN_ACC /c\#if MAX_BYTES < DIM * 4\n#define MAX_BLOCK_LEN_ACC 1\n#else\n#define MAX_BLOCK_LEN_ACC (MAX_BYTES/(DIM*4))\n#endif' \
+	    $(GEMMINI_INCLUDE)/gemmini_params.h > $@.tmp
+	@if test ! -L $@ && cmp -s $@.tmp $@; then rm $@.tmp; else mv -f $@.tmp $@; fi
+endif
+
+$(OUT)/%: $(GEMMINI_TESTS)/bareMetalC/%.c gemmini_cycles.c $(PARAM_HEADER) | $(OUT)/inc/include
 	$(CC) $(CFLAGS) $< gemmini_cycles.c $(RUNTIME) $(LDLIBS) -o $@
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all clean
+.PHONY: all clean FORCE

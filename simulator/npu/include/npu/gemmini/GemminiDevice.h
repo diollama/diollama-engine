@@ -62,20 +62,23 @@ namespace socmulator::npu::gemmini
  * Configs.scala:52-55. Host port: 32 slots for two independent 16-ID
  * streams (Configs.scala:63; DMA.scala:75,401). CONFIG: one register
  * update (LoadController.scala:143-149; ExecuteController.scala:579-581).
- * LD/ST commands: 2 = 16/DIM + 1 (LoadController:84, StoreController:141).
+ * LD/ST commands: xacts_per_stream / DIM + 1 (LoadController:84,
+ * StoreController:141).
  * EX: 5 matmuls (MeshWithDelays.scala:48-54); WS row floor 4
  * (ExecuteController.scala:287-301). D16 WS tagged completion is 38
  * edges after the final input fire (RTL tap in calib-t2c); append 37
- * after the occupied input interval. Serial is a software reference
+ * after the occupied input interval. This end-to-end measurement is not
+ * a DIM scaling rule; use an explicit override if calibrated elsewhere.
+ * Serial is a software reference
  * mode, off for calibration.
  */
 struct GemminiTiming
 {
-    /* Structural limit of baselineInferenceConfig, NOT MemoryPort capacity
+    /* Structural limit, NOT MemoryPort capacity
      * or a latency knob: reader and writer each have this many source IDs. */
-    static constexpr uint32_t xacts_per_stream = 16; /* Configs.scala:63 */
-    static constexpr uint32_t sp_read_delay = 4; /* GemminiConfigs.scala:42 */
-    static constexpr uint32_t acc_scale_latency = 8; /* Configs.scala:148 */
+    uint32_t xacts_per_stream = 16; /* Configs.scala:63 */
+    uint32_t sp_read_delay = 4; /* GemminiConfigs.scala:42 */
+    uint32_t acc_scale_latency = 8; /* Configs.scala:148 */
     Clock    clock;                       /* NPU clock domain                  */
     uint32_t rs_entries_load        = 0;  /* RS entries per queue; a full      */
     uint32_t rs_entries_execute     = 0;  /*   queue makes try_accept Stall    */
@@ -85,7 +88,7 @@ struct GemminiTiming
 
     /* LD / ST commands waiting for DMA at once (RTL nCmds =
      * max_in_flight_mem_reqs / block_rows + 1: 2 on D16). They issue
-     * their requests one command at a time.                              */
+     * their requests one command at a time. Zero selects that RTL rule. */
     uint32_t load_commands_in_flight  = 0;
     uint32_t store_commands_in_flight = 0;
 

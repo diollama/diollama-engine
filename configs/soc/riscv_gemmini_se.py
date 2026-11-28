@@ -18,6 +18,8 @@ import sys
 import m5
 from m5.objects import *
 
+from gemmini_options import add_gemmini_options, gemmini_overrides
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--cpu", choices=["minor", "timing", "o3"], default="minor")
 parser.add_argument("--clock", default="1GHz")
@@ -39,6 +41,7 @@ parser.add_argument("--serial", action="store_true",
 parser.add_argument("--bare-metal", action="store_true",
                     help="run a bare-metal ELF (semihosting I/O) instead of "
                          "an SE-mode Linux binary")
+add_gemmini_options(parser)
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
@@ -84,7 +87,8 @@ system.gemmini = GemminiRocc(
                              dma_min_response_cycles=12 if args.rocket and args.caches else 0,
                              trace_file=args.trace,
                              togsim_trace_file=args.togsim_trace,
-                             serial=args.serial)
+                              serial=args.serial,
+                              **gemmini_overrides(args))
 
 if args.caches:
     # SocmGemminiCalibConfig.dts: 64 sets, 64-byte lines, 16 KiB per L1.

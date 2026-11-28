@@ -97,7 +97,12 @@ struct Rig
     explicit Rig(uint32_t dma_in_flight = 16, const NpuConfig &config = gemmini_d16(),
                  bool serial = false, std::size_t memory_bytes = 1 << 20,
                  Tick memory_latency = 100)
-        : host(memory_bytes, memory_latency), device(host, config, timing(dma_in_flight, serial))
+        : Rig(config, timing(dma_in_flight, serial), memory_bytes, memory_latency)
+    {}
+
+    Rig(const NpuConfig &config, const GemminiTiming &t, std::size_t memory_bytes,
+        Tick memory_latency)
+        : host(memory_bytes, memory_latency), device(host, config, t)
     {
         host.attach(device);
     }
@@ -663,6 +668,52 @@ struct Recorder final : TraceSink
     void command(const CommandEvent &e) override { commands.push_back(e); }
     void memory(const MemoryEvent &e) override { memory_events.push_back(e); }
 };
+
+/* While the host holds every Get, LD may launch exactly nCmds single-row
+ * MVINs. Run both the RTL default and an explicit override. Check bytes
+ * across the SPAD bank boundary using the smaller bus and row geometry. */
+static void nondefault_dma_geometry_and_tracker()
+{
+    auto cfg = gemmini_d16();
+    cfg.dim = 8;
+    cfg.spad_banks = 2;
+    cfg.spad_bank_rows = 32;
+    cfg.acc_rows = 32;
+    cfg.dma_bus_bits = 32;
+    cfg.dma_max_bytes = 32;
+    const uint32_t cols = cfg.dim;
+    const uint32_t base = cfg.spad_bank_rows - 1;
+
+    for (uint32_t override_slots : {0u, 2u}) {
+        auto t = timing(16);
+        t.xacts_per_stream = 24;
+        t.load_commands_in_flight = override_slots;
+        const uint32_t slots = override_slots ? override_slots : 24 / cfg.dim + 1;
+        const uint32_t rows = slots + 1;
+        const Matrix input = random_matrix(rows, cols, 101, -128, 127);
+        Rig rig(cfg, t, 1 << 16, 40000);
+        Recorder rec;
+        rig.device.set_trace(&rec);
+        store(rig.host, 0x1000, cols, input, 1);
+        rig.config_ld(0, cols);
+        for (uint32_t r = 0; r < rows; ++r)
+            rig.mvin(0x1000 + r * cols, spad(base + r), cols, 1);
+        rig.run_clean();
+
+        uint32_t launched = 0;
+        for (const auto &event : rec.memory_events) {
+            if (event.done)
+                break;
+            ++launched;
+        }
+        CHECK(launched == slots);
+        std::vector<int64_t> row(cols);
+        for (uint32_t r = 0; r < rows; ++r) {
+            rig.device.local_memory().read_spad(base + r, row.data());
+            CHECK(row == input[r]);
+        }
+    }
+}
 
 /* NHWC inputs and HWIO kernels. CPU oracle indexes original image coordinates;
  * it never constructs the padded scratchpad representation used by the model. */
@@ -1977,6 +2028,7 @@ int main()
     counters_respond_and_snapshot();
     counters_count_internal_events();
     bounded_stream_timelines();
+    nondefault_dma_geometry_and_tracker();
     wide_dma_counters();
     gemmini_counter_replay();
     convolution_matches_oracle();

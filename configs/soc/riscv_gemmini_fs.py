@@ -40,12 +40,15 @@ from gem5.simulate.simulator import Simulator
 from gem5.utils.override import overrides
 from m5.objects import GemminiRocc
 
+from gemmini_options import add_gemmini_options, gemmini_overrides
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--cpu", choices=["minor", "timing"], default="minor")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--trace", default="")
 parser.add_argument("--togsim-trace", default="")
 parser.add_argument("--serial", action="store_true")
+add_gemmini_options(parser)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--checkpoint-out", type=Path)
 mode.add_argument("--restore", type=Path)
@@ -119,6 +122,7 @@ board.gemmini = GemminiRocc(
     trace_file=args.trace,
     togsim_trace_file=args.togsim_trace,
     serial=args.serial,
+    **gemmini_overrides(args),
 )
 board.gemmini.dma = board.get_io_bus().cpu_side_ports
 

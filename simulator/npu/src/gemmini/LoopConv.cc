@@ -96,7 +96,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t b_rows = ((ochs + dim - 1) / dim) * weight_rows;
     const uint64_t c_rows = ((ochs + dim - 1) / dim) * output_rows;
     const uint64_t half = mem_.spad_rows() / 2;
-    if (a_rows + b_rows > half || c_rows > mem_.acc_rows() / 2 ||
+    if (a_id > 2 || b_id > 2 || a_rows + b_rows > half || c_rows > mem_.acc_rows() / 2 ||
         input_rows > 65535 || weight_rows > 65535 || output_rows > 65535) {
         reject("LOOP_CONV tile exceeds local memory");
         return;
