@@ -8,6 +8,11 @@
 
 namespace socmulator::npu
 {
+    // Gemmini Configs.scala `dataflow`. Both keeps a dataflow register that
+    // CONFIG_EX sets; a fixed dataflow ignores the CONFIG_EX bit
+    // (ExecuteController.scala:77,559).
+    enum class Dataflow : uint8_t { Both, WeightStationary, OutputStationary };
+
     struct PoTALMetadataConfig
     {
         uint32_t scale_entries_per_column = 0;
@@ -29,6 +34,7 @@ namespace socmulator::npu
         uint32_t spad_banks = 0, spad_bank_rows = 0;
         uint32_t acc_banks = 0, acc_rows = 0; // acc_rows = TOTAL
         uint32_t dma_max_bytes = 0, dma_bus_bits = 0;
+        Dataflow dataflow = Dataflow::Both;
         std::optional<PoTALMetadataConfig> potal;
 
         Architecture architecture() const

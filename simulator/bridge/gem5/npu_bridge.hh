@@ -53,6 +53,7 @@ class NpuBridge : public ClockedObject, public socmulator::npu::DeviceHost
         statistics::Scalar dmaWriteBytes;
         statistics::Scalar modelFaults;
         statistics::Scalar fenceWaitTicks;
+        statistics::Value dataflowOverrides;
     } stats;
 
   private:

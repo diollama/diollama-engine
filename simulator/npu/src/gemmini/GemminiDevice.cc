@@ -382,7 +382,7 @@ bool GemminiDevice::enqueue(const Queued &q)
             if (!f.set_only_strides) {
                 alloc_a_transpose_ = f.a_transpose;
                 alloc_b_transpose_ = f.b_transpose;
-                alloc_ws_ = f.weight_stationary;
+                alloc_ws_ = configured_ws(f.weight_stationary);
             }
             break;
         }
@@ -1932,6 +1932,16 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
 
 /* ---- CONFIG ----------------------------------------------------------------- */
 
+bool GemminiDevice::configured_ws(bool requested) const noexcept
+{
+    switch (config_.dataflow) {
+    case Dataflow::WeightStationary: return true;
+    case Dataflow::OutputStationary: return false;
+    case Dataflow::Both:             break;
+    }
+    return requested;
+}
+
 void GemminiDevice::do_config(const RawCommand &cmd)
 {
     switch (isa::decode_config_kind(cmd.rs1)) {
@@ -1950,7 +1960,9 @@ void GemminiDevice::do_config(const RawCommand &cmd)
         exec_.a_stride = narrow_local_stride(f.a_stride, mem_);
         exec_.c_stride = narrow_local_stride(f.c_stride, mem_);
         if (!f.set_only_strides) {
-            exec_.weight_stationary = f.weight_stationary;
+            exec_.weight_stationary = configured_ws(f.weight_stationary);
+            if (exec_.weight_stationary != f.weight_stationary)
+                ++ignored_dataflow_requests_;
             exec_.a_transpose = f.a_transpose;
             exec_.b_transpose = f.b_transpose;
             exec_.shift = f.in_shift & ((1u << log2_up(config_.accumulator_bits)) - 1);

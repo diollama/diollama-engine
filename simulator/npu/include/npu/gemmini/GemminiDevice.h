@@ -114,6 +114,7 @@ public:
     /* Simulator diagnostics, not architectural COUNTER events. */
     uint64_t ignored_training_conv_commands() const noexcept { return ignored_training_conv_commands_; }
     uint64_t ignored_activation_commands() const noexcept { return ignored_activation_commands_; }
+    uint64_t ignored_dataflow_requests() const noexcept { return ignored_dataflow_requests_; }
 
 private:
     /* ---- Device hooks ------------------------------------------------- */
@@ -406,6 +407,11 @@ private:
     uint64_t conv_c_partition_ = 0;
     uint64_t ignored_training_conv_commands_ = 0;
     uint64_t ignored_activation_commands_ = 0;
+    uint64_t ignored_dataflow_requests_ = 0;
+
+    /* The dataflow a CONFIG_EX selects: its own bit only when the array
+     * supports both (ExecuteController.scala:77,559). */
+    bool configured_ws(bool requested) const noexcept;
 
     /* CONFIG values as seen at allocation, for operand ranges (the RTL
      * reads its config registers the same way). */

@@ -31,6 +31,11 @@ class NpuBridge(ClockedObject):
     acc_rows = Param.Unsigned(1024, "Total accumulator rows")
     dma_max_bytes = Param.Unsigned(64, "Largest DMA packet, in bytes")
     dma_bus_bits = Param.Unsigned(128, "DMA bus beat width, in bits")
+    dataflow = Param.String(
+        "both",
+        "Array dataflow: both (CONFIG_EX selects), ws or os (fixed; the "
+        "CONFIG_EX bit is ignored as in ExecuteController.scala:77,559)",
+    )
 
     rs_entries_load = Param.Unsigned(8, "RS entries, load queue (RTL 8)")
     rs_entries_execute = Param.Unsigned(16, "RS entries, execute queue (RTL 16)")

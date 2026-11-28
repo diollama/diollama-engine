@@ -33,6 +33,15 @@ configFrom(const NpuBridgeParams &p)
     c.acc_rows          = p.acc_rows;
     c.dma_max_bytes     = p.dma_max_bytes;
     c.dma_bus_bits      = p.dma_bus_bits;
+    if (p.dataflow == "both")
+        c.dataflow = npu::Dataflow::Both;
+    else if (p.dataflow == "ws")
+        c.dataflow = npu::Dataflow::WeightStationary;
+    else if (p.dataflow == "os")
+        c.dataflow = npu::Dataflow::OutputStationary;
+    else
+        fatal("%s: invalid Gemmini configuration: dataflow must be both, ws "
+              "or os, not '%s'", p.name, p.dataflow);
     try {
         c.validate_gemmini();
     } catch (const std::invalid_argument &e) {
@@ -82,7 +91,10 @@ NpuBridge::NpuBridge(const Params &p)
                         schedule(wakeEvent, *wakeTicks.begin());
                     onDeviceProgress();
                 }, name() + ".wake")
-{}
+{
+    stats.dataflowOverrides.functor(
+        [this] { return double(device.ignored_dataflow_requests()); });
+}
 
 Port &
 NpuBridge::getPort(const std::string &if_name, PortID idx)
@@ -316,7 +328,9 @@ NpuBridge::NpuStats::NpuStats(statistics::Group *parent)
       ADD_STAT(modelFaults, statistics::units::Count::get(),
                "Commands the model could not simulate faithfully"),
       ADD_STAT(fenceWaitTicks, statistics::units::Tick::get(),
-               "Ticks cores spent in a fence waiting for the accelerator")
+               "Ticks cores spent in a fence waiting for the accelerator"),
+      ADD_STAT(dataflowOverrides, statistics::units::Count::get(),
+               "CONFIG_EX dataflow requests overridden by a fixed dataflow")
 {
 }
 

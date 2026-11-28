@@ -461,6 +461,47 @@ static void gemm_single_tile()
     CHECK(rig.host.accepts.size() == 8);
 }
 
+/* One tile issued with CONFIG_EX requesting WS (ws_bit) or OS. */
+static std::pair<Matrix, uint64_t> single_tile(Dataflow dataflow, bool ws_bit)
+{
+    NpuConfig c = gemmini_d16();
+    c.dataflow = dataflow;
+    Rig rig(2, c);
+    store(rig.host, 0x1000, 16, random_matrix(16, 16, 4, -128, 127), 1);
+    store(rig.host, 0x1100, 16, random_matrix(16, 16, 5, -128, 127), 1);
+    store(rig.host, 0x1200, 16, random_matrix(16, 16, 6, -128, 127), 1);
+    rig.cmd(0, uint64_t(ws_bit) << 2 | 1u << 16 | FP32_ONE << 32, 1ull << 48);
+    rig.config_ld(0, 16);
+    rig.config_st(64);
+    rig.mvin(0x1000, spad(0), 16, 16);
+    rig.mvin(0x1100, spad(16), 16, 16);
+    rig.mvin(0x1200, spad(32), 16, 16);
+    rig.preload(spad(16), 16, 16, acc(0), 16, 16);
+    rig.compute(true, spad(0), 16, 16, spad(32), 16, 16);
+    rig.mvout(0x7000, acc(0, false, true), 16, 16);
+    rig.run_clean();
+    return {load(rig.host, 0x7000, 64, 16, 16, 4), rig.device.ignored_dataflow_requests()};
+}
+
+/* A fixed dataflow (Configs.scala dataflow = WS or OS) ignores the CONFIG_EX
+ * bit (ExecuteController.scala:77,559): the array computes its own dataflow
+ * whatever the program asks for. BOTH follows the bit. */
+static void fixed_dataflow_ignores_config_ex()
+{
+    const auto ws = single_tile(Dataflow::Both, true);
+    const auto os = single_tile(Dataflow::Both, false);
+    CHECK(ws.second == 0 && os.second == 0);
+    CHECK(ws.first != os.first);
+    for (bool bit : {true, false}) {
+        const auto fixed_ws = single_tile(Dataflow::WeightStationary, bit);
+        const auto fixed_os = single_tile(Dataflow::OutputStationary, bit);
+        CHECK(fixed_ws.first == ws.first);
+        CHECK(fixed_os.first == os.first);
+        CHECK(fixed_ws.second == (bit ? 0u : 1u));
+        CHECK(fixed_os.second == (bit ? 1u : 0u));
+    }
+}
+
 /*
  * The store queue has 4 RS entries and an entry stays until its MVOUT is
  * acked: CONFIG_ST plus 6 MVOUTs must Stall and later be unstalled, and
@@ -2044,6 +2085,7 @@ int main()
     mvin_scale_rounds_and_routes_by_input_width();
     accumulator_paths();
     gemm_single_tile();
+    fixed_dataflow_ignores_config_ex();
     gemm_multi_k();
     gemm_weight_reuse();
     gemm_sub_dim();

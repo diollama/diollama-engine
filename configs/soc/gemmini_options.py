@@ -1,4 +1,4 @@
-"""Shared Gemmini geometry arguments for the SE and FS runners."""
+"""Shared Gemmini hardware arguments for the SE and FS runners."""
 
 from argparse import ArgumentParser, Namespace
 
@@ -18,11 +18,16 @@ def add_gemmini_options(parser: ArgumentParser) -> None:
             "--gemmini-" + field.replace("_", "-"),
             dest=field, type=int, default=None,
         )
+    geometry.add_argument(
+        "--gemmini-dataflow", dest="dataflow", choices=["both", "ws", "os"],
+        default=None,
+        help="both: CONFIG_EX selects WS or OS; ws/os: fixed array dataflow",
+    )
 
 
-def gemmini_overrides(args: Namespace) -> dict[str, int]:
-    """Pass only explicitly selected geometry to the SimObject."""
+def gemmini_overrides(args: Namespace) -> dict[str, int | str]:
+    """Pass only explicitly selected hardware options to the SimObject."""
     return {
-        field: value for field in _FIELDS
+        field: value for field in (*_FIELDS, "dataflow")
         if (value := getattr(args, field)) is not None
     }
