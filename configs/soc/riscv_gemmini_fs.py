@@ -12,7 +12,8 @@ every binary in order as a user process.
 --checkpoint-out DIR saves a checkpoint when boot finishes (before the
 first Gemmini command, so the device is empty) and exits. --restore DIR
 starts from it on the measured core; the binaries still arrive through
-readfile after the restore, so one checkpoint serves every test. The
+readfile after the restore, so one checkpoint serves every test. Restore
+requires a checkpoint booted with perf_user_access=2. The
 board options (memory, cores) must match the run that saved it. Binaries travel inside the m5
 readfile script (base64), so the disk image is not modified. Around each
 binary the script resets and dumps gem5 stats, so stats.txt holds one
@@ -59,17 +60,11 @@ args = parser.parse_args()
 
 def guest_script(binaries):
     m5 = "M5=$(command -v m5 || command -v gem5-bridge)"
-    # Linux >= 6.6 traps user-mode rdcycle (SIGILL) unless perf_user_access
-    # is 2 (legacy direct access); the tests time themselves with rdcycle.
-    # The script runs as user gem5, so sudo reads the image's default
-    # password (12345) from stdin instead of waiting on the console.
-    counters = [
-        "echo 2 > /proc/sys/kernel/perf_user_access 2>/dev/null || "
-        "echo 12345 | sudo -S -p '' "
-        "sh -c 'echo 2 > /proc/sys/kernel/perf_user_access'",
+    lines = [
+        "#!/bin/bash",
+        m5,
         'echo "SOCM perf_user_access=$(cat /proc/sys/kernel/perf_user_access)"',
     ]
-    lines = ["#!/bin/bash", m5] + counters
     for path in binaries:
         payload = base64.b64encode(path.read_bytes()).decode()
         lines += [
@@ -116,6 +111,13 @@ params = dict(workload.get_parameters())
 params["readfile_contents"] = guest_script(args.binaries)
 if args.restore:
     params["checkpoint"] = args.restore
+else:
+    # Enable user-mode rdcycle during Linux boot, before AFTER_BOOT saves
+    # the checkpoint. A restore inherits the setting without rerunning init.
+    params["kernel_args"] = [
+        *(params.get("kernel_args") or board.get_default_kernel_args()),
+        "sysctl.kernel.perf_user_access=2",
+    ]
 board.set_kernel_disk_workload(**params)
 
 # DMA joins the board's I/O bus, which the cache hierarchy connects to
