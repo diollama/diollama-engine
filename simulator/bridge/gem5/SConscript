@@ -1,9 +1,11 @@
 Import('*')
 
-if not env['CONF']['USE_RISCV_ISA']:
-    Return()
+SimObject('NpuBridge.py', sim_objects=['NpuBridge'])
+Source('npu_bridge.cc')
+Source('address_space.cc')
 
-SimObject('GemminiRocc.py', sim_objects=['GemminiRocc'], tags='riscv isa')
-Source('gemmini_rocc.cc', tags='riscv isa')
-
-DebugFlag('GemminiRocc')
+if env['CONF']['USE_RISCV_ISA']:
+    SimObject('GemminiRocc.py', sim_objects=['GemminiRocc'], tags='riscv isa')
+    Source('rocc_frontend.cc', tags='riscv isa')
+    Source('riscv_address_space.cc', tags='riscv isa')
+    DebugFlag('GemminiRocc')

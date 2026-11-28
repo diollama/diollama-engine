@@ -1,6 +1,6 @@
 """RISC-V Linux (full system) + Gemmini (RoCC) SoC.
 
-    gem5.opt configs/soc/riscv_gemmini_fs.py [--cpu minor|timing]
+    gem5.opt configs/soc/riscv_gemmini_fs.py [--cpu minor|timing|o3]
              [--trace trace.json] [--togsim-trace togsim.log] [--serial]
              [--checkpoint-out DIR | --restore DIR]
              <static riscv64 Linux binary> [more binaries...]
@@ -43,7 +43,8 @@ from m5.objects import GemminiRocc
 from gemmini_options import add_gemmini_options, gemmini_overrides
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--cpu", choices=["minor", "timing"], default="minor")
+parser.add_argument("--cpu", choices=["minor", "timing", "o3"],
+                    default="minor")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--trace", default="")
 parser.add_argument("--togsim-trace", default="")
@@ -85,7 +86,8 @@ def guest_script(binaries):
     return "\n".join(lines) + "\n"
 
 
-cpu = {"minor": CPUTypes.MINOR, "timing": CPUTypes.TIMING}[args.cpu]
+cpu = {"minor": CPUTypes.MINOR, "timing": CPUTypes.TIMING,
+       "o3": CPUTypes.O3}[args.cpu]
 processor = SimpleSwitchableProcessor(
     starting_core_type=cpu if args.restore else CPUTypes.ATOMIC,
     switch_core_type=cpu,

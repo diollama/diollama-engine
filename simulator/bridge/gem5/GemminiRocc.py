@@ -1,68 +1,9 @@
-from m5.objects.ClockedObject import ClockedObject
-from m5.params import *
-from m5.proxy import *
+from m5.objects.NpuBridge import NpuBridge
 
 
-class GemminiRocc(ClockedObject):
-    """Gemmini (socmulator_npu GemminiDevice) attached as a RoCC
-    accelerator to the RISC-V cores of one System, in SE mode."""
+class GemminiRocc(NpuBridge):
+    """RISC-V RoCC frontend for the Gemmini device."""
 
     type = "GemminiRocc"
-    cxx_header = "bridge/gem5/gemmini_rocc.hh"
-    cxx_class = "gem5::GemminiRocc"
-
-    system = Param.System(Parent.any, "System whose cores issue commands")
-    dma = RequestPort("DMA port into the memory system")
-    dma_read = RequestPort("Optional coherent non-allocating Get path")
-    dma_put = RequestPort("Optional non-allocating Put to the shared cache")
-    put_directory = Param.SnoopFilter(NULL, "Directory of the dma_put crossbar")
-    dma_min_response_cycles = Param.Unsigned(
-        0, "Minimum coherent DMA transaction round trip in device cycles"
-    )
-
-    # Gemmini baselineInferenceConfig (RTL 185293e, gemmini_params.h).
-    dim = Param.Unsigned(16, "Systolic array rows and columns")
-    input_bits = Param.Unsigned(8, "Signed scratchpad element width")
-    array_output_bits = Param.Unsigned(20, "Signed array result width")
-    accumulator_bits = Param.Unsigned(32, "Signed accumulator element width")
-    spad_banks = Param.Unsigned(4, "Scratchpad banks")
-    spad_bank_rows = Param.Unsigned(4096, "Rows per scratchpad bank")
-    acc_banks = Param.Unsigned(2, "Accumulator banks")
-    acc_rows = Param.Unsigned(1024, "Total accumulator rows")
-    dma_max_bytes = Param.Unsigned(64, "Largest DMA packet, in bytes")
-    dma_bus_bits = Param.Unsigned(128, "DMA bus beat width, in bits")
-
-    rs_entries_load = Param.Unsigned(8, "RS entries, load queue (RTL 8)")
-    rs_entries_execute = Param.Unsigned(16, "RS entries, execute queue (RTL 16)")
-    rs_entries_store = Param.Unsigned(4, "RS entries, store queue (RTL 4)")
-    serial = Param.Bool(
-        False, "Run one command at a time (reference order)"
-    )
-    dma_requests_in_flight = Param.Unsigned(32, "Host port slots (16 reader + 16 writer IDs)")
-    xacts_per_stream = Param.Unsigned(16, "DMA source IDs per reader/writer stream")
-    sp_read_delay = Param.Unsigned(4, "Scratchpad read pipeline delay")
-    acc_scale_latency = Param.Unsigned(8, "Accumulator scale pipeline latency")
-    config_cycles = Param.Unsigned(1, "CONFIG_* latency")
-    load_commands_in_flight = Param.Unsigned(
-        0, "MVIN tracker slots (0 = xacts_per_stream / dim + 1)"
-    )
-    store_commands_in_flight = Param.Unsigned(
-        0, "MVOUT tracker slots (0 = xacts_per_stream / dim + 1)"
-    )
-    ex_in_flight = Param.Unsigned(5, "Overlapping mesh operations (RTL >= 5)")
-    ex_min_rows = Param.Unsigned(4, "Mesh rows per COMPUTE floor (RTL 4)")
-    ex_latency_cycles = Param.Unsigned(
-        37,
-        "D16 last input edge to tagged EX completion: 38 clocks measured "
-        "on RTL (calib-t2c/micro-tap.log). Pass duration already includes "
-        "the last input clock, so append 37. Override for other geometries.",
-    )
-    trace_file = Param.String(
-        "", "Chrome/Perfetto trace JSON in the output dir ('' = off)"
-    )
-    togsim_trace_file = Param.String(
-        "", "TOGSim-format instruction trace in the output dir ('' = off)"
-    )
-    stop_on_fault = Param.Bool(
-        True, "End the simulation on a model fault (run is invalid)"
-    )
+    cxx_header = "bridge/gem5/rocc_frontend.hh"
+    cxx_class = "gem5::RoccFrontend"

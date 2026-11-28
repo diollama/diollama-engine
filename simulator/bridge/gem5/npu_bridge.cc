@@ -1,20 +1,12 @@
-#include "bridge/gem5/gemmini_rocc.hh"
+#include "bridge/gem5/npu_bridge.hh"
 
 #include <algorithm>
 
 #include "base/logging.hh"
 #include "base/output.hh"
-#include "base/trace.hh"
-#include "cpu/thread_context.hh"
-#include "debug/GemminiRocc.hh"
-#include "arch/generic/mmu.hh"
-#include "arch/riscv/isa.hh"
-#include "arch/riscv/regs/misc.hh"
-#include "mem/request.hh"
 #include "mem/snoop_filter.hh"
 #include "sim/core.hh"
 #include "sim/cur_tick.hh"
-#include "sim/full_system.hh"
 #include "sim/sim_exit.hh"
 #include "sim/system.hh"
 
@@ -27,7 +19,7 @@ namespace
 {
 
 npu::NpuConfig
-configFrom(const GemminiRoccParams &p)
+configFrom(const NpuBridgeParams &p)
 {
     npu::NpuConfig c;
     c.isa_revision      = npu::IsaRevision::GemminiAisaV1;
@@ -50,7 +42,7 @@ configFrom(const GemminiRoccParams &p)
 }
 
 npu::gemmini::GemminiTiming
-timingFrom(const GemminiRoccParams &p, Tick period)
+timingFrom(const NpuBridgeParams &p, Tick period)
 {
     npu::gemmini::GemminiTiming t;
     t.clock                  = npu::Clock{period};
@@ -73,8 +65,8 @@ timingFrom(const GemminiRoccParams &p, Tick period)
 
 } // anonymous namespace
 
-GemminiRocc::GemminiRocc(const Params &p)
-    : ClockedObject(p),
+NpuBridge::NpuBridge(const Params &p)
+    : ClockedObject(p), stats(this),
       system(p.system),
       dmaPort(this, p.system),
       readPort(this, p.system),
@@ -82,23 +74,18 @@ GemminiRocc::GemminiRocc(const Params &p)
       dmaMinResponseCycles(p.dma_min_response_cycles),
       device(*this, configFrom(p), timingFrom(p, clockPeriod())),
       stopOnFault(p.stop_on_fault),
-      dispatchEvent([this] { dispatchPosted(); }, name() + ".router"),
       wakeEvent([this] {
                     wakeTicks.erase(wakeTicks.begin(),
                                     wakeTicks.upper_bound(curTick()));
                     device.run_until(curTick());
                     if (!wakeTicks.empty() && !wakeEvent.scheduled())
                         schedule(wakeEvent, *wakeTicks.begin());
-                    wakeIdleHarts();
-                }, name() + ".wake"),
-      waitersEvent([this] { wakeWaiters(); }, name() + ".waiters"),
-      stats(this)
-{
-    RiscvISA::registerRocc(system, this);
-}
+                    onDeviceProgress();
+                }, name() + ".wake")
+{}
 
 Port &
-GemminiRocc::getPort(const std::string &if_name, PortID idx)
+NpuBridge::getPort(const std::string &if_name, PortID idx)
 {
     if (if_name == "dma")
         return dmaPort;
@@ -110,7 +97,7 @@ GemminiRocc::getPort(const std::string &if_name, PortID idx)
 }
 
 void
-GemminiRocc::init()
+NpuBridge::init()
 {
     ClockedObject::init();
     fatal_if(!dmaPort.isConnected(), "%s: dma port not connected", name());
@@ -138,182 +125,18 @@ GemminiRocc::init()
         device.set_trace(&traceSinks);
 }
 
-/* ---- RoCC side ---------------------------------------------------------- */
-
-/*
- * A re-executed instruction of a parked hart either collects its rd or,
- * after a Stall, offers its command again. A new command goes straight to
- * the device; nullopt makes the instruction fault with RoccRetry.
- */
-std::optional<uint64_t>
-GemminiRocc::issue(ThreadContext *tc, uint32_t inst,
-                   uint64_t rs1, uint64_t rs2)
+npu::Accept
+NpuBridge::submit(const npu::RawCommand &command, const AddressSpacePtr &space)
 {
-    const uint32_t hart = tc->contextId();
-    harts[hart] = tc;
-    const Issuer issuer{tc->readMiscRegNoEffect(RiscvISA::MISCREG_SATP),
-                        tc->readMiscRegNoEffect(RiscvISA::MISCREG_PRV)};
-
-    if (auto w = waiters.find(hart); w != waiters.end()) {
-        if (w->second.response) {
-            if (!w->second.value)
-                return std::nullopt;
-            const uint64_t value = *w->second.value;
-            waiters.erase(w);
-            return value;
-        }
-        waiters.erase(w);
-    }
-
-    npu::RawCommand command;
-    command.command_id  = nextCommandId;
-    command.hart_id     = hart;
-    command.instruction = inst;
-    command.rs1         = rs1;
-    command.rs2         = rs2;
-
-    // LazyRoCC.scala:415-423: a two-entry registered Queue before
-    // Gemmini's raw_cmd_q. Never replay an accepted posted command.
-    // Keep responding operations synchronous if possible, but never
-    // let one pass an older post.
-    if (posted.size() == 2 || (command.xd() && !posted.empty())) {
-        waiters[hart] = Waiter{tc};
-        ++stats.stalls;
-        return std::nullopt;
-    }
-    if (!command.xd()) {
-        if (posted.empty())
-            schedule(dispatchEvent, clockEdge(Cycles(1)));
-        posted.push_back({command, issuer});
-        ++nextCommandId;
-        ++stats.commands;
-        return 0;
-    }
-    issuers[hart] = issuer;
-
-    /* A responding command may be answered inside try_accept (COUNTER is),
-     * so its waiter must exist before the device sees the command. */
-    if (command.xd()) {
-        Waiter w{tc};
-        w.response  = true;
-        w.commandId = command.command_id;
-        waiters[hart] = w;
-    }
-
-    if (device.try_accept(command, curTick()) == npu::Accept::Stall) {
-        waiters[hart] = Waiter{tc};
-        ++stats.stalls;
-        return std::nullopt;
-    }
-
-    ++nextCommandId;
-    ++stats.commands;
-    DPRINTF(GemminiRocc, "cmd %d funct %d rs1 %#x rs2 %#x\n",
-            command.command_id, command.funct7(), rs1, rs2);
-
-    if (command.xd()) {
-        auto w = waiters.find(hart);
-        if (!w->second.value)
-            return std::nullopt;           /* answered later: park */
-        const uint64_t value = *w->second.value;
-        waiters.erase(w);
-        return value;
-    }
-    return 0;
-}
-
-/* Called from RoccRetry::invoke at commit; a retry that can already succeed does not park. */
-void
-GemminiRocc::parkUntilReady(ThreadContext *tc)
-{
-    auto w = waiters.find(tc->contextId());
-    if (w == waiters.end() || w->second.ready)
-        return;
-    w->second.parked = true;
-    w->second.since  = curTick();
-    tc->quiesce();
+    spaces[command.hart_id] = space;
+    return device.try_accept(command, curTick());
 }
 
 void
-GemminiRocc::wakeWaiters()
+NpuBridge::traceWait(uint32_t issuer, const char *reason, Tick since)
 {
-    for (auto &[hart, w] : waiters) {
-        if (!w.ready || !w.parked)
-            continue;
-        w.parked = false;
-        stats.stallTicks += curTick() - w.since;
-        if (tracer)
-            tracer->hart_wait(hart, w.response ? "RD_WAIT" : "RS_FULL",
-                              w.since, curTick());
-        w.tc->activate();
-    }
-}
-
-bool
-GemminiRocc::busy() const
-{
-    return !posted.empty() || !device.quiescent();
-}
-
-void
-GemminiRocc::observeFenceWait(ThreadContext *tc)
-{
-    if (interlocked.emplace(tc, curTick()).second)
-        ++stats.fences;
-}
-
-/* From RoccRetry at commit: the device may have drained since execute. */
-void
-GemminiRocc::suspendUntilIdle(ThreadContext *tc)
-{
-    if (!busy())
-        return;
-    for (const auto &[waiting, since] : fenced)
-        if (waiting == tc)
-            return tc->quiesce();          /* re-run after an early wake */
-    ++stats.fences;
-    fenced.emplace_back(tc, curTick());
-    tc->quiesce();
-}
-
-bool
-GemminiRocc::idle() const
-{
-    return !busy() && waiters.empty() && fenced.empty();
-}
-
-DrainState
-GemminiRocc::drain()
-{
-    return idle() ? DrainState::Drained : DrainState::Draining;
-}
-
-void
-GemminiRocc::signalIfDrained()
-{
-    if (drainState() == DrainState::Draining && idle())
-        signalDrainDone();
-}
-
-void
-GemminiRocc::wakeIdleHarts()
-{
-    if (busy())
-        return signalIfDrained();
-    for (auto [tc, since] : interlocked) {
-        stats.fenceWaitTicks += curTick() - since;
-        if (tracer)
-            tracer->hart_wait(tc->contextId(), "FENCE_WAIT", since, curTick());
-    }
-    interlocked.clear();
-    for (auto [tc, since] : fenced) {
-        stats.fenceWaitTicks += curTick() - since;
-        if (tracer)
-            tracer->hart_wait(tc->contextId(), "FENCE_WAIT", since, curTick());
-        tc->activate();
-    }
-    fenced.clear();
-    signalIfDrained();
+    if (tracer)
+        tracer->hart_wait(issuer, reason, since, curTick());
 }
 
 /* ---- DeviceHost --------------------------------------------------------- */
@@ -323,7 +146,7 @@ GemminiRocc::wakeIdleHarts()
  * already sent, so dropping a later one would leave it waiting forever.
  */
 void
-GemminiRocc::schedule_wakeup(npu::Tick when)
+NpuBridge::schedule_wakeup(npu::Tick when)
 {
     wakeTicks.insert(when);
     if (!wakeEvent.scheduled())
@@ -333,139 +156,48 @@ GemminiRocc::schedule_wakeup(npu::Tick when)
 }
 
 void
-GemminiRocc::memory_requests_pending(npu::Tick)
+NpuBridge::memory_requests_pending(npu::Tick)
 {
     while (auto issued = device.memory_port().take_request())
         startTransfer(std::move(*issued));
 }
 
-/* Called inside a device entry point: wake harts from an event, never re-enter now. */
-void
-GemminiRocc::command_unstalled(npu::Tick)
-{
-    if (!posted.empty() && !dispatchEvent.scheduled())
-        schedule(dispatchEvent, clockEdge(Cycles(1)));
-    if (posted.empty())
-        notifySpace();
-}
-
-void
-GemminiRocc::dispatchPosted()
-{
-    const auto &head = posted.front();
-    issuers[head.command.hart_id] = head.issuer;
-    if (device.try_accept(head.command, curTick()) == npu::Accept::Stall)
-        return; // resume on command_unstalled, not by polling
-    posted.pop_front();
-    if (!posted.empty() && !dispatchEvent.scheduled())
-        schedule(dispatchEvent, clockEdge(Cycles(1)));
-    if (posted.empty() && dispatchEvent.scheduled())
-        deschedule(dispatchEvent);
-    notifySpace();
-    wakeIdleHarts();
-}
-
-void
-GemminiRocc::notifySpace()
-{
-    for (auto &[hart, w] : waiters)
-        if (!w.response)
-            w.ready = true;
-    if (!waitersEvent.scheduled())
-        schedule(waitersEvent, curTick());
-}
-
-void
-GemminiRocc::response_ready(npu::Tick now, uint64_t command_id, uint64_t value)
-{
-    for (auto &[hart, w] : waiters)
-        if (w.response && w.commandId == command_id) {
-            w.value = value;
-            w.ready = true;
-        }
-    if (!waitersEvent.scheduled())
-        schedule(waitersEvent, now);
-}
-
 /* A faulted responding command never answers: release its hart with rd = 0. */
 void
-GemminiRocc::model_fault(npu::Tick now, uint64_t command_id, const char *reason)
+NpuBridge::model_fault(npu::Tick now, uint64_t command_id, const char *reason)
 {
     response_ready(now, command_id, 0);
     ++stats.modelFaults;
     warn("%s: model fault on command %d: %s", name(), command_id, reason);
     if (stopOnFault)
-        exitSimLoop("gemmini model fault", 1);
+        exitSimulationLoopClassic("gemmini model fault", 1);
 }
 
 /* ---- DMA ------------------------------------------------------------------ */
 
-/*
- * One MemoryRequest may cross a page; each page-contiguous piece is
- * translated on its own through the issuing hart's MMU (the SE page table,
- * or in FS a page walk with that hart's satp) and sent as one DmaPort
- * action. The request completes when every piece has.
- *
- * Translation uses the address space the hart had when it last issued a
- * command (satp and privilege mode, MPRV off), not the one it runs when the
- * DMA starts: the OS may have switched to another process, the kernel or
- * M-mode firmware by then. Exact while one process owns the accelerator.
- */
+// Translate all page pieces before issuing any part of this DMA.
 void
-GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
+NpuBridge::startTransfer(npu::IssuedMemoryRequest issued)
 {
     const npu::MemoryRequest &req = issued.request;
     const bool write = req.op == npu::MemoryOp::Write;
     auto data = std::make_shared<std::vector<uint8_t>>(
         write ? req.data : std::vector<uint8_t>(req.size));
 
-    auto hart = harts.find(req.hart_id);
-    panic_if(hart == harts.end(), "%s: DMA for unknown hart %d",
+    auto issuer = spaces.find(req.hart_id);
+    panic_if(issuer == spaces.end(), "%s: DMA for unknown issuer %d",
              name(), req.hart_id);
-    ThreadContext *tc = hart->second;
-    const auto mode = write ? BaseMMU::Write : BaseMMU::Read;
-
-    /* Swap the issuer's satp/privilege in for the functional walks only;
-     * restored before anything else observes the hart. */
-    struct IssuerView
-    {
-        ThreadContext *tc;
-        RegVal satp, prv, status;
-        IssuerView(ThreadContext *t, const Issuer &i)
-            : tc(t),
-              satp(t->readMiscRegNoEffect(RiscvISA::MISCREG_SATP)),
-              prv(t->readMiscRegNoEffect(RiscvISA::MISCREG_PRV)),
-              status(t->readMiscRegNoEffect(RiscvISA::MISCREG_STATUS))
-        {
-            RiscvISA::STATUS s = status;
-            s.mprv = 0;
-            t->setMiscRegNoEffect(RiscvISA::MISCREG_SATP, i.satp);
-            t->setMiscRegNoEffect(RiscvISA::MISCREG_PRV, i.prv);
-            t->setMiscRegNoEffect(RiscvISA::MISCREG_STATUS, s);
-        }
-        ~IssuerView()
-        {
-            tc->setMiscRegNoEffect(RiscvISA::MISCREG_SATP, satp);
-            tc->setMiscRegNoEffect(RiscvISA::MISCREG_PRV, prv);
-            tc->setMiscRegNoEffect(RiscvISA::MISCREG_STATUS, status);
-        }
-    };
-    std::optional<IssuerView> view;
-    if (FullSystem)
-        view.emplace(tc, issuers.at(req.hart_id));
+    const auto &space = *issuer->second;
 
     struct Piece { Addr paddr; uint32_t offset; uint32_t size; };
     std::vector<Piece> pieces;
-    constexpr Addr page = 4096;            /* RISC-V base page */
+    const Addr page = space.pageSize;
     for (uint32_t off = 0; off < req.size; ) {
         const Addr vaddr = req.address + off;
         const uint32_t size = std::min<uint64_t>(req.size - off,
                                                  page - vaddr % page);
-        auto translation = std::make_shared<Request>(
-            vaddr, size, 0, Request::funcRequestorId, 0, tc->contextId());
-        const Fault fault =
-            tc->getMMUPtr()->translateFunctional(translation, tc, mode);
-        if (fault != NoFault) {
+        auto paddr = space.translate(vaddr, write);
+        if (!paddr) {
             warn("%s: DMA to unmapped address %#x", name(), vaddr);
             const uint64_t id = issued.id;
             schedule(new EventFunctionWrapper(
@@ -475,10 +207,9 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
                      curTick());
             return;
         }
-        pieces.push_back({translation->getPaddr(), off, size});
+        pieces.push_back({*paddr, off, size});
         off += size;
     }
-    view.reset();
 
     auto remaining = std::make_shared<size_t>(pieces.size());
     const auto cmd = write ? MemCmd::WriteReq : MemCmd::ReadReq;
@@ -530,13 +261,13 @@ GemminiRocc::startTransfer(npu::IssuedMemoryRequest issued)
 }
 
 bool
-GemminiRocc::PutPort::sendDmaPacket(PacketPtr pkt)
+NpuBridge::PutPort::sendDmaPacket(PacketPtr pkt)
 {
     // Negative lookup and acceptance must be atomic. A NACK is only
     // backpressure: recheck the directory on retry, not at dmaAction.
     const Addr line = pkt->getBlockAddr(cacheLineSize);
     if (!proxyWrites.count(line) &&
-        !rocc.params().put_directory->tracksLine(line, pkt->isSecure()))
+        !bridge.params().put_directory->tracksLine(line, pkt->isSecure()))
         return sendTimingReq(pkt);
     // Another cache may own the line (or be acquiring it). Let the
     // coherent proxy acquire it and preserve the untouched bytes.
@@ -546,14 +277,14 @@ GemminiRocc::PutPort::sendDmaPacket(PacketPtr pkt)
             proxyWrites.erase(line);
         pkt->makeResponse();
         handleRespPacket(pkt);
-    }, rocc.name() + ".proxyPut", true);
-    rocc.dmaPort.dmaAction(MemCmd::WriteReq, pkt->getAddr(), pkt->getSize(),
+    }, bridge.name() + ".proxyPut", true);
+    bridge.dmaPort.dmaAction(MemCmd::WriteReq, pkt->getAddr(), pkt->getSize(),
                            done, pkt->getPtr<uint8_t>(), 0);
     return true;
 }
 
 void
-GemminiRocc::finishTransfer(uint64_t id, npu::MemoryOp op,
+NpuBridge::finishTransfer(uint64_t id, npu::MemoryOp op,
                             std::shared_ptr<std::vector<uint8_t>> data,
                             bool ok)
 {
@@ -565,10 +296,10 @@ GemminiRocc::finishTransfer(uint64_t id, npu::MemoryOp op,
 
     device.memory_port().complete(std::move(response));
     device.on_memory_response(curTick());
-    wakeIdleHarts();
+    onDeviceProgress();
 }
 
-GemminiRocc::GemminiRoccStats::GemminiRoccStats(statistics::Group *parent)
+NpuBridge::NpuStats::NpuStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(commands, statistics::units::Count::get(),
                "RoCC commands issued by the cores"),
