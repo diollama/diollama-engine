@@ -12,6 +12,7 @@ namespace npu = socmulator::npu;
 
 RoccFrontend::RoccFrontend(const GemminiRoccParams &p)
     : NpuBridge(p),
+      hostContext(p.host_context),
       dispatchEvent([this] { dispatchPosted(); }, name() + ".router"),
       waitersEvent([this] { wakeWaiters(); }, name() + ".waiters")
 {
@@ -19,6 +20,12 @@ RoccFrontend::RoccFrontend(const GemminiRoccParams &p)
 }
 
 /* ---- RoCC side ---------------------------------------------------------- */
+
+bool
+RoccFrontend::attachedTo(ThreadContext *tc) const
+{
+    return tc->contextId() == hostContext;
+}
 
 /*
  * A re-executed instruction of a parked hart either collects its rd or,

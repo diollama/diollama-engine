@@ -23,8 +23,10 @@ class RoccFrontend : public NpuBridge, public RiscvISA::RoccAccelerator
     bool busy() const override;
     void observeFenceWait(ThreadContext *tc) override;
     void suspendUntilIdle(ThreadContext *tc) override;
+    bool attachedTo(ThreadContext *tc) const override;
 
   private:
+    const ContextID hostContext;
     void command_unstalled(socmulator::npu::Tick now) override;
     void response_ready(socmulator::npu::Tick now, uint64_t command_id,
                         uint64_t value) override;

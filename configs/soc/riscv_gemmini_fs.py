@@ -1,6 +1,7 @@
 """RISC-V Linux (full system) + Gemmini (RoCC) SoC.
 
     gem5.opt configs/soc/riscv_gemmini_fs.py [--cpu minor|timing|o3]
+             [--num-cores N] [--validate-only]
              [--trace trace.json] [--togsim-trace togsim.log] [--serial]
              [--checkpoint-out DIR | --restore DIR]
              <static riscv64 Linux binary> [more binaries...]
@@ -18,6 +19,12 @@ board options (memory, cores) must match the run that saved it. Binaries travel 
 readfile script (base64), so the disk image is not modified. Around each
 binary the script resets and dumps gem5 stats, so stats.txt holds one
 block per binary, and prints "SOCM <name> exit=<code>" on the console.
+
+--num-cores N boots N cores with private L1/L2. Gemmini's RoCC port is
+wired to core 0 only, so every binary runs pinned to CPU 0 (taskset);
+each core count needs its own boot checkpoint. --validate-only builds
+and instantiates the board (writing config.json), prints
+SOCM_VALIDATE_OK and exits.
 """
 
 import argparse
@@ -50,6 +57,8 @@ parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--trace", default="")
 parser.add_argument("--togsim-trace", default="")
 parser.add_argument("--serial", action="store_true")
+parser.add_argument("--num-cores", type=int, default=1)
+parser.add_argument("--validate-only", action="store_true")
 add_gemmini_options(parser)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--checkpoint-out", type=Path)
@@ -64,6 +73,7 @@ def guest_script(binaries):
         "#!/bin/bash",
         m5,
         'echo "SOCM perf_user_access=$(cat /proc/sys/kernel/perf_user_access)"',
+        'echo "SOCM cpus=$(nproc)"',
     ]
     for path in binaries:
         payload = base64.b64encode(path.read_bytes()).decode()
@@ -73,7 +83,7 @@ def guest_script(binaries):
             "SOCM_EOF",
             f"chmod +x /tmp/{path.name}",
             "$M5 resetstats",
-            f"/tmp/{path.name}",
+            f"taskset -c 0 /tmp/{path.name}",
             f'echo "SOCM {path.name} exit=$?"',
             "$M5 dumpstats",
         ]
@@ -87,7 +97,7 @@ processor = SimpleSwitchableProcessor(
     starting_core_type=cpu if args.restore else CPUTypes.ATOMIC,
     switch_core_type=cpu,
     isa=ISA.RISCV,
-    num_cores=1,
+    num_cores=args.num_cores,
     clk_freq=args.clock,
 )
 board = RiscvBoard(
@@ -126,6 +136,7 @@ board.gemmini = GemminiRocc(
     trace_file=args.trace,
     togsim_trace_file=args.togsim_trace,
     serial=args.serial,
+    host_context=0,
     **gemmini_overrides(args),
 )
 board.gemmini.dma = board.get_io_bus().cpu_side_ports
@@ -147,5 +158,9 @@ class SwitchAfterBoot(ExitHandler, hypercall=ExitHypercall.AFTER_BOOT):
 
 
 simulator = Simulator(board=board)
+if args.validate_only:
+    simulator._instantiate()
+    print("SOCM_VALIDATE_OK")
+    raise SystemExit(0)
 simulator.run()
 print("SOCM simulation ended")

@@ -1,7 +1,8 @@
 """RISC-V core + Gemmini (RoCC) SoC in gem5 SE mode or bare metal.
 
     gem5.opt configs/soc/riscv_gemmini_se.py [--cpu minor|timing|o3]
-             [--caches] [--bare-metal] <binary> [args...]
+             [--caches] [--bare-metal] [--num-cores N]
+             [--secondary-binary ELF] [--validate-only] <binary> [args...]
 
 SE mode runs a static riscv64 Linux binary with emulated syscalls.
 --bare-metal runs a bare-metal ELF instead (full system, no OS): it
@@ -10,6 +11,16 @@ starts at its entry point in machine mode with physical memory at
 
 The exit code of the simulated program becomes gem5's exit code; a
 Gemmini model fault ends the run with code 1.
+
+--num-cores N builds N identical cores. Gemmini's RoCC port is wired to
+core 0 only; a RoCC instruction on another core raises an illegal
+instruction exception. With --caches each core has private L1s and all
+share the L2. Bare metal starts every hart at the ELF entry (the test
+startup code parks the others); SE mode needs a process per core, so
+cores 1..N-1 run --secondary-binary.
+
+--validate-only builds and instantiates the system (writing config.ini
+and config.json), prints SOCM_VALIDATE_OK and exits without simulating.
 """
 
 import argparse
@@ -41,10 +52,20 @@ parser.add_argument("--serial", action="store_true",
 parser.add_argument("--bare-metal", action="store_true",
                     help="run a bare-metal ELF (semihosting I/O) instead of "
                          "an SE-mode Linux binary")
+parser.add_argument("--num-cores", type=int, default=1,
+                    help="cores; the NPU is attached to core 0 only")
+parser.add_argument("--secondary-binary", default="",
+                    help="SE mode: program run by cores 1..N-1")
+parser.add_argument("--validate-only", action="store_true",
+                    help="instantiate, write config.json and exit")
 add_gemmini_options(parser)
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
+if args.num_cores < 1:
+    parser.error("--num-cores must be at least 1")
+if args.num_cores > 1 and not args.bare_metal and not args.secondary_binary:
+    parser.error("SE mode with --num-cores > 1 needs --secondary-binary")
 
 system = System()
 system.clk_domain = SrcClockDomain(clock=args.clock,
@@ -55,10 +76,10 @@ system.mem_ranges = [AddrRange(0x80000000 if args.bare_metal else 0,
 
 cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU,
              "o3": RiscvO3CPU}
-system.cpu = cpu_class[args.cpu]()
-if args.rocket:
-    if args.cpu != "minor":
-        parser.error("--rocket requires --cpu minor")
+system.cpu = [cpu_class[args.cpu](cpu_id=i) for i in range(args.num_cores)]
+if args.rocket and args.cpu != "minor":
+    parser.error("--rocket requires --cpu minor")
+for cpu in system.cpu if args.rocket else []:
     # RocketCore.scala:63-66,293,932: two RVC halfwords can be fetched,
     # but IBuf delivers one decoded instruction; EX and WB are scalar.
     # Frontend.scala:84-86 queues five *fetch responses*. Minor buffers
@@ -67,11 +88,11 @@ if args.rocket:
     for width in ("decodeInputWidth", "executeInputWidth",
                   "executeIssueLimit", "executeCommitLimit",
                   "executeMemoryIssueLimit", "executeMemoryCommitLimit"):
-        setattr(system.cpu, width, 1)
+        setattr(cpu, width, 1)
     # Frontend.scala:86,139-146; ICache.scala:354-378: redirect kills
     # the old fetch stream, not its cache refill. A hit may proceed.
-    system.cpu.fetch1RedirectUnderMiss = True
-    system.cpu.fetch1ToFetch2BackwardDelay = 0  # S1 BTB selects next lookup
+    cpu.fetch1RedirectUnderMiss = True
+    cpu.fetch1ToFetch2BackwardDelay = 0  # S1 BTB selects next lookup
 system.membus = SystemXBar()
 if args.bare_metal:
     # Physical addresses with no device (e.g. 0, reached by a wrong-path
@@ -88,38 +109,36 @@ system.gemmini = GemminiRocc(
                              trace_file=args.trace,
                              togsim_trace_file=args.togsim_trace,
                               serial=args.serial,
+                              host_context=0,
                               **gemmini_overrides(args))
 
 if args.caches:
-    # SocmGemminiCalibConfig.dts: 64 sets, 64-byte lines, 16 KiB per L1.
-    system.cpu.icache = Cache(size="16KiB", assoc=4, tag_latency=1,
-                              data_latency=1, response_latency=1,
-                              mshrs=8, tgts_per_mshr=16)
-    if args.rocket:
-        # ICache.scala:360-378: one line refill, independent hit lookup.
-        system.cpu.icache.is_read_only = True
-        system.cpu.icache.mshrs = 1
-        system.cpu.icache.demand_mshr_reserve = 0
-    system.cpu.dcache = Cache(size="16KiB", assoc=4, tag_latency=1,
-                              data_latency=1, response_latency=1,
-                              mshrs=8, tgts_per_mshr=16)
-    if args.rocket:
-        # DCache.scala:311-354,455: lookup in S1, hit/data in S2.
-        system.cpu.dcache.tag_latency = 2
-        system.cpu.dcache.data_latency = 2
-    # SocmGemminiCalibConfig.scala:11: 128-bit system bus. InclusiveCache
-    # Directory lookup, two registered BankedStore read stages (:172-176),
-    # then SourceD response. These are hit stages, not miss penalties.
-    # TileLink reserves A/D for their beats, with no separate header slot
-    # (rocket-chip tilelink/Xbar.scala:388-413, Arbiter.scala:87-114).
+    for cpu in system.cpu:
+        # SocmGemminiCalibConfig.dts: 64 sets, 64-byte lines, 16 KiB per L1.
+        cpu.icache = Cache(size="16KiB", assoc=4, tag_latency=1,
+                           data_latency=1, response_latency=1,
+                           mshrs=8, tgts_per_mshr=16)
+        if args.rocket:
+            # ICache.scala:360-378: one line refill, independent hit lookup.
+            cpu.icache.is_read_only = True
+            cpu.icache.mshrs = 1
+            cpu.icache.demand_mshr_reserve = 0
+        cpu.dcache = Cache(size="16KiB", assoc=4, tag_latency=1,
+                           data_latency=1, response_latency=1,
+                           mshrs=8, tgts_per_mshr=16)
+        if args.rocket:
+            # DCache.scala:311-354,455: lookup in S1, hit/data in S2.
+            cpu.dcache.tag_latency = 2
+            cpu.dcache.data_latency = 2
     system.l2bus = L2XBar(width=16, header_latency=0)
     system.l2cache = Cache(size="512KiB", assoc=8, tag_latency=1,
                            data_latency=2, response_latency=1,
                            mshrs=32, tgts_per_mshr=16)
-    system.cpu.icache_port = system.cpu.icache.cpu_side
-    system.cpu.dcache_port = system.cpu.dcache.cpu_side
-    system.cpu.icache.mem_side = system.l2bus.cpu_side_ports
-    system.cpu.dcache.mem_side = system.l2bus.cpu_side_ports
+    for cpu in system.cpu:
+        cpu.icache_port = cpu.icache.cpu_side
+        cpu.dcache_port = cpu.dcache.cpu_side
+        cpu.icache.mem_side = system.l2bus.cpu_side_ports
+        cpu.dcache.mem_side = system.l2bus.cpu_side_ports
     # Partial-line DMA writes must enter coherence through a cache (as
     # gem5's own IOCache does); a bare requestor on the L2 bus trips the
     # classic-cache check on Modified L1 lines.
@@ -143,11 +162,13 @@ if args.caches:
     system.l2cache.cpu_side = system.l2bus.mem_side_ports
     system.l2cache.mem_side = system.membus.cpu_side_ports
 else:
-    system.cpu.icache_port = system.membus.cpu_side_ports
-    system.cpu.dcache_port = system.membus.cpu_side_ports
+    for cpu in system.cpu:
+        cpu.icache_port = system.membus.cpu_side_ports
+        cpu.dcache_port = system.membus.cpu_side_ports
     system.gemmini.dma = system.membus.cpu_side_ports
 
-system.cpu.createInterruptController()
+for cpu in system.cpu:
+    cpu.createInterruptController()
 
 system.mem_ctrl = MemCtrl()
 system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
@@ -159,11 +180,17 @@ if args.bare_metal:
                                      semihosting=RiscvSemihosting())
 else:
     system.workload = SEWorkload.init_compatible(args.binary)
-    system.cpu.workload = Process(cmd=[args.binary] + args.args)
-system.cpu.createThreads()
+    for i, cpu in enumerate(system.cpu):
+        cmd = [args.binary] + args.args if i == 0 else [args.secondary_binary]
+        cpu.workload = Process(cmd=cmd, pid=100 + i)
+for cpu in system.cpu:
+    cpu.createThreads()
 
 root = Root(full_system=args.bare_metal, system=system)
 m5.instantiate()
+if args.validate_only:
+    print("SOCM_VALIDATE_OK")
+    sys.exit(0)
 event = m5.simulate()
 print(f"Exiting @ tick {m5.curTick()} because {event.getCause()} "
       f"(code {event.getCode()})")

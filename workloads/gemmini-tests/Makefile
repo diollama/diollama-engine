@@ -50,6 +50,27 @@ EXCLUDED += tiled_matmul_ws_igelu tiled_matmul_ws_layernorm \
 # this header set and the upstream include/gemmini.h, so it does not build.
 EXCLUDED += conv_stride transpose_scale
 
+# DATAFLOW selects the tests a fixed-dataflow array can run (gem5
+# --gemmini-dataflow). With ws or os the array ignores the CONFIG_EX
+# dataflow bit (ExecuteController.scala:77,559), so a test that asks for
+# the other dataflow computes with the wrong one and fails its check.
+# NEEDS_OS: the source selects OUTPUT_STATIONARY (or OS in tiled_*);
+# raw_hazard happens to pass on WS too, but it asks for OS.
+# NEEDS_WS: WEIGHT_STATIONARY, LOOP_WS or LOOP_CONV computations. On an
+# OS-only array exactly these fail and the other 23 tests pass (gem5).
+DATAFLOW ?= both
+NEEDS_OS := matmul matmul_os padded raw_hazard template transpose \
+            tiled_matmul_os tiled_matmul_option
+NEEDS_WS := matmul matmul_ws padded tiled_matmul_option \
+            $(filter conv% tiled_matmul_ws%,$(ALL_TESTS))
+ifeq ($(DATAFLOW),ws)
+EXCLUDED += $(NEEDS_OS)
+else ifeq ($(DATAFLOW),os)
+EXCLUDED += $(NEEDS_WS)
+else ifneq ($(DATAFLOW),both)
+$(error DATAFLOW must be both, ws or os)
+endif
+
 TESTS ?= $(filter-out $(EXCLUDED),$(ALL_TESTS))
 
 CFLAGS := -static -O2 -std=gnu99 -march=rv64gc -ffast-math -fno-common \
@@ -80,13 +101,21 @@ CFLAGS := $(filter-out -static,$(CFLAGS)) -mabi=lp64d -mcmodel=medany \
           -DBAREMETAL --specs=picolibc.specs --oslib=semihost --crt0=semihost \
           -Wl,--defsym=__flash=0x80000000 -Wl,--defsym=__flash_size=0x1000000 \
           -Wl,--defsym=__ram=0x81000000 -Wl,--defsym=__ram_size=0x4000000 \
-          -Wl,--defsym=__stack_size=0x10000
+          -Wl,--defsym=__stack_size=0x10000 -Wl,-e,_socm_entry
+# Every hart starts at the ELF entry; socm_start.S parks harts 1..N-1
+# (or runs a test's socm_secondary) above __ram + __ram_size.
+RUNTIME := socm_start.S
 else
 CC := riscv64-linux-gnu-gcc
 endif
 
-# Directed tests kept in this directory.
-LOCAL_TESTS ?= rocc_backpressure
+# Directed tests kept in this directory. multicore needs --num-cores >= 2;
+# socm_idle is the SE --secondary-binary for cores 1..N-1.
+ifeq ($(BAREMETAL),1)
+LOCAL_TESTS ?= rocc_backpressure multicore
+else
+LOCAL_TESTS ?= rocc_backpressure socm_idle
+endif
 
 all: $(TESTS:%=$(OUT)/%) $(LOCAL_TESTS:%=$(OUT)/%)
 
