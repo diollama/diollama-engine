@@ -1513,9 +1513,10 @@ static void trace_lifecycle_and_dma()
     CHECK(handled == issued.size());
     CHECK(read_bytes == 256 && write_bytes == 256);
 
+    /* Per-request mode: one async slice per memory request. */
     std::ostringstream json;
     {
-        ChromeTraceWriter writer(json, 1000.0);
+        ChromeTraceWriter writer(json, 1000.0, true);
         for (const auto &e : rec.commands)
             writer.command(e);
         for (const auto &m : rec.memory_events)
@@ -1526,6 +1527,45 @@ static void trace_lifecycle_and_dma()
     CHECK(count(text, "\"ph\":\"X\"") == n_commands);
     CHECK(count(text, "\"ph\":\"b\"") == handled);
     CHECK(count(text, "\"ph\":\"e\"") == handled);
+
+    /*
+     * Summary mode, with events in simulation order: one slice per command
+     * and direction, whose bytes and requests add up to the requests'.
+     */
+    std::vector<std::pair<Tick, int>> order;
+    for (size_t i = 0; i < rec.commands.size(); ++i)
+        order.emplace_back(rec.commands[i].tick, int(i));
+    for (size_t i = 0; i < rec.memory_events.size(); ++i)
+        order.emplace_back(rec.memory_events[i].tick, -1 - int(i));
+    std::stable_sort(order.begin(), order.end(),
+                     [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::set<std::pair<uint64_t, int>> spans;
+    for (const auto &m : rec.memory_events)
+        spans.emplace(m.command_id, int(m.op));
+    std::ostringstream summary;
+    {
+        ChromeTraceWriter writer(summary, 1000.0);
+        for (const auto &[tick, i] : order) {
+            if (i >= 0)
+                writer.command(rec.commands[size_t(i)]);
+            else
+                writer.memory(rec.memory_events[size_t(-1 - i)]);
+        }
+    }
+    const std::string brief = summary.str();
+    CHECK(brief.front() == '[' && brief.substr(brief.size() - 2) == "]\n");
+    CHECK(count(brief, "\"ph\":\"X\"") == n_commands);
+    CHECK(count(brief, "\"ph\":\"b\"") == spans.size());
+    CHECK(count(brief, "\"ph\":\"e\"") == spans.size());
+    uint64_t span_bytes = 0, span_requests = 0;
+    for (size_t at = brief.find("\"bytes\":"); at != std::string::npos;
+         at = brief.find("\"bytes\":", at + 1))
+        span_bytes += std::stoull(brief.substr(at + 8));
+    for (size_t at = brief.find("\"requests\":"); at != std::string::npos;
+         at = brief.find("\"requests\":", at + 1))
+        span_requests += std::stoull(brief.substr(at + 11));
+    CHECK(span_bytes == read_bytes + write_bytes);
+    CHECK(span_requests == handled);
 
     /* TOGSim lines: one INST_ISSUED and one INST_FINISHED per command. */
     std::ostringstream log;

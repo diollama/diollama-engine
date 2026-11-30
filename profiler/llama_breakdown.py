@@ -113,16 +113,48 @@ class Timeline:
         return self.start_us + (cycle - self.origin) * self.cycle_us
 
 
+UNITS = ("LOAD", "EXECUTE", "STORE")
+DMA_OPS = ("DMA_READ", "DMA_WRITE")
+
+
 def npu_view(trace_path):
+    """Busy intervals and start times per Gemmini unit and DMA direction, waits per reason."""
     units, _, waits, dma = load_trace(trace_path)
-    spans = [span for name, sl in units.items() if name != "CONFIG" for span, _ in sl]
-    spans += [(s, e) for _, s, e, _ in dma]
-    commands = sorted(span[0] for name, sl in units.items() if name in UNIT_TRACKS for span, _ in sl)
+    view = {"busy": union([span for name, sl in units.items() if name != "CONFIG" for span, _ in sl]
+                          + [(s, e) for _, s, e, *_ in dma])}
+    for unit in UNITS:
+        slices = units.get(unit, [])
+        view[unit] = {"busy": union([span for span, _ in slices]),
+                      "starts": sorted(span[0] for span, _ in slices)}
+    for op in DMA_OPS:
+        spans = sorted((s, e, b, n) for name, s, e, b, n, _ in dma if name == op)
+        view[op] = {"busy": union([(s, e) for s, e, _, _ in spans]),
+                    "starts": [s for s, *_ in spans], "spans": spans}
     by_reason = defaultdict(list)
     for _, reason, span in waits:
         by_reason[reason].append(span)
-    return {"busy": union(spans), "waits": {k: union(v) for k, v in by_reason.items()},
-            "dma": sorted((s, b) for _, s, _, b in dma), "commands": commands}
+    view["waits"] = {k: union(v) for k, v in by_reason.items()}
+    view["commands"] = sorted(span[0] for name, sl in units.items() if name in UNIT_TRACKS for span, _ in sl)
+    return view
+
+
+def npu_in(view, lo, hi):
+    """What the NPU did in [lo, hi): busy time, per-unit work, DMA traffic, core waits."""
+    win = [[lo, hi]]
+    out = {"npu_busy_us": length(intersect(view["busy"], win)),
+           "waits_us": {k: length(intersect(v, win)) for k, v in view["waits"].items()},
+           "gemmini_commands": count_in(view["commands"], lo, hi)}
+    for unit in UNITS:
+        out[unit] = {"us": length(intersect(view[unit]["busy"], win)),
+                     "commands": count_in(view[unit]["starts"], lo, hi)}
+    for op in DMA_OPS:
+        d = view[op]
+        first, last = bisect_left(d["starts"], lo), bisect_left(d["starts"], hi)
+        out[op] = {"us": length(intersect(d["busy"], win)),
+                   "bytes": sum(b for _, _, b, _ in d["spans"][first:last]),
+                   "requests": sum(n for _, _, _, n in d["spans"][first:last])}
+    out["dma_bytes"] = out["DMA_READ"]["bytes"] + out["DMA_WRITE"]["bytes"]
+    return out
 
 
 def count_in(sorted_starts, lo, hi):
@@ -162,11 +194,7 @@ def breakdown(records_path, stats_path, trace_path=None):
         for r in rows:
             r["us"] = r["cycles"] * tl.cycle_us
             if npu:
-                win = [[tl.us(r["c0"]), tl.us(r["c1"])]]
-                r["npu_busy_us"] = length(intersect(npu["busy"], win))
-                r["waits_us"] = {k: length(intersect(v, win)) for k, v in npu["waits"].items()}
-                r["gemmini_commands"] = count_in(npu["commands"], *win[0])
-                r["dma_bytes"] = sum(b for s, b in npu["dma"] if win[0][0] <= s < win[0][1])
+                r.update(npu_in(npu, tl.us(r["c0"]), tl.us(r["c1"])))
         out_steps.append({
             "step": st["step"],
             "phase": "prefill" if st["step"] == 0 else "decode",
@@ -195,20 +223,32 @@ def aggregate(steps, key):
             a["nodes"] += 1
             a["npu_busy_us"] += r.get("npu_busy_us", 0.0)
             a["parked_us"] += sum(r.get("waits_us", {}).values())
+            for unit in UNITS:
+                a[f"{unit}_us"] += r.get(unit, {}).get("us", 0.0)
+                a[f"{unit}_commands"] += r.get(unit, {}).get("commands", 0)
+            for op in DMA_OPS:
+                a[f"{op}_bytes"] += r.get(op, {}).get("bytes", 0)
+                a[f"{op}_requests"] += r.get(op, {}).get("requests", 0)
     n = max(len(steps), 1)
     return {k: {f: v / n for f, v in a.items()} for k, a in acc.items()}
 
 
+TRACE_COLUMNS = ("NPU busy us", "mvin us (n)", "execute us (n)", "mvout us (n)",
+                 "DMA rd KB", "DMA wr KB", "core parked us")
+
+
 def table(title, rows, total_us, has_trace, limit=None):
-    head = "| name | us | % | M insts | IPC | nodes |" + (" NPU busy us | core parked us |" if has_trace else "")
-    lines = ["", f"## {title}", "", head, "|" + "---|" * (6 + 2 * has_trace)]
+    head = "| name | us | % | M insts | IPC | nodes |" + "".join(f" {c} |" for c in TRACE_COLUMNS * has_trace)
+    lines = ["", f"## {title}", "", head, "|" + "---|" * (6 + len(TRACE_COLUMNS) * has_trace)]
     items = sorted(rows.items(), key=lambda kv: -kv[1]["us"])[:limit]
     for name, a in items:
         ipc = a["insts"] / a["cycles"] if a["cycles"] else 0.0
         line = (f"| {name} | {a['us']:.1f} | {100 * a['us'] / total_us if total_us else 0:.1f} | "
                 f"{a['insts'] / 1e6:.3f} | {ipc:.2f} | {a['nodes']:.0f} |")
         if has_trace:
-            line += f" {a['npu_busy_us']:.1f} | {a['parked_us']:.1f} |"
+            units = "".join(f" {a[f'{u}_us']:.1f} ({a[f'{u}_commands']:.0f}) |" for u in UNITS)
+            line += (f" {a['npu_busy_us']:.1f} |{units} {a['DMA_READ_bytes'] / 1024:.1f} |"
+                     f" {a['DMA_WRITE_bytes'] / 1024:.1f} | {a['parked_us']:.1f} |")
         lines.append(line)
     return lines
 

@@ -121,7 +121,8 @@ NpuBridge::init()
         traceFile.open(simout.resolve(params().trace_file));
         fatal_if(!traceFile, "%s: cannot open trace file", name());
         tracer = std::make_unique<npu::ChromeTraceWriter>(
-            traceFile, double(sim_clock::as_int::us));
+            traceFile, double(sim_clock::as_int::us),
+            params().trace_dma_requests);
         traceSinks.add(tracer.get());
         registerExitCallback([this] { tracer->finish(); });
     }

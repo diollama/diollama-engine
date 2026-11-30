@@ -55,6 +55,9 @@ parser.add_argument("--cpu", choices=["minor", "timing", "o3"],
                     default="minor")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--trace", default="")
+parser.add_argument("--trace-dma-requests", action="store_true",
+                    help="with --trace: one DMA slice per request instead of "
+                         "one per command and direction")
 parser.add_argument("--togsim-trace", default="")
 parser.add_argument("--serial", action="store_true")
 parser.add_argument("--num-cores", type=int, default=1)
@@ -134,6 +137,7 @@ board.set_kernel_disk_workload(**params)
 # memory through its coherent I/O cache.
 board.gemmini = GemminiRocc(
     trace_file=args.trace,
+    trace_dma_requests=args.trace_dma_requests,
     togsim_trace_file=args.togsim_trace,
     serial=args.serial,
     host_context=0,

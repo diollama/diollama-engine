@@ -1,15 +1,18 @@
 /*
  * ChromeTrace.cc - Chrome trace JSON writer (see ChromeTrace.h).
  *
- * Track ids (tid): unit + 1 for the four command units, DMA_TID for memory,
+ * Track ids (tid): unit + 1 for the four command units, DMA_TID for memory
+ * (one span per command and direction, or one per request),
  * HART_TID + hart for host threads (named on first use).
  * Every name written is a static ASCII mnemonic, so no JSON escaping is
  * needed.
  */
 #include "npu/ChromeTrace.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <vector>
 
 namespace socmulator::npu
 {
@@ -26,8 +29,18 @@ int tid(Unit unit) { return int(unit) + 1; }
 
 } /* anonymous namespace */
 
-ChromeTraceWriter::ChromeTraceWriter(std::ostream &out, double ticks_per_us)
-    : out_(out), ticks_per_us_(ticks_per_us)
+/* Earliest request of a command, over both directions. */
+Tick ChromeTraceWriter::start(const std::array<DmaSpan, 2> &spans)
+{
+    if (!spans[0].requests)
+        return spans[1].first;
+    if (!spans[1].requests)
+        return spans[0].first;
+    return std::min(spans[0].first, spans[1].first);
+}
+
+ChromeTraceWriter::ChromeTraceWriter(std::ostream &out, double ticks_per_us, bool dma_requests)
+    : out_(out), ticks_per_us_(ticks_per_us), dma_requests_(dma_requests)
 {
     out_ << "[";
     char line[160];
@@ -49,6 +62,22 @@ void ChromeTraceWriter::finish()
 {
     if (closed_)
         return;
+    /*
+     * A command's requests can outlive its Retired event (MVOUT posts
+     * writes), so summary spans are complete only at the end of the run.
+     */
+    std::vector<uint64_t> ids;
+    ids.reserve(dma_.size());
+    for (const auto &[id, spans] : dma_)
+        ids.push_back(id);
+    std::sort(ids.begin(), ids.end(), [this](uint64_t a, uint64_t b) {
+        return start(dma_[a]) < start(dma_[b]);
+    });
+    for (const uint64_t id : ids)
+        for (int dir = 0; dir < 2; ++dir)
+            if (dma_[id][dir].requests)
+                emit_dma(id, dir == 0 ? MemoryOp::Read : MemoryOp::Write, dma_[id][dir]);
+    dma_.clear();
     out_ << "\n]\n";
     out_.flush();
     closed_ = true;
@@ -96,6 +125,7 @@ void ChromeTraceWriter::command(const CommandEvent &e)
         issued_.erase(issued);
     if (accepted != accepted_.end())
         accepted_.erase(accepted);
+
 }
 
 void ChromeTraceWriter::hart_wait(uint32_t hart, const char *name, Tick start, Tick end)
@@ -116,8 +146,60 @@ void ChromeTraceWriter::hart_wait(uint32_t hart, const char *name, Tick start, T
     emit(line);
 }
 
-/* One async slice per request: "b" when issued, "e" when handled. */
+/*
+ * Summary mode: fold each request into its command's span for that
+ * direction; finish() writes the spans.
+ */
 void ChromeTraceWriter::memory(const MemoryEvent &e)
+{
+    if (dma_requests_) {
+        memory_request(e);
+        return;
+    }
+    DmaSpan &span = dma_[e.command_id][e.op == MemoryOp::Read ? 0 : 1];
+    if (!e.done) {
+        if (span.requests == 0)
+            span.first = e.tick;
+        ++span.requests;
+        request_issued_[e.request_id] = e.tick;
+        return;
+    }
+    const auto issued = request_issued_.find(e.request_id);
+    if (issued != request_issued_.end()) {
+        const Tick latency = e.tick - issued->second;
+        span.latency_sum += latency;
+        span.latency_max = latency > span.latency_max ? latency : span.latency_max;
+        request_issued_.erase(issued);
+    }
+    span.bytes += e.size;
+    span.last = e.tick > span.last ? e.tick : span.last;
+}
+
+/* One async slice per command and direction, args summarising its requests. */
+void ChromeTraceWriter::emit_dma(uint64_t command_id, MemoryOp op, const DmaSpan &s)
+{
+    const char *name = op == MemoryOp::Read ? "DMA_READ" : "DMA_WRITE";
+    const Tick  end  = s.last > s.first ? s.last : s.first;
+    char        line[400];
+    ++dma_id_;
+    std::snprintf(line, sizeof line,
+                  "{\"ph\":\"b\",\"cat\":\"dma\",\"pid\":1,\"tid\":%d,"
+                  "\"id\":%" PRIu64 ",\"name\":\"%s\",\"ts\":%.6f,"
+                  "\"args\":{\"command_id\":%" PRIu64 ",\"bytes\":%" PRIu64
+                  ",\"requests\":%" PRIu32 ",\"mean_latency_us\":%.6f"
+                  ",\"max_latency_us\":%.6f}}",
+                  DMA_TID, dma_id_, name, us(s.first), command_id, s.bytes, s.requests,
+                  us(s.latency_sum) / s.requests, us(s.latency_max));
+    emit(line);
+    std::snprintf(line, sizeof line,
+                  "{\"ph\":\"e\",\"cat\":\"dma\",\"pid\":1,\"tid\":%d,"
+                  "\"id\":%" PRIu64 ",\"name\":\"%s\",\"ts\":%.6f}",
+                  DMA_TID, dma_id_, name, us(end));
+    emit(line);
+}
+
+/* Per-request mode: one async slice per request, "b" when issued, "e" when handled. */
+void ChromeTraceWriter::memory_request(const MemoryEvent &e)
 {
     char line[320];
     std::snprintf(line, sizeof line,

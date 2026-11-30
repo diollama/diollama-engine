@@ -65,6 +65,11 @@ class NpuBridge(ClockedObject):
     trace_file = Param.String(
         "", "Chrome/Perfetto trace JSON in the output dir ('' = off)"
     )
+    trace_dma_requests = Param.Bool(
+        False,
+        "Trace every DMA request; default is one DMA slice per command and "
+        "direction with its bytes, request count and latencies",
+    )
     togsim_trace_file = Param.String(
         "", "TOGSim-format instruction trace in the output dir ('' = off)"
     )

@@ -7,7 +7,13 @@
  *   track      CONFIG / LOAD / EXECUTE / STORE   one slice per command,
  *                                                 Issued -> Retired
  *   track      DMA                                one async slice per
- *                                                 memory request
+ *                                                 command and direction
+ *                                                 (first issue -> last
+ *                                                 completion; args: bytes,
+ *                                                 requests, mean and max
+ *                                                 request latency), or per
+ *                                                 memory request with
+ *                                                 @dma_requests
  *   track      HART n                             host-side waits, e.g. a
  *                                                 fence held by the device
  *
@@ -17,6 +23,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <ostream>
 #include <unordered_map>
@@ -29,7 +36,7 @@ namespace socmulator::npu
 class ChromeTraceWriter final : public TraceSink
 {
 public:
-    ChromeTraceWriter(std::ostream &out, double ticks_per_us);
+    ChromeTraceWriter(std::ostream &out, double ticks_per_us, bool dma_requests = false);
     ~ChromeTraceWriter();
 
     ChromeTraceWriter(const ChromeTraceWriter &)            = delete;
@@ -45,17 +52,36 @@ public:
     void finish();
 
 private:
+    struct DmaSpan
+    {
+        Tick     first       = 0;
+        Tick     last        = 0;
+        uint64_t bytes       = 0;
+        uint32_t requests    = 0;
+        Tick     latency_sum = 0;
+        Tick     latency_max = 0;
+    };
+
     void   emit(const char *json);
+    void   memory_request(const MemoryEvent &event);
+    void   emit_dma(uint64_t command_id, MemoryOp op, const DmaSpan &span);
+    static Tick start(const std::array<DmaSpan, 2> &spans);
     double us(Tick tick) const noexcept { return double(tick) / ticks_per_us_; }
 
     std::ostream &out_;
     double        ticks_per_us_;
+    bool          dma_requests_;
     bool          first_  = true;
     bool          closed_ = false;
+    uint64_t      dma_id_ = 0;
 
     std::unordered_map<uint64_t, Tick> accepted_;   /* command_id -> tick */
     std::unordered_map<uint64_t, Tick> issued_;
     std::unordered_map<uint32_t, bool> hart_named_;
+
+    /* Summary mode: per command, one span per direction (0 read, 1 write). */
+    std::unordered_map<uint64_t, std::array<DmaSpan, 2>> dma_;
+    std::unordered_map<uint64_t, Tick>                   request_issued_;
 };
 
 } /* namespace socmulator::npu */

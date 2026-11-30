@@ -32,10 +32,14 @@ def block(final_tick, cycles, commands):
 STATS = block(4_000_000, 4000, 0) + block(5_000_000, 1000, 3) + block(5_500_000, 500, 1)
 
 # Step 0 starts at tick 4e6 (4 us); node Qcur-0 covers cycles 1100..1400,
-# i.e. 4.1..4.4 us. One EXECUTE command and one fence wait fall inside it.
+# i.e. 4.1..4.4 us. One EXECUTE command, one per-command DMA read span
+# (4 requests, 256 B) and one fence wait fall inside it.
 TRACE = [
-    {"ph": "M", "name": "thread_name", "tid": 2, "args": {"name": "EXECUTE"}},
-    {"ph": "X", "tid": 2, "name": "COMPUTE", "ts": 4.2, "dur": 0.1, "args": {}},
+    {"ph": "M", "name": "thread_name", "tid": 3, "args": {"name": "EXECUTE"}},
+    {"ph": "X", "tid": 3, "name": "COMPUTE_PRELOADED", "ts": 4.2, "dur": 0.1, "args": {}},
+    {"ph": "b", "tid": 5, "id": 1, "name": "DMA_READ", "ts": 4.12,
+     "args": {"bytes": 256, "requests": 4, "mean_latency_us": 0.01}},
+    {"ph": "e", "tid": 5, "id": 1, "name": "DMA_READ", "ts": 4.16},
     {"ph": "X", "tid": 16, "name": "FENCE_WAIT", "ts": 4.25, "dur": 0.05},
 ]
 
@@ -77,9 +81,15 @@ class LlamaBreakdownTest(unittest.TestCase):
 
     def test_trace_split_inside_a_node(self):
         q = self.run_breakdown()["steps"][0]["nodes"][1]
-        self.assertAlmostEqual(q["npu_busy_us"], 0.1)
+        self.assertAlmostEqual(q["npu_busy_us"], 0.14)
         self.assertAlmostEqual(q["waits_us"]["FENCE_WAIT"], 0.05)
         self.assertEqual(q["gemmini_commands"], 1)
+        self.assertEqual(q["EXECUTE"]["commands"], 1)
+        self.assertAlmostEqual(q["EXECUTE"]["us"], 0.1)
+        self.assertEqual(q["LOAD"]["commands"], 0)
+        self.assertEqual((q["DMA_READ"]["bytes"], q["DMA_READ"]["requests"]), (256, 4))
+        self.assertAlmostEqual(q["DMA_READ"]["us"], 0.04)
+        self.assertEqual(q["dma_bytes"], 256)
 
     def test_tokens_and_report(self):
         r = self.run_breakdown()
@@ -88,6 +98,7 @@ class LlamaBreakdownTest(unittest.TestCase):
         report = lb.markdown(r)
         self.assertIn("## Ops, decode (mean per token)", report)
         self.assertIn("| result_output |", report)
+        self.assertIn("execute us (n)", report)
 
     def test_too_few_stats_blocks(self):
         (self.dir / "stats.txt").write_text(block(5_000_000, 1000, 3))

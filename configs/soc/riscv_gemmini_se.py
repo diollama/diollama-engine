@@ -58,6 +58,9 @@ parser.add_argument("--caches", action="store_true",
 parser.add_argument("--trace", default="",
                     help="write a Chrome/Perfetto trace JSON to this file "
                          "in the output directory")
+parser.add_argument("--trace-dma-requests", action="store_true",
+                    help="with --trace: one DMA slice per request instead of "
+                         "one per command and direction")
 parser.add_argument("--togsim-trace", default="",
                     help="write a TOGSim-format instruction trace to this "
                          "file in the output directory")
@@ -126,6 +129,7 @@ if args.bare_metal:
 system.gemmini = GemminiRocc(
                              dma_min_response_cycles=12 if args.rocket and args.caches else 0,
                              trace_file=args.trace,
+                             trace_dma_requests=args.trace_dma_requests,
                              togsim_trace_file=args.togsim_trace,
                               serial=args.serial,
                               host_context=0,

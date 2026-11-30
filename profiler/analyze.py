@@ -63,11 +63,17 @@ def intersect(a, b):
     return out
 
 
-def percentile(values, p):
-    if not values:
+def weighted_percentile(pairs, p):
+    """Percentile of (value, weight) pairs; a per-command DMA span weighs its requests."""
+    if not pairs:
         return 0.0
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(p / 100 * len(ordered)))]
+    ordered = sorted(pairs)
+    target, seen = p / 100 * sum(w for _, w in ordered), 0
+    for value, weight in ordered:
+        seen += weight
+        if seen >= target:
+            return value
+    return ordered[-1][0]
 
 
 def load_trace(path):
@@ -88,12 +94,16 @@ def load_trace(path):
             elif e["name"] in LOOP_NAMES:
                 loops.append(span)
             elif track.get(e["tid"]) in units:
-                units[track[e["tid"]]].append((span, e.get("args", {})))
+                units[track[e["tid"]]].append((span, {**e.get("args", {}), "name": e["name"]}))
         elif ph == "b":
             dma_open[e["id"]] = e
         elif ph == "e" and e["id"] in dma_open:
             begin = dma_open.pop(e["id"])
-            dma.append((begin["name"], begin["ts"], e["ts"], begin["args"]["bytes"]))
+            args = begin["args"]
+            # One request, or a per-command span summarising `requests` of them.
+            requests = args.get("requests", 1)
+            latency = args.get("mean_latency_us", e["ts"] - begin["ts"])
+            dma.append((begin["name"], begin["ts"], e["ts"], args["bytes"], requests, latency))
     return units, loops, waits, dma
 
 
@@ -161,7 +171,7 @@ def analyze(trace_path, stats_path, block=-1):
 
     every = [span for name, slices in units.items() if name != "CONFIG"
              for span, _ in slices]
-    every += [(start, end) for _, start, end, _ in dma]
+    every += [(start, end) for _, start, end, *_ in dma]
     active = (min(end_us, max(e for _, e in every)) -
               max(start_us, min(s for s, _ in every))) if every else 0.0
 
@@ -179,7 +189,7 @@ def analyze(trace_path, stats_path, block=-1):
             "utilization_active": busy / active if active else 0.0,
             "mean_queue_wait_us": sum(queue) / len(queue) if queue else 0.0,
         }
-    npu_spans += [(start, end) for _, start, end, _ in dma]
+    npu_spans += [(start, end) for _, start, end, *_ in dma]
     npu_busy = intersect(union(npu_spans), window)
 
     parked = intersect(union([span for _, _, span in waits]), window)
@@ -203,17 +213,18 @@ def analyze(trace_path, stats_path, block=-1):
 
     dma_report = {}
     for op in ("DMA_READ", "DMA_WRITE"):
-        reqs = [(s, e, b) for name, s, e, b in dma if name == op]
-        total = sum(b for _, _, b in reqs)
-        lat = [e - s for s, e, _ in reqs]
-        busy = length(union([(s, e) for s, e, _ in reqs]))
+        spans = [d for d in dma if d[0] == op]
+        requests = sum(d[4] for d in spans)
+        total = sum(d[3] for d in spans)
+        lat = [(d[5], d[4]) for d in spans]     # (mean latency, requests)
+        busy = length(union([(d[1], d[2]) for d in spans]))
         dma_report[op] = {
-            "requests": len(reqs),
+            "requests": requests,
             "bytes": total,
             "bandwidth_gbps_over_sim": total / sim_us / 1e3 if sim_us else 0.0,
             "bandwidth_gbps_while_active": total / busy / 1e3 if busy else 0.0,
-            "mean_latency_ns": 1e3 * sum(lat) / len(lat) if lat else 0.0,
-            "p95_latency_ns": 1e3 * percentile(lat, 95),
+            "mean_latency_ns": 1e3 * sum(m * n for m, n in lat) / requests if requests else 0.0,
+            "p95_latency_ns": 1e3 * weighted_percentile(lat, 95),
         }
 
     cycles, ipc = busiest_core(stats)
