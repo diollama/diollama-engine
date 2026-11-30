@@ -1,8 +1,9 @@
 """RISC-V core + Gemmini (RoCC) SoC in gem5 SE mode or bare metal.
 
-    gem5.opt configs/soc/riscv_gemmini_se.py [--cpu minor|timing|o3]
-             [--caches] [--bare-metal] [--num-cores N]
-             [--secondary-binary ELF] [--validate-only] <binary> [args...]
+    gem5.opt configs/soc/riscv_gemmini_se.py [--cpu atomic|minor|timing|o3]
+             [--switch-to minor|o3] [--caches] [--bare-metal] [--num-cores N]
+             [--secondary-binary ELF] [--env KEY=VALUE] [--validate-only]
+             <binary> [args...]
 
 SE mode runs a static riscv64 Linux binary with emulated syscalls.
 --bare-metal runs a bare-metal ELF instead (full system, no OS): it
@@ -21,6 +22,13 @@ cores 1..N-1 run --secondary-binary.
 
 --validate-only builds and instantiates the system (writing config.ini
 and config.json), prints SOCM_VALIDATE_OK and exits without simulating.
+
+A guest m5_work_begin (workloads/llama/socm_roi.h) starts the region of
+interest: gem5 dumps the stats gathered so far (the pre-ROI block) and
+resets them. With --switch-to the cores also switch there from --cpu to
+the detailed model, so a run can fast-forward start-up (e.g. model load)
+on --cpu atomic and time only the ROI. Results are unchanged by the
+switch; atomic cycle counts are not timing.
 """
 
 import argparse
@@ -32,7 +40,13 @@ from m5.objects import *
 from gemmini_options import add_gemmini_options, gemmini_overrides
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--cpu", choices=["minor", "timing", "o3"], default="minor")
+parser.add_argument("--cpu", choices=["atomic", "minor", "timing", "o3"],
+                    default="minor")
+parser.add_argument("--switch-to", choices=["minor", "o3"], default="",
+                    help="start on --cpu, switch to this CPU at the guest's "
+                         "m5_work_begin")
+parser.add_argument("--env", action="append", default=[],
+                    help="SE mode: KEY=VALUE environment of the program")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--rocket", action="store_true",
                     help="shape the Minor core like Rocket (needs --cpu minor)")
@@ -70,16 +84,21 @@ if args.num_cores > 1 and not args.bare_metal and not args.secondary_binary:
 system = System()
 system.clk_domain = SrcClockDomain(clock=args.clock,
                                    voltage_domain=VoltageDomain())
-system.mem_mode = "timing"
+system.mem_mode = "atomic" if args.cpu == "atomic" else "timing"
 system.mem_ranges = [AddrRange(0x80000000 if args.bare_metal else 0,
                                size="2GiB")]
 
-cpu_class = {"minor": RiscvMinorCPU, "timing": RiscvTimingSimpleCPU,
-             "o3": RiscvO3CPU}
+cpu_class = {"atomic": RiscvAtomicSimpleCPU, "minor": RiscvMinorCPU,
+             "timing": RiscvTimingSimpleCPU, "o3": RiscvO3CPU}
 system.cpu = [cpu_class[args.cpu](cpu_id=i) for i in range(args.num_cores)]
-if args.rocket and args.cpu != "minor":
-    parser.error("--rocket requires --cpu minor")
-for cpu in system.cpu if args.rocket else []:
+switch_cpus = [cpu_class[args.switch_to](cpu_id=i, switched_out=True)
+               for i in range(args.num_cores)] if args.switch_to else []
+if switch_cpus:
+    system.switch_cpus = switch_cpus
+detailed_cpus = switch_cpus or system.cpu
+if args.rocket and (args.switch_to or args.cpu) != "minor":
+    parser.error("--rocket requires --cpu minor or --switch-to minor")
+for cpu in detailed_cpus if args.rocket else []:
     # RocketCore.scala:63-66,293,932: two RVC halfwords can be fetched,
     # but IBuf delivers one decoded instruction; EX and WB are scalar.
     # Frontend.scala:84-86 queues five *fetch responses*. Minor buffers
@@ -135,6 +154,10 @@ if args.caches:
                            data_latency=2, response_latency=1,
                            mshrs=32, tgts_per_mshr=16)
     for cpu in system.cpu:
+        if switch_cpus:
+            # takeOverFrom() moves the table walker ports to the new core.
+            cpu.mmu.connectWalkerPorts(system.l2bus.cpu_side_ports,
+                                       system.l2bus.cpu_side_ports)
         cpu.icache_port = cpu.icache.cpu_side
         cpu.dcache_port = cpu.dcache.cpu_side
         cpu.icache.mem_side = system.l2bus.cpu_side_ports
@@ -163,11 +186,14 @@ if args.caches:
     system.l2cache.mem_side = system.membus.cpu_side_ports
 else:
     for cpu in system.cpu:
+        if switch_cpus:
+            cpu.mmu.connectWalkerPorts(system.membus.cpu_side_ports,
+                                       system.membus.cpu_side_ports)
         cpu.icache_port = system.membus.cpu_side_ports
         cpu.dcache_port = system.membus.cpu_side_ports
     system.gemmini.dma = system.membus.cpu_side_ports
 
-for cpu in system.cpu:
+for cpu in system.cpu + switch_cpus:
     cpu.createInterruptController()
 
 system.mem_ctrl = MemCtrl()
@@ -183,15 +209,33 @@ else:
     for i, cpu in enumerate(system.cpu):
         cmd = [args.binary] + args.args if i == 0 else [args.secondary_binary]
         cpu.workload = Process(cmd=cmd, pid=100 + i)
-for cpu in system.cpu:
+        if args.env:
+            cpu.workload.env = args.env
+    for i, cpu in enumerate(switch_cpus):
+        cpu.workload = system.cpu[i].workload
+for cpu in system.cpu + switch_cpus:
     cpu.createThreads()
+system.exit_on_work_items = True
 
 root = Root(full_system=args.bare_metal, system=system)
 m5.instantiate()
 if args.validate_only:
     print("SOCM_VALIDATE_OK")
     sys.exit(0)
-event = m5.simulate()
+switched = False
+while True:
+    event = m5.simulate()
+    if event.getCause() == "workbegin":
+        m5.stats.dump()
+        m5.stats.reset()
+        if switch_cpus and not switched:
+            m5.switchCpus(system, list(zip(system.cpu, switch_cpus)))
+            switched = True
+            print(f"SOCM switched to {args.switch_to} @ tick {m5.curTick()}")
+        continue
+    if event.getCause() == "workend":
+        continue
+    break
 print(f"Exiting @ tick {m5.curTick()} because {event.getCause()} "
       f"(code {event.getCode()})")
 sys.exit(event.getCode())
