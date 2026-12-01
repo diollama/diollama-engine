@@ -186,6 +186,9 @@ int main(int argc, char **argv) {
 
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers       = ngl;
+    // read() the weights into their buffers: gem5 SE copies a read on the host, while a copy out
+    // of an mmap is simulated memcpy, instruction by instruction, before the measured steps.
+    model_params.use_mmap           = false;
     llama_model *model              = llama_model_load_from_file(model_path.c_str(), model_params);
     if (model == nullptr) {
         fprintf(stderr, "error: unable to load model %s\n", model_path.c_str());
