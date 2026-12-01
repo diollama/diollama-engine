@@ -31,7 +31,12 @@ NPU_PRESET=$NPU_PRESET BUILD_DIR=$lib_dir \
 
 cxx=$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")$/\1/p' "$lib_dir"/CMakeFiles/*/CMakeCXXCompiler.cmake | head -1)
 mapfile -t libs < <(find "$lib_dir" -name 'lib*.a' | sort)
-"$cxx" -O2 -std=c++17 -static \
+# A build with OpenMP on (GGML_GEMMINI_ENABLE_OPENMP) needs libgomp in the link; others link as before.
+omp=()
+if grep -qa GOMP_parallel "${libs[@]}"; then
+    omp=(-fopenmp)
+fi
+"$cxx" -O2 -std=c++17 -static "${omp[@]}" \
     -I"$src/include" -I"$src/ggml/include" -I"$here" \
     "$here/socm_llama_bench.cpp" -o "$out/socm-llama-bench" \
     -Wl,--start-group "${libs[@]}" -Wl,--end-group -lpthread -lm

@@ -1,10 +1,10 @@
 // SoCmulator measurement harness for llama.cpp. It uses only the public
-// llama.h / ggml API, so llama.cpp itself stays unmodified: one thread,
+// llama.h / ggml API, so llama.cpp itself stays unmodified: -t threads (one per core, default 1),
 // greedy decoding, one ROI stats block per step (step 0 = prompt prefill
 // plus the first sampled token, then one step per generated token) and,
 // with --ops, one record per evaluated ggml graph node (cb_eval).
 //
-//   socm-llama-bench -m model.gguf [-n n_predict] [-p prompt] [--ngl N]
+//   socm-llama-bench -m model.gguf [-n n_predict] [-p prompt] [--ngl N] [-t threads]
 //                    [-f FILE --n-prompt L [--offset K]]
 //                    [--ops] [--records FILE] [--no-roi]
 //
@@ -83,7 +83,7 @@ void put_field(FILE *f, const char *s) {
 
 void usage(const char *argv0) {
     fprintf(stderr,
-            "usage: %s -m model.gguf [-n n_predict] [-p prompt | -f FILE --n-prompt L [--offset K]] [--ngl N]\n"
+            "usage: %s -m model.gguf [-n n_predict] [-p prompt | -f FILE --n-prompt L [--offset K]] [--ngl N] [-t threads]\n"
             "       [--ops] [--records FILE] [--no-roi]\n",
             argv0);
 }
@@ -144,6 +144,7 @@ int main(int argc, char **argv) {
     int         offset       = 0;
     int         n_predict    = 16;
     int         ngl          = 99;
+    int         threads      = 1;
     bool        ops          = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -161,6 +162,8 @@ int main(int argc, char **argv) {
             n_file = std::atoi(argv[++i]);
         } else if (a == "--offset" && has_next) {
             offset = std::atoi(argv[++i]);
+        } else if (a == "-t" && has_next) {
+            threads = std::atoi(argv[++i]);
         } else if (a == "--ngl" && has_next) {
             ngl = std::atoi(argv[++i]);
         } else if (a == "--records" && has_next) {
@@ -174,7 +177,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (model_path.empty() || n_predict < 1 || (!prompt_file.empty() && (n_file < 1 || offset < 0))) {
+    if (model_path.empty() || n_predict < 1 || threads < 1 || (!prompt_file.empty() && (n_file < 1 || offset < 0))) {
         usage(argv[0]);
         return 2;
     }
@@ -205,8 +208,8 @@ int main(int argc, char **argv) {
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx                = n_prompt + n_predict;
     ctx_params.n_batch              = n_prompt;
-    ctx_params.n_threads            = 1;
-    ctx_params.n_threads_batch      = 1;
+    ctx_params.n_threads            = threads;
+    ctx_params.n_threads_batch      = threads;
     ctx_params.no_perf              = false;
     if (ops) {
         ctx_params.cb_eval           = on_node;

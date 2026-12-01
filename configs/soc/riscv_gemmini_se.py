@@ -17,8 +17,10 @@ Gemmini model fault ends the run with code 1.
 core 0 only; a RoCC instruction on another core raises an illegal
 instruction exception. With --caches each core has private L1s and all
 share the L2. Bare metal starts every hart at the ELF entry (the test
-startup code parks the others); SE mode needs a process per core, so
-cores 1..N-1 run --secondary-binary.
+startup code parks the others). In SE mode, with --secondary-binary cores
+1..N-1 each run that program; without it every core holds the one process,
+which starts on core 0 and whose threads gem5 places on the idle cores as the
+program creates them (as gem5's se.py runs a multithreaded program).
 
 --validate-only builds and instantiates the system (writing config.ini
 and config.json), prints SOCM_VALIDATE_OK and exits without simulating.
@@ -77,7 +79,8 @@ parser.add_argument("--bare-metal", action="store_true",
 parser.add_argument("--num-cores", type=int, default=1,
                     help="cores; the NPU is attached to core 0 only")
 parser.add_argument("--secondary-binary", default="",
-                    help="SE mode: program run by cores 1..N-1")
+                    help="SE mode: program run by cores 1..N-1; without it the "
+                         "cores take the one program's threads")
 parser.add_argument("--validate-only", action="store_true",
                     help="instantiate, write config.json and exit")
 add_gemmini_options(parser)
@@ -86,8 +89,6 @@ parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 if args.num_cores < 1:
     parser.error("--num-cores must be at least 1")
-if args.num_cores > 1 and not args.bare_metal and not args.secondary_binary:
-    parser.error("SE mode with --num-cores > 1 needs --secondary-binary")
 
 system = System()
 system.clk_domain = SrcClockDomain(clock=args.clock,
@@ -218,9 +219,12 @@ if args.bare_metal:
                                      semihosting=RiscvSemihosting())
 else:
     system.workload = SEWorkload.init_compatible(args.binary)
+    main = Process(cmd=[args.binary] + args.args, pid=100)
     for i, cpu in enumerate(system.cpu):
-        cmd = [args.binary] + args.args if i == 0 else [args.secondary_binary]
-        cpu.workload = Process(cmd=cmd, pid=100 + i)
+        if i and args.secondary_binary:
+            cpu.workload = Process(cmd=[args.secondary_binary], pid=100 + i)
+        else:
+            cpu.workload = main
         if args.env:
             cpu.workload.env = args.env
     for i, cpu in enumerate(switch_cpus):
