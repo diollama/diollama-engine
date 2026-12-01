@@ -1,7 +1,7 @@
 """RISC-V core + Gemmini (RoCC) SoC in gem5 SE mode or bare metal.
 
     gem5.opt configs/soc/riscv_gemmini_se.py [--cpu atomic|minor|timing|o3]
-             [--switch-to minor|o3] [--caches] [--bare-metal] [--num-cores N]
+             [--switch-to minor|timing|o3] [--caches] [--bare-metal] [--num-cores N]
              [--secondary-binary ELF] [--env KEY=VALUE] [--validate-only]
              <binary> [args...]
 
@@ -42,7 +42,7 @@ from gemmini_options import add_gemmini_options, gemmini_overrides
 parser = argparse.ArgumentParser()
 parser.add_argument("--cpu", choices=["atomic", "minor", "timing", "o3"],
                     default="minor")
-parser.add_argument("--switch-to", choices=["minor", "o3"], default="",
+parser.add_argument("--switch-to", choices=["minor", "timing", "o3"], default="",
                     help="start on --cpu, switch to this CPU at the guest's "
                          "m5_work_begin")
 parser.add_argument("--env", action="append", default=[],
@@ -61,6 +61,11 @@ parser.add_argument("--trace", default="",
 parser.add_argument("--trace-dma-requests", action="store_true",
                     help="with --trace: one DMA slice per request instead of "
                          "one per command and direction")
+parser.add_argument("--function-trace", action="store_true",
+                    help="write ftrace.<cpu> in the output directory: the tick "
+                         "at which each committed instruction entered another "
+                         "function (the binary's symbols), from the timed CPU "
+                         "only, so with --switch-to it covers the ROI")
 parser.add_argument("--togsim-trace", default="",
                     help="write a TOGSim-format instruction trace to this "
                          "file in the output directory")
@@ -196,6 +201,9 @@ else:
         cpu.icache_port = system.membus.cpu_side_ports
         cpu.dcache_port = system.membus.cpu_side_ports
     system.gemmini.dma = system.membus.cpu_side_ports
+
+for cpu in detailed_cpus:
+    cpu.function_trace = args.function_trace
 
 for cpu in system.cpu + switch_cpus:
     cpu.createInterruptController()

@@ -307,6 +307,126 @@ def perfetto(r, stats_path, trace_path, out):
     Path(out).write_text(json.dumps(events))
 
 
+DMA_BIN_US = 1.0
+# Function-trace stages: a call of a root symbol (mangled) and everything it calls, until the
+# function that called it runs again. Activation quantization covers every algorithm
+# (tensor, token, block, ExSIA, stripe), which all enter through quantize_activation.
+STAGES = {"quantize": re.compile(r"6quants19quantize_activation")}
+STAGE_TOP = 4
+
+
+def short_name(symbol):
+    """A mangled C++ name as its scopes (_ZN4ggml3npu5quantE... -> ggml::npu::quant), else as is."""
+    m = re.match(r"_ZN?K?(\d.*)", symbol)
+    if not m:
+        return symbol
+    rest, parts = m.group(1), []
+    while rest and rest[0].isdigit():
+        size = re.match(r"\d+", rest).group()
+        start = len(size)
+        parts.append(rest[start:start + int(size)])
+        rest = rest[start + int(size):]
+    return "::".join(parts) or symbol
+
+
+def function_stages(ftrace_path, stages=STAGES):
+    """Calls of each stage's root function in a gem5 function trace (ftrace.<cpu>, one
+    'tick: symbol (ticks)' line per change of function at commit), in us like the trace: per
+    stage [start, end, [[function, us], ...]] with the STAGE_TOP functions it spent most in."""
+    out = {name: [] for name in stages}
+    open_stage, caller, start, spent = None, None, 0.0, defaultdict(float)
+    previous, previous_us = None, 0.0
+    with open(ftrace_path) as lines:
+        for line in lines:
+            tick, sep, rest = line.partition(": ")
+            if not sep or not tick.strip().isdigit():
+                continue
+            us, symbol = int(tick) / 1e6, rest.rsplit(" (", 1)[0].strip()
+            if open_stage and previous is not None:
+                spent[previous] += us - previous_us
+            if open_stage and symbol == caller:
+                top = sorted(spent.items(), key=lambda kv: -kv[1])[:STAGE_TOP]
+                out[open_stage].append([start, us, [[short_name(s), round(t, 3)] for s, t in top]])
+                open_stage = None
+            if not open_stage:
+                for name, root in stages.items():
+                    if root.search(symbol):
+                        open_stage, caller, start, spent = name, previous, us, defaultdict(float)
+                        break
+            previous, previous_us = symbol, us
+    return out
+
+
+def _layer_label(node):
+    if node["layer"] is not None:
+        return f'L{node["layer"]}'
+    if node["kind"] == "result_output":
+        return "LM head"
+    return "sample" if node["op"] == "SAMPLE" else None
+
+
+def timeline(r, stats_path, trace_path, ftrace_path=None):
+    """What ran when over the ROI, in us from its start, for a timeline view.
+
+    steps and layers are [start, end, label]; a layer runs until the next one
+    starts (nodes between layers, such as the input embedding, join the one
+    before, or "input"). nodes are [start, end, kind, name, npu_busy_us].
+    lanes are disjoint [start, end] intervals: cpu (nodes the NPU did no
+    work in), npu (any Gemmini unit or DMA busy), each unit, each DMA
+    direction and core waits. dma holds [bin, bytes] for the nonzero
+    DMA_BIN_US bins, each command's bytes spread evenly over its span. With a
+    gem5 function trace, stages holds function_stages() per stage in the same us.
+    """
+    _, records = load_records(r["records_path"])
+    clocks = [Timeline(stats, st) for st, stats in zip(records, match_blocks(records, load_stats(stats_path)))]
+    origin = clocks[0].us(records[0]["start"][0])
+    view = npu_view(trace_path) if trace_path else None
+
+    def at(us):
+        return round(us - origin, 3)
+
+    def rel(spans):
+        return [[at(a), at(b)] for a, b in spans]
+
+    steps, layers, nodes, cpu = [], [], [], []
+    for st, s, tl in zip(records, r["steps"], clocks):
+        steps.append([at(tl.us(st["start"][0])), at(tl.us(st["end"][0])), f'{s["phase"]} {s["step"]}'])
+        for n in s["nodes"]:
+            a, b = at(tl.us(n["c0"])), at(tl.us(n["c1"]))
+            busy = round(n.get("npu_busy_us", 0.0), 3)
+            nodes.append([a, b, n["kind"], n["name"], busy])
+            if not busy:
+                cpu.append((a, b))
+            label = _layer_label(n)
+            if layers and layers[-1][1] == a and label in (None, layers[-1][2]):
+                layers[-1][1] = b
+            else:
+                layers.append([a, b, label or "input"])
+    lanes = {"cpu": union(cpu)}
+    dma = defaultdict(float)
+    if view:
+        lanes["npu"] = rel(view["busy"])
+        for name in UNITS + DMA_OPS:
+            lanes[name] = rel(view[name]["busy"])
+        lanes["waits"] = rel(union([span for spans in view["waits"].values() for span in spans]))
+        for op in DMA_OPS:
+            for s, e, size, _ in view[op]["spans"]:
+                s, e = s - origin, e - origin
+                first, last = int(s // DMA_BIN_US), int(e // DMA_BIN_US)
+                for i in range(first, last + 1):
+                    part = min(e, (i + 1) * DMA_BIN_US) - max(s, i * DMA_BIN_US)
+                    dma[i] += size * (part / (e - s) if e > s else 1.0)
+    stages = {}
+    if ftrace_path:
+        stages = {name: [[at(a), at(b), top] for a, b, top in spans if b > origin]
+                  for name, spans in function_stages(ftrace_path).items()}
+    return {
+        "has_trace": bool(view), "end": steps[-1][1], "steps": steps, "layers": layers, "nodes": nodes,
+        "lanes": lanes, "stages": stages,
+        "dma_bin_us": DMA_BIN_US, "dma": [[i, round(v)] for i, v in sorted(dma.items()) if v >= 0.5],
+    }
+
+
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("outdir", type=Path)

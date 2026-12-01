@@ -5,7 +5,12 @@
 // with --ops, one record per evaluated ggml graph node (cb_eval).
 //
 //   socm-llama-bench -m model.gguf [-n n_predict] [-p prompt] [--ngl N]
+//                    [-f FILE --n-prompt L [--offset K]]
 //                    [--ops] [--records FILE] [--no-roi]
+//
+// With -f the prompt is tokens K .. K+L of FILE, tokenized with the model's
+// tokenizer, the first of them replaced by BOS when the model adds one: one
+// chunk as llama-perplexity -c L reads it (K = chunk * L).
 //
 // Records go to FILE (default socm_records.tsv) after the ROI ends, one
 // tab-separated line each: kind step node cycle instret op backend shape name
@@ -78,8 +83,54 @@ void put_field(FILE *f, const char *s) {
 
 void usage(const char *argv0) {
     fprintf(stderr,
-            "usage: %s -m model.gguf [-n n_predict] [-p prompt] [--ngl N] [--ops] [--records FILE] [--no-roi]\n",
+            "usage: %s -m model.gguf [-n n_predict] [-p prompt | -f FILE --n-prompt L [--offset K]] [--ngl N]\n"
+            "       [--ops] [--records FILE] [--no-roi]\n",
             argv0);
+}
+
+bool tokenize(const llama_vocab *vocab, const std::string &text, std::vector<llama_token> &out) {
+    const int n = -llama_tokenize(vocab, text.c_str(), text.size(), nullptr, 0, true, true);
+    out.resize(n);
+    return llama_tokenize(vocab, text.c_str(), text.size(), out.data(), out.size(), true, true) >= 0;
+}
+
+// Tokens offset .. offset+n of the file. Only a prefix is tokenized (the whole
+// file would cost minutes on the simulated core), grown until it holds the
+// slice and a margin, so the tokens near the cut are the ones a whole read gives.
+bool read_slice(const llama_vocab *vocab, const std::string &path, int offset, int n,
+                std::vector<llama_token> &out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        fprintf(stderr, "error: cannot read %s\n", path.c_str());
+        return false;
+    }
+    std::string text;
+    char        buf[1 << 16];
+    for (size_t got; (got = fread(buf, 1, sizeof(buf), f)) > 0;) {
+        text.append(buf, got);
+    }
+    fclose(f);
+    const size_t wanted = (size_t) offset + n + 64;
+    std::vector<llama_token> tokens;
+    for (size_t bytes = wanted * 8;; bytes *= 2) {
+        const bool whole = bytes >= text.size();
+        if (!tokenize(vocab, whole ? text : text.substr(0, bytes), tokens)) {
+            fprintf(stderr, "error: failed to tokenize %s\n", path.c_str());
+            return false;
+        }
+        if (tokens.size() >= wanted || whole) {
+            break;
+        }
+    }
+    if (tokens.size() < (size_t) offset + n) {
+        fprintf(stderr, "error: %s has %zu tokens, fewer than %d + %d\n", path.c_str(), tokens.size(), offset, n);
+        return false;
+    }
+    out.assign(tokens.begin() + offset, tokens.begin() + offset + n);
+    if (llama_vocab_get_add_bos(vocab)) {
+        out[0] = llama_vocab_bos(vocab);
+    }
+    return true;
 }
 
 }  // namespace
@@ -88,6 +139,9 @@ int main(int argc, char **argv) {
     std::string model_path;
     std::string prompt       = "Once upon a time";
     std::string records_path = "socm_records.tsv";
+    std::string prompt_file;
+    int         n_file       = 0;
+    int         offset       = 0;
     int         n_predict    = 16;
     int         ngl          = 99;
     bool        ops          = false;
@@ -101,6 +155,12 @@ int main(int argc, char **argv) {
             n_predict = std::atoi(argv[++i]);
         } else if (a == "-p" && has_next) {
             prompt = argv[++i];
+        } else if (a == "-f" && has_next) {
+            prompt_file = argv[++i];
+        } else if (a == "--n-prompt" && has_next) {
+            n_file = std::atoi(argv[++i]);
+        } else if (a == "--offset" && has_next) {
+            offset = std::atoi(argv[++i]);
         } else if (a == "--ngl" && has_next) {
             ngl = std::atoi(argv[++i]);
         } else if (a == "--records" && has_next) {
@@ -114,7 +174,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (model_path.empty() || n_predict < 1) {
+    if (model_path.empty() || n_predict < 1 || (!prompt_file.empty() && (n_file < 1 || offset < 0))) {
         usage(argv[0]);
         return 2;
     }
@@ -130,13 +190,17 @@ int main(int argc, char **argv) {
     }
     const llama_vocab *vocab = llama_model_get_vocab(model);
 
-    const int n_prompt = -llama_tokenize(vocab, prompt.c_str(), prompt.size(), nullptr, 0, true, true);
-    std::vector<llama_token> prompt_tokens(n_prompt);
-    if (llama_tokenize(vocab, prompt.c_str(), prompt.size(), prompt_tokens.data(), prompt_tokens.size(), true,
-                       true) < 0) {
+    std::vector<llama_token> prompt_tokens;
+    if (!prompt_file.empty()) {
+        if (!read_slice(vocab, prompt_file, offset, n_file, prompt_tokens)) {
+            return 1;
+        }
+        prompt = "[" + prompt_file + " tokens " + std::to_string(offset) + ".." + std::to_string(offset + n_file) + "]";
+    } else if (!tokenize(vocab, prompt, prompt_tokens)) {
         fprintf(stderr, "error: failed to tokenize the prompt\n");
         return 1;
     }
+    const int n_prompt = (int) prompt_tokens.size();
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx                = n_prompt + n_predict;

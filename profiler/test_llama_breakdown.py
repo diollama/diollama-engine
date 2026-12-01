@@ -100,6 +100,42 @@ class LlamaBreakdownTest(unittest.TestCase):
         self.assertIn("| result_output |", report)
         self.assertIn("execute us (n)", report)
 
+    def test_timeline(self):
+        r = self.run_breakdown()
+        r["records_path"] = str(self.dir / "r.tsv")
+        t = lb.timeline(r, self.dir / "stats.txt", self.dir / "trace.json")
+        # Step 0 starts at 4 us, step 1 at 5 us (its own stats block), in us from the ROI start.
+        self.assertEqual(t["steps"], [[0.0, 1.0, "prefill 0"], [1.0, 1.5, "decode 1"]])
+        self.assertEqual([l[2] for l in t["layers"]], ["L0", "L2", "LM head", "sample", "L0", "sample"])
+        self.assertEqual(t["nodes"][1][:3], [0.1, 0.4, "Qcur"])
+        self.assertEqual(t["lanes"]["EXECUTE"], [[0.2, 0.3]])
+        self.assertEqual(t["lanes"]["waits"], [[0.25, 0.3]])
+        self.assertEqual(t["lanes"]["npu"], [[0.12, 0.16], [0.2, 0.3]])
+        self.assertNotIn([0.1, 0.4], t["lanes"]["cpu"])
+        self.assertEqual(t["dma"], [[0, 256]])
+
+    def test_function_stages(self):
+        # A quantize_activation call from PreparationCache::prepare, through two callees, until
+        # prepare runs again; ticks are ps, so 4120000 is 4.12 us (0.12 us after the ROI start).
+        (self.dir / "ftrace").write_text("\n".join([
+            " (0)", "4000000: main (110000)",
+            "4110000: _ZN4ggml3npu6quants16PreparationCache7prepareE (10000)",
+            "4120000: _ZN4ggml3npu6quants19quantize_activationEPK11ggml_tensor (10000)",
+            "4130000: _ZN4ggml3npu6quants3act6tensor8quantizeE (20000)",
+            "4150000: memset (10000)",
+            "4160000: _ZN4ggml3npu6quants3act6tensor8quantizeE (10000)",
+            "4170000: _ZN4ggml3npu6quants16PreparationCache7prepareE (30000)",
+            "4200000: main",
+        ]))
+        r = self.run_breakdown()
+        r["records_path"] = str(self.dir / "r.tsv")
+        t = lb.timeline(r, self.dir / "stats.txt", self.dir / "trace.json", self.dir / "ftrace")
+        [(start, end, top)] = t["stages"]["quantize"]
+        self.assertEqual((start, end), (0.12, 0.17))
+        self.assertEqual(top[0][0], "ggml::npu::quants::act::tensor::quantize")
+        self.assertAlmostEqual(top[0][1], 0.03)
+        self.assertEqual({name for name, _ in top[1:]}, {"ggml::npu::quants::quantize_activation", "memset"})
+
     def test_too_few_stats_blocks(self):
         (self.dir / "stats.txt").write_text(block(5_000_000, 1000, 3))
         with self.assertRaises(SystemExit):
