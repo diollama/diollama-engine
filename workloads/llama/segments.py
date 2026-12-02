@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""One llama run in gem5, its timed part split into segments that run at once.
+
+    segments.py --gem5 GEM5 --runner RUNNER --outdir DIR --cache DIR [--jobs N] [--layers-per N]
+                RUNNER_ARGS... -- BENCH -m MODEL RUN_ARGS...
+
+RUNNER_ARGS are what configs/soc/riscv_gemmini_se.py takes for a whole run (--cpu atomic
+--switch-to minor, the hardware, --trace, --function-trace ...); BENCH -m MODEL RUN_ARGS is the
+bench's command line. The run is cut at the first node of a layer (an event, step * 256 + layer):
+prefill every --layers-per layers and each decode step. Then:
+
+1. load: the model loaded on the atomic CPU and checkpointed (the bench's --request point),
+   kept in --cache under a key of the bench, model, gem5 and system, so a later run with the
+   same ones starts here at once. A run then reads what it is asked from a request file.
+2. atomic pass: from the load checkpoint, a checkpoint one layer before each segment's start;
+   it ends at its last checkpoint.
+3. segments: each starts as soon as its checkpoint is written (at most --jobs at a time,
+   by default as many as the container's memory holds), runs the one layer before it on the
+   atomic CPU to warm the caches, switches to the timed CPU at its start and exits at the
+   next segment's start. The first starts from the load checkpoint, the last runs to the end.
+4. merge: the segments' records, Gemmini trace, function trace and stats become one run's,
+   each segment's cycles and ticks moved to follow the previous segment's end, in --outdir
+   under the names one gem5 run writes (socm_records.tsv via the bench's --records, stats.txt,
+   trace.json, ftrace.system.switch_cpus[0], simout.txt, simerr.txt).
+
+progress.json in --outdir says how far it is. The exit code is the first failed gem5's, else 0.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REQUEST = "/tmp/socm-llama-request"
+TRACE_ARGS = {"--trace": 1, "--function-trace": 0, "--function-trace-scope": 1, "--trace-dma-requests": 0}
+LAYER = re.compile(r"-(\d+)$")
+# What one segment holds of its own: gem5, the KV cache, activations and the pages it writes.
+# Restored from a raw image (mapped copy-on-write) a Qwen2.5-0.5B I8 segment kept 303-306 MiB
+# private and shared the weight pages it read with the others (12 at once: 324 MB each).
+SEGMENT_BYTES = 380_000_000
+FASTFORWARD_BYTES = 300_000_000
+
+
+def gguf_layers(path):
+    """<arch>.block_count of a GGUF file."""
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    with open(path, "rb") as f:
+        def read(fmt):
+            return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
+
+        def string():
+            return f.read(read("Q")).decode("utf-8", "replace")
+
+        def skip(kind):
+            if kind == 8:
+                f.seek(read("Q"), 1)
+            elif kind == 9:
+                inner, count = read("I"), read("Q")
+                if inner == 8:
+                    for _ in range(count):
+                        f.seek(read("Q"), 1)
+                else:
+                    f.seek(sizes[inner] * count, 1)
+            else:
+                f.seek(sizes[kind], 1)
+
+        if f.read(4) != b"GGUF":
+            raise SystemExit(f"{path} is not a GGUF file")
+        read("I")
+        read("Q")
+        for _ in range(read("Q")):
+            key, kind = string(), read("I")
+            if key.endswith(".block_count") and kind in (4, 5, 10, 11):
+                return read({4: "I", 5: "i", 10: "Q", 11: "q"}[kind])
+            skip(kind)
+    raise SystemExit(f"{path} has no block_count")
+
+
+def option(args, name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def without(args, names):
+    """args with each of names (and the values they take) left out."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in names:
+            i += 1 + names[args[i]]
+        else:
+            out.append(args[i])
+            i += 1
+    return out
+
+
+def default_jobs(model):
+    limit = Path("/sys/fs/cgroup/memory.max")
+    text = limit.read_text().strip() if limit.is_file() else "max"
+    memory = int(text) if text.isdigit() else os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    # The weights are file pages every segment shares: count them once, at most the whole model.
+    free = memory - 512_000_000 - FASTFORWARD_BYTES - Path(model).stat().st_size
+    return max(1, min(os.cpu_count() or 1, free // SEGMENT_BYTES))
+
+
+def plan(layers, steps, per):
+    """Segment start events: -1 (the usual ROI start), prefill every `per` layers, each decode step;
+    and the checkpoint event one layer before each later start."""
+    starts = [-1] + [l for l in range(per, layers, per)] + [s * 256 for s in range(1, steps)]
+    def before(event):
+        step, layer = divmod(event, 256)
+        return event - 1 if layer else (step - 1) * 256 + layers - 1
+    return starts, [before(e) for e in starts[1:]]
+
+
+class Progress:
+    def __init__(self, outdir, segments):
+        self.path, self.state = outdir / "progress.json", {"phase": "load", "segments": segments, "done": 0,
+                                                            "running": 0}
+
+    def set(self, **change):
+        self.state.update(change)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state))
+        tmp.replace(self.path)
+
+
+def gem5(cmd, log):
+    return subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT)
+
+
+def load_checkpoint(a, runner, outdir, load_argv, key_parts):
+    key = hashlib.sha256()
+    with open(load_argv[0], "rb") as f:
+        key.update(hashlib.file_digest(f, "sha256").digest())
+    model = Path(load_argv[2])
+    g = Path(a.gem5).stat()
+    key.update(json.dumps([str(model), model.stat().st_size, g.st_size, g.st_mtime_ns, key_parts,
+                           "fastforward"]).encode())
+    home = Path(a.cache) / key.hexdigest()[:20]
+    if (home / "m5.cpt").is_file():
+        return home, False
+    work = outdir / "seg" / "load"
+    shutil.rmtree(work, ignore_errors=True)
+    # gem5 sets the process up (image, stack, auxv) and checkpoints it before its first instruction;
+    # fastforward.py runs the model load from there to the bench's checkpoint.
+    code = gem5([a.gem5, "-re", f"--outdir={work}", a.runner, *runner, "--checkpoint-dir", str(work / "start"),
+                 "--checkpoint-raw", "--checkpoint-at-start", *load_argv], outdir / "seg" / "start.log").wait()
+    if code == 0:
+        code = gem5([sys.executable, str(Path(__file__).with_name("fastforward.py")), str(work / "start" / "cpt.0"),
+                     "--exe", load_argv[0], "--config", str(work / "config.json"), "--out", str(work / "cpt"),
+                     "--raw", "--full", "--first"], outdir / "seg" / "load.log").wait()
+    if code != 0 or not (work / "cpt" / "cpt.0" / "m5.cpt").is_file():
+        # Something the fast-forward does not emulate: load on gem5's atomic CPU.
+        shutil.rmtree(work / "cpt", ignore_errors=True)
+        code = gem5([a.gem5, "-re", f"--outdir={work}", a.runner, *runner, "--checkpoint-dir", str(work / "cpt"),
+                     "--checkpoint-raw", "--exit-after-checkpoint", *load_argv], outdir / "seg" / "load-gem5.log").wait()
+    if code != 0 or not (work / "cpt" / "cpt.0" / "m5.cpt").is_file():
+        raise SystemExit(f"loading the model failed (exit {code}, see {work})")
+    home.parent.mkdir(parents=True, exist_ok=True)
+    tmp = home.with_name(home.name + f".{os.getpid()}")
+    shutil.move(work / "cpt" / "cpt.0", tmp)
+    shutil.copyfile(work / "config.json", tmp / "config.json")
+    try:
+        tmp.rename(home)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return home, True
+
+
+def gem5_config(a, runner, outdir, home, load_argv):
+    """gem5's config.json of the system (fastforward.py reads the Gemmini parameters from it): kept
+    with the load checkpoint, or written by a run that only builds the system."""
+    if (home / "config.json").is_file():
+        return home / "config.json"
+    work = outdir / "seg" / "config"
+    code = gem5([a.gem5, "-re", f"--outdir={work}", a.runner, *runner, "--validate-only", *load_argv],
+                outdir / "seg" / "config.log").wait()
+    if code != 0 or not (work / "config.json").is_file():
+        raise SystemExit(f"gem5 could not describe the system (exit {code}, see {work})")
+    return work / "config.json"
+
+
+def run(a, runner, bench_argv):
+    outdir = Path(a.outdir)
+    (outdir / "seg").mkdir(parents=True, exist_ok=True)
+    bench, model = bench_argv[0], option(bench_argv, "-m")
+    run_args = without(bench_argv[1:], {"-m": 1, "--records": 1, "--checkpoints": 1, "--request": 1})
+    records = option(bench_argv, "--records", str(outdir / "socm_records.tsv"))
+    steps = int(option(run_args, "-n", "16"))
+    layers = gguf_layers(model)
+    starts, checkpoints = plan(layers, steps, a.layers_per)
+    ends = [*starts[1:], -1]
+    seg_records = outdir / "seg" / "rec.tsv"
+    request = [*run_args, "--records", str(seg_records)]
+    if checkpoints:
+        request += ["--checkpoints", ",".join(map(str, checkpoints))]
+    Path(REQUEST).write_bytes(b"".join(arg.encode() + b"\0" for arg in request))
+    quiet = without(runner, TRACE_ARGS)
+    load_argv = [bench, "-m", model, "--request", REQUEST]
+    jobs = a.jobs or default_jobs(model)
+    progress = Progress(outdir, len(starts))
+
+    began = time.monotonic()
+    home, made = load_checkpoint(a, quiet, outdir, load_argv, quiet)
+    progress.set(phase="atomic", load_cached=not made, load_s=round(time.monotonic() - began))
+
+    def segment(k):
+        restore = home if k == 0 else outdir / "seg" / "cpt" / f"cpt.{k - 1}"
+        param = 1 << 32 | (starts[k] + 1) << 16 | (ends[k] + 1)
+        work = outdir / "seg" / f"s{k}"
+        return gem5([a.gem5, "-re", f"--outdir={work}", a.runner, *runner, "--restore", str(restore),
+                     "--init-param", str(param), *load_argv], outdir / "seg" / f"s{k}.log")
+
+    def gem5_pass():
+        return gem5([a.gem5, "-re", f"--outdir={outdir / 'seg' / 'ck'}", a.runner, *quiet, "--restore", str(home),
+                     "--checkpoint-dir", str(outdir / "seg" / "cpt"), "--checkpoint-raw", *load_argv],
+                    outdir / "seg" / "ck.log")
+
+    atomic, fast = None, False
+    if checkpoints:
+        config = gem5_config(a, quiet, outdir, home, load_argv)
+        atomic = gem5([sys.executable, str(Path(__file__).with_name("fastforward.py")), str(home), "--exe", bench,
+                       "--config", str(config), "--out", str(outdir / "seg" / "cpt"), "--raw"],
+                      outdir / "seg" / "ck.log")
+        fast = True
+    ready, running, codes, atomic_code = 1, {}, {}, 0
+    while len(codes) < len(starts) or atomic is not None:
+        if atomic is not None:
+            said = outdir / "seg" / ("ck.log" if fast else "ck/simout.txt")
+            ended = atomic.poll() is not None
+            written = said.read_text(errors="replace").count("SOCM checkpoint") if said.is_file() else 0
+            ready = 1 + written
+            if ended and fast and atomic.returncode != 0 and written == 0:
+                # The fast-forward met something it does not emulate: take the checkpoints on gem5.
+                shutil.copyfile(said, outdir / "seg" / "fastforward.log")
+                atomic, fast = gem5_pass(), False
+                progress.set(fastforward="failed, gem5 atomic pass instead")
+                continue
+            if ended:
+                atomic_code = atomic.returncode
+                # Events after the end of the program (an early end of sequence) never come.
+                for k in range(ready, len(starts)):
+                    codes.setdefault(k, None)
+                atomic = None
+        for k, p in list(running.items()):
+            if p.poll() is not None:
+                codes[k] = p.returncode
+                del running[k]
+                if k:
+                    shutil.rmtree(outdir / "seg" / "cpt" / f"cpt.{k - 1}", ignore_errors=True)
+        for k in range(len(starts)):
+            if len(running) >= jobs:
+                break
+            if k < ready and k not in running and k not in codes:
+                running[k] = segment(k)
+        progress.set(phase="segments", done=len(codes), running=len(running), ready=ready)
+        time.sleep(1)
+    failed = [c for c in (atomic_code, *codes.values()) if c not in (0, None)]
+    progress.set(phase="merge")
+    ran = [k for k in range(len(starts)) if codes.get(k) == 0]
+    merge(outdir, ran, starts, ends, seg_records, Path(records))
+    # What one run leaves stays; the segments' traces and checkpoints are merged or spent.
+    shutil.rmtree(outdir / "seg" / "cpt", ignore_errors=True)
+    shutil.rmtree(outdir / "seg" / "load", ignore_errors=True)
+    for spent in (*(outdir / "seg").glob("*/trace.json"), *(outdir / "seg").glob("*/ftrace.*")):
+        spent.unlink()
+    progress.set(phase="done", wall_s=round(time.monotonic() - began))
+    return failed[0] if failed else 0
+
+
+def read_rows(path):
+    rows = []
+    for line in Path(path).read_text().splitlines():
+        f = line.split("\t", 8)
+        rows.append(f)
+    return rows
+
+
+def event_row(rows, event):
+    step, layer = divmod(event, 256)
+    for i, f in enumerate(rows):
+        if f[0] == "N" and int(f[1]) == step and (m := LAYER.search(f[8])) and int(m.group(1)) == layer:
+            return i
+    return None
+
+
+def stats_blocks(path):
+    blocks, cur = [], None
+    for line in Path(path).read_text().splitlines():
+        if "Begin Simulation Statistics" in line:
+            cur = {}
+            blocks.append(cur)
+        elif cur is not None and (parts := line.split()) and len(parts) >= 2 and not line.startswith("-"):
+            try:
+                cur[parts[0]] = float(parts[1])
+            except ValueError:
+                pass
+    return blocks
+
+
+def stat(block, suffix):
+    return next((v for k, v in block.items() if k == suffix or k.endswith("." + suffix)), 0.0)
+
+
+def merge(outdir, ran, starts, ends, seg_records, records):
+    """One run's files out of the segments' (see the module text)."""
+    if not ran:
+        return
+    seg = outdir / "seg"
+    rows = {k: read_rows(f"{seg_records}.seg{starts[k]}") for k in ran}
+    last = ran[-1]
+    base = rows[last]
+    period = stat(stats_blocks(seg / f"s{last}" / "stats.txt")[0], "clk_domain.clock") or 1000.0
+    first_row = next(i for i, f in enumerate(base) if f[0] == "S")
+    cycles: dict[int, int] = {}
+    insts: dict[int, int] = {}
+    windows = {}
+    for k in ran:
+        r = rows[k]
+        lo = first_row if starts[k] < 0 else event_row(r, starts[k])
+        if lo is None:
+            raise SystemExit(f"segment {k} has no record of its start event {starts[k]}")
+        end = event_row(r, ends[k]) if ends[k] >= 0 else None
+        hi = len(r) - 1 if end is None else end
+        if lo not in cycles:
+            cycles[lo], insts[lo] = int(r[lo][3]), int(r[lo][4])
+        for i in range(lo + 1, hi + 1):
+            cycles[i] = cycles[i - 1] + int(r[i][3]) - int(r[i - 1][3])
+            insts[i] = insts[i - 1] + int(r[i][4]) - int(r[i - 1][4])
+        windows[k] = (int(r[lo][3]) * period, int(r[hi][3]) * period, (cycles[lo] - int(r[lo][3])) * period)
+    with open(records, "w") as out:
+        for i, f in enumerate(base):
+            if f[0] != "M" and i in cycles:
+                f = [*f[:3], str(cycles[i]), str(insts[i]), *f[5:]]
+            out.write("\t".join(f) + "\n")
+
+    # One segment's events in memory at a time (a long run's traces are GBs together).
+    traces = [(k, seg / f"s{k}" / "trace.json") for k in ran if (seg / f"s{k}" / "trace.json").is_file()]
+    if traces:
+        kept: set[str] = set()
+        first = True
+        with open(outdir / "trace.json", "w") as out:
+            out.write("[")
+            for k, path in traces:
+                lo, hi, shift = windows[k]
+                events = json.loads(path.read_text())
+                for e in events:
+                    ts = e.get("ts")
+                    if ts is None:
+                        if not (first and e.get("ph") == "M"):
+                            continue
+                    else:
+                        if "id" in e:
+                            e["id"] = f"{k}.{e['id']}"
+                        if e.get("ph") == "e":
+                            if e["id"] not in kept:
+                                continue
+                        elif not lo <= ts * 1e6 <= hi:
+                            continue
+                        elif e.get("ph") == "b":
+                            kept.add(e["id"])
+                        e["ts"] = ts + shift / 1e6
+                    out.write(("" if out.tell() == 1 else ",") + json.dumps(e))
+                first = False
+                del events
+            out.write("]")
+
+    name = next((n for n in ("ftrace.system.switch_cpus", "ftrace.system.switch_cpus0")
+                 if (seg / f"s{last}" / n).is_file()), None)
+    if name:
+        line = re.compile(r"^(\d+): (.*)$")
+        with open(outdir / name, "w") as out:
+            for k in ran:
+                lo, hi, shift = windows[k]
+                path = seg / f"s{k}" / name
+                if not path.is_file():
+                    continue
+                with open(path, errors="replace") as lines:
+                    for text in lines:
+                        if (m := line.match(text.rstrip("\n"))) and lo <= int(m.group(1)) <= hi:
+                            out.write(f"\n{int(m.group(1)) + int(shift)}: {m.group(2)}")
+
+    by_step, faults = {}, 0.0
+    for k in ran:
+        blocks = stats_blocks(seg / f"s{k}" / "stats.txt")
+        faults += sum(stat(b, "gemmini.modelFaults") for b in blocks)
+        said = (seg / f"s{k}" / "simout.txt").read_text(errors="replace")
+        switched = re.search(r"SOCM switched to \S+ @ tick (\d+)", said)
+        at = int(switched.group(1)) if switched else 0
+        step = 0 if starts[k] < 0 else starts[k] // 256
+        # The blocks the timed CPU ran: the warm-up layer may close an earlier step's block first.
+        for b in (b for b in blocks if stat(b, "finalTick") > at):
+            by_step[step] = by_step.get(step, 0.0) + stat(b, "gemmini.commands")
+            step += 1
+    for name in ("load", "ck"):
+        if (seg / name / "stats.txt").is_file():
+            faults += sum(stat(b, "gemmini.modelFaults") for b in stats_blocks(seg / name / "stats.txt"))
+    marks = {}
+    for i, f in enumerate(base):
+        if f[0] in "SE" and i in cycles:
+            marks.setdefault(int(f[1]), {})[f[0]] = cycles[i]
+    with open(outdir / "stats.txt", "w") as out:
+        def block(values):
+            out.write("\n---------- Begin Simulation Statistics ----------\n")
+            out.writelines(f"{key} {value}\n" for key, value in values.items())
+            out.write("---------- End Simulation Statistics   ----------\n")
+        block({"simTicks": 0, "finalTick": 0, "simFreq": 1e12, "system.clk_domain.clock": period,
+               "system.gemmini.modelFaults": faults})
+        for step in sorted(marks):
+            s, e = marks[step].get("S"), marks[step].get("E")
+            if s is None or e is None:
+                continue
+            block({"simTicks": int((e - s) * period), "finalTick": int(e * period), "simFreq": 1e12,
+                   "system.clk_domain.clock": period, "system.gemmini.commands": by_step.get(step, 0.0),
+                   "system.gemmini.modelFaults": 0})
+    for name in ("simout.txt", "simerr.txt", "config.ini", "config.json"):
+        if (seg / f"s{last}" / name).is_file():
+            shutil.copyfile(seg / f"s{last}" / name, outdir / name)
+
+
+def main(argv):
+    if "--" not in argv:
+        raise SystemExit(__doc__)
+    cut = argv.index("--")
+    p = argparse.ArgumentParser()
+    p.add_argument("--gem5", required=True)
+    p.add_argument("--runner", required=True)
+    p.add_argument("--outdir", required=True)
+    p.add_argument("--cache", required=True)
+    p.add_argument("--jobs", type=int, default=0)
+    p.add_argument("--layers-per", type=int, default=2)
+    a, runner = p.parse_known_args(argv[:cut])
+    return run(a, runner, argv[cut + 1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

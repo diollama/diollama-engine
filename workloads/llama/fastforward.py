@@ -1,0 +1,983 @@
+#!/usr/bin/env python3
+"""Fast-forward a llama run from a gem5 SE checkpoint and write gem5 checkpoints, in Unicorn.
+
+    fastforward.py CHECKPOINT --exe BENCH --config CONFIG.json --out DIR [--raw [--full]] [--first]
+                   [--init-param N] [--map GUEST=HOST ...]
+
+CHECKPOINT is a gem5 checkpoint of the bench: the process before its first instruction
+(riscv_gemmini_se.py --checkpoint-at-start) or after the model load; CONFIG.json is gem5's config
+of the same system (the Gemmini parameters, the process's cwd and ids). The program runs
+functionally (Unicorn, RV64GC) with simulator/npu's GemminiDevice for its RoCC commands
+(ffgemmini.cc), and each m5_checkpoint it reaches is written as DIR/cpt.<n>, a checkpoint the
+same gem5 system restores; --first ends after the first. With --raw the memory is an overlay on
+CHECKPOINT's raw image (the pages that differ, a zero page for each since freed), or with --full
+a whole sparse raw image; gem5 maps either copy-on-write. Otherwise it ends at the bench's m5_exit
+or its exit. SOCM_FF_SYSLOG=FILE writes every syscall and its result.
+
+The state follows gem5 SE so a restored run continues as if gem5 had run up to the checkpoint
+(src/sim/mem_state.cc, process.cc, syscall_emul.hh, base/free_list.hh): VMAs; RISC-V mmap grows up
+from mmapEnd, a free hint honored; brk regions; the stack grows on a fault below stackMin; a
+physical page is taken on first touch by best fit (the last of equally small free ranges) and
+zeroed and returned on unmap; each clone first takes the pages its child's initState() writes the
+executable into; clone, futex and exit as gem5 does them. Threads switch only when one blocks or
+yields, and cycle/time/instret reads return a counter, so runs are deterministic. Values read
+from the clock differ from gem5's: the segments time themselves.
+"""
+import argparse
+import ctypes
+import fcntl
+import gzip
+import json
+import mmap
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+from collections import OrderedDict
+from pathlib import Path
+
+from unicorn import (
+    UC_ARCH_RISCV,
+    UC_HOOK_CODE,
+    UC_HOOK_INTR,
+    UC_HOOK_TLB_FILL,
+    UC_MODE_RISCV64,
+    UC_PROT_ALL,
+    UC_TLB_VIRTUAL,
+    Uc,
+    UcError,
+)
+from unicorn import riscv_const as rc
+from unicorn.unicorn_const import UC_CTL_TLB_FLUSH
+
+PAGE = 4096
+TRANSLATE = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_uint64, ctypes.c_int)
+MAP_FIXED, MAP_ANON = 0x10, 0x20
+OPEN_FLAGS = ((0x40, "O_CREAT"), (0x80, "O_EXCL"), (0x100, "O_NOCTTY"), (0x200, "O_TRUNC"), (0x400, "O_APPEND"),
+              (0x800, "O_NONBLOCK"), (0x1000, "O_DSYNC"), (0x2000, "O_ASYNC"), (0x4000, "O_DIRECT"),
+              (0x8000, "O_LARGEFILE"), (0x10000, "O_DIRECTORY"), (0x20000, "O_NOFOLLOW"), (0x40000, "O_NOATIME"),
+              (0x101000, "O_SYNC"))
+
+
+def parse_cpt(path):
+    sections, cur = OrderedDict(), None
+    with open(path, errors="replace") as lines:
+        text = lines.read()
+    for line in text.splitlines():
+        if line.startswith("[") and line.endswith("]"):
+            cur = sections.setdefault(line[1:-1], OrderedDict())
+        elif cur is not None and "=" in line:
+            k, _, v = line.partition("=")
+            cur[k] = v
+    return sections
+
+
+def u64s(text):
+    b = bytes(int(x) for x in text.split())
+    return list(struct.unpack(f"<{len(b) // 8}Q", b[: len(b) // 8 * 8]))
+
+
+def up(x):
+    return (x + PAGE - 1) & ~(PAGE - 1)
+
+
+class Stop(Exception):
+    pass
+
+
+def clone_leak_pages(elf_path):
+    """Pages gem5's doClone allocates for nothing: cp->initState() writes the executable image
+    (each PT_LOAD page, in address order) and one stack page before the child takes the parent's
+    page table."""
+    with open(elf_path, "rb") as f:
+        data = f.read()
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    pages = 0
+    for i in range(phnum):
+        ptype, _flags, _off, vaddr, _paddr, _filesz, memsz = struct.unpack_from("<IIQQQQQ", data, phoff + i * phentsize)
+        if ptype == 1 and memsz:
+            pages += (up(vaddr + memsz) - (vaddr & ~(PAGE - 1))) // PAGE
+    return pages + 1
+
+
+def custom3_sites(elf_path):
+    """Addresses of every custom-3 (opcode 0x7b) instruction in the executable sections, by a linear sweep."""
+    with open(elf_path, "rb") as f:
+        data = f.read()
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3a)
+    sites = []
+    for i in range(shnum):
+        _name, _type, flags, addr, off, size = struct.unpack_from("<IIQQQQ", data, shoff + i * shentsize)
+        if not flags & 4 or not size or _type != 1:
+            continue
+        at = 0
+        while at + 2 <= size:
+            half = struct.unpack_from("<H", data, off + at)[0]
+            if half & 3 != 3:
+                at += 2
+                continue
+            if at + 4 <= size:
+                word = struct.unpack_from("<I", data, off + at)[0]
+                # custom-3 (RoCC, m5 ops), or csrrs rd, cycle/time/instret, x0 (rdcycle and kin)
+                if half & 0x7f == 0x7b or (word & 0x000ff07f == 0x00002073 and (word >> 20) in (0xc00, 0xc01, 0xc02)):
+                    sites.append((addr + at, word))
+            at += 4
+    return sites
+
+
+class Machine:
+    def __init__(self, cpt_dir, maps, init_param, exe, config):
+        self.sites = custom3_sites(exe)
+        self.clone_leak = clone_leak_pages(exe)
+        self.config = config
+        t = time.monotonic()
+        self.cpt = parse_cpt(f"{cpt_dir}/m5.cpt")
+        store = self.cpt["system.physmem.store0"]
+        path, size = f"{cpt_dir}/{store['filename']}", int(store["range_size"])
+        with open(path, "rb") as f:
+            gz = f.read(2) == b"\x1f\x8b"
+            self.base = None
+            if not gz:
+                # Copy-on-write, as gem5 maps a raw image: only the pages the run touches take memory.
+                self.phys = mmap.mmap(f.fileno(), size, access=mmap.ACCESS_COPY)
+                # The image stays the base later checkpoints are overlays on.
+                self.base = (os.path.realpath(path), mmap.mmap(f.fileno(), size, access=mmap.ACCESS_READ))
+        if gz:
+            self.phys = mmap.mmap(-1, size)
+            chunk = 1 << 20
+            zero = bytes(chunk)
+            with gzip.open(path, "rb") as f:
+                for at in range(0, size, chunk):
+                    data = f.read(chunk)
+                    if not data:
+                        break
+                    if data != zero[:len(data)]:
+                        self.phys[at:at + len(data)] = data
+        self.maps, self.init_param = maps, init_param
+        # gem5 names a lone CPU system.cpu, several system.cpu0, system.cpu1, ...
+        self.cpus = ["system.cpu"] if "system.cpu.xc.0" in self.cpt else [
+            f"system.cpu{c}" for c in range(64) if f"system.cpu{c}.xc.0" in self.cpt]
+        wl = f"{self.cpus[0]}.workload"
+        self.ptable = {}
+        for i in range(int(self.cpt[f"{wl}.ptable"]["size"])):
+            e = self.cpt[f"{wl}.ptable.Entry{i}"]
+            self.ptable[int(e["vaddr"])] = int(e["paddr"])
+        self.mem = {k: int(v) for k, v in self.cpt[wl].items() if v.lstrip("-").isdigit()}
+        self.vmas = []
+        for i in range(int(self.cpt[f"{wl}.vmalist"]["size"])):
+            e = self.cpt[f"{wl}.vmalist.Vma{i}"]
+            self.vmas.append({"name": e["name"], "start": int(e["addrRangeStart"]), "end": int(e["addrRangeEnd"]),
+                              "fd": None, "off": int(e.get("fileOffset", 0))})
+        pool = "system.workload.mempools.pool0.free_list"
+        self.base_pages = set(self.ptable.values())
+        self.free = []
+        for i in range(int(self.cpt[pool]["size"])):
+            e = self.cpt[f"{pool}.free{i}"]
+            self.free.append([int(e["base"]), int(e["size"])])
+        self.uc = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
+        self._phys_ptr = ctypes.c_char.from_buffer(self.phys)
+        self.uc.mem_map_ptr(0, len(self.phys), UC_PROT_ALL, ctypes.addressof(self._phys_ptr))
+        self.uc.ctl_set_tlb_mode(UC_TLB_VIRTUAL)
+        self._make_gemmini()
+        self.threads = []
+        for c, cpu in enumerate(self.cpus):
+            xc = self.cpt[f"{cpu}.xc.0"]
+            self.threads.append({"cpu": c, "status": int(xc["_status"]), "x": u64s(xc["regs.integer"]),
+                                 "f": u64s(xc["regs.floating_point"]), "pc": int(xc["_pc"]),
+                                 "pid": 100 if c == 0 else None, "clear_tid": 0})
+        self.futex = []  # [addr, thread, bitmask] in wait order
+        self.cur = 0
+        self.switch = False
+        self.fds = {}
+        for i in range(int(self.cpt[f"{wl}.fdarray"]["size"])):
+            e = self.cpt[f"{wl}.fdarray.Entry{i}"]
+            if e.get("_fileName"):
+                self.fds[i] = {"name": e["_fileName"], "host": None, "off": int(e.get("_fileOffset", 0))}
+        self.out = {1: bytearray(), 2: bytearray()}
+        self.tick = int(self.cpt["root.globals"]["curTick"])
+        self.syscalls = {}
+        # SOCM_FF_SYSLOG=FILE: every syscall, its first arguments and result, to compare with gem5's
+        # SyscallBase debug output.
+        self.syslog = [] if os.environ.get("SOCM_FF_SYSLOG") else None
+        print(f"loaded in {time.monotonic() - t:.1f}s: {len(self.ptable)} pages, {len(self.vmas)} vmas, "
+              f"threads {[(t['cpu'], t['status']) for t in self.threads]}", flush=True)
+
+    def _make_gemmini(self):
+        with open(self.config) as f:
+            cfg = json.load(f)
+        g = cfg["system"]["gemmini"]
+        cpu = cfg["system"]["cpu"]
+        w = (cpu[0] if isinstance(cpu, list) else cpu)["workload"]
+        self.workload = w[0] if isinstance(w, list) else w
+        self.cwd = self.workload["cwd"].rstrip("/") + "/"  # gem5's normalize() keeps a trailing slash
+        self.guest_exe = os.path.normpath(os.path.join(self.workload["cwd"], self.workload["cmd"][0]))
+        period = cfg["system"]["clk_domain"]["clock"][0]
+        names = ["input_bits", "array_output_bits", "accumulator_bits", "dim", "spad_banks", "spad_bank_rows",
+                 "acc_banks", "acc_rows", "dma_max_bytes", "dma_bus_bits"]
+        later = ["rs_entries_load", "rs_entries_execute", "rs_entries_store", "serial", "dma_requests_in_flight",
+                 "xacts_per_stream", "sp_read_delay", "acc_scale_latency", "config_cycles",
+                 "load_commands_in_flight", "store_commands_in_flight", "ex_in_flight", "ex_min_rows",
+                 "ex_latency_cycles"]
+        vals = [int(g[k]) for k in names] + [{"both": 0, "ws": 1, "os": 2}[g["dataflow"]], period]
+        vals += [int(g[k]) for k in later]
+        here = os.path.dirname(os.path.abspath(__file__))
+        lib = ctypes.CDLL(os.path.join(here, "libffgemmini.dylib" if sys.platform == "darwin" else "libffgemmini.so"))
+        lib.ffg_create.restype = ctypes.c_void_p
+        lib.ffg_create.argtypes = [ctypes.POINTER(ctypes.c_int64), ctypes.c_void_p, ctypes.c_uint64, TRANSLATE,
+                                   ctypes.c_char_p, ctypes.c_int]
+        lib.ffg_issue.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32,
+                                  ctypes.POINTER(ctypes.c_uint64)]
+        lib.ffg_faults.argtypes = lib.ffg_dma_faults.argtypes = lib.ffg_last_fault.argtypes = [ctypes.c_void_p]
+        lib.ffg_faults.restype = lib.ffg_dma_faults.restype = ctypes.c_uint64
+        lib.ffg_last_fault.restype = ctypes.c_char_p
+        self._translate = TRANSLATE(lambda va, write: self.ptable.get(va, -1))
+        err = ctypes.create_string_buffer(256)
+        params = (ctypes.c_int64 * len(vals))(*vals)
+        self.gemmini = lib.ffg_create(params, ctypes.addressof(self._phys_ptr), len(self.phys), self._translate, err, 256)
+        if not self.gemmini:
+            raise SystemExit(f"Gemmini config: {err.value.decode()}")
+        self.lib = lib
+        self.rocc = 0
+        self.checkpoints = 0
+        self.counter = 0
+
+    def alloc_page(self):
+        # gem5 FreeList::allocate: best fit, the last of equally small ranges.
+        best = None
+        for k, r in enumerate(self.free):
+            if r[1] >= 1 and (best is None or r[1] <= self.free[best][1]):
+                best = k
+        if best is None:
+            raise Stop("out of physical pages")
+        r = self.free[best]
+        page = r[0]
+        r[0] += 1
+        r[1] -= 1
+        if r[1] == 0:
+            del self.free[best]
+        return page << 12
+
+    def free_page(self, paddr):
+        # gem5 deallocateMem zeroes the page, then FreeList::insert merges it with its neighbours.
+        self.phys[paddr:paddr + PAGE] = bytes(PAGE)
+        base, size = paddr >> 12, 1
+        k = 0
+        while k < len(self.free) and self.free[k][0] < base:
+            k += 1
+        if k and self.free[k - 1][0] + self.free[k - 1][1] == base:
+            base, size = self.free[k - 1][0], size + self.free[k - 1][1]
+            del self.free[k - 1]
+            k -= 1
+        if k < len(self.free) and base + size == self.free[k][0]:
+            size += self.free[k][1]
+            del self.free[k]
+        self.free.insert(k, [base, size])
+
+    def vma_at(self, addr):
+        return next((v for v in self.vmas if v["start"] <= addr < v["end"]), None)
+
+    def unmapped(self, start, length):
+        return all(v["end"] <= start or v["start"] >= start + length for v in self.vmas)
+
+    def map_region(self, start, length, name, fd=None, off=0):
+        self.vmas.append({"name": name, "start": start, "end": start + length, "fd": fd, "off": off})
+
+    def unmap_region(self, start, length):
+        end, kept = start + length, []
+        for v in self.vmas:
+            if v["end"] <= start or v["start"] >= end:
+                kept.append(v)
+                continue
+            if v["start"] < start:
+                kept.append({**v, "end": start})
+            if v["end"] > end:
+                kept.append({**v, "start": end, "off": v["off"] + (end - v["start"])})
+        self.vmas = kept
+        for va in range(start, end, PAGE):
+            if va in self.ptable:
+                self.free_page(self.ptable.pop(va))
+        self.uc._Uc__ctl_w(UC_CTL_TLB_FLUSH)
+
+    def page(self, va):
+        pa = self.ptable.get(va)
+        if pa is not None:
+            return pa
+        v = self.vma_at(va)
+        if v is None:
+            m = self.mem
+            if m["stackMin"] <= va < m["stackBase"]:
+                pa = self.ptable[va] = self.alloc_page()
+                self.phys[pa:pa + PAGE] = bytes(PAGE)
+                return pa
+            if m["stackBase"] - m["maxStackSize"] <= va < m["stackMin"]:
+                while va < m["stackMin"]:
+                    m["stackMin"] -= PAGE
+                    q = self.ptable[m["stackMin"]] = self.alloc_page()
+                    self.phys[q:q + PAGE] = bytes(PAGE)
+                return self.ptable[va]
+            return None
+        pa = self.ptable[va] = self.alloc_page()
+        data = b""
+        if v["fd"] is not None:
+            data = os.pread(self.fds[v["fd"]]["host"], PAGE, v["off"] + (va - v["start"]))
+        self.phys[pa:pa + PAGE] = data.ljust(PAGE, b"\0")
+        return pa
+
+    def tlb_fill(self, uc, vaddr, access, entry, _):
+        pa = self.page(vaddr & ~(PAGE - 1))
+        if pa is None:
+            return False
+        entry.paddr = pa
+        entry.perms = UC_PROT_ALL
+        return True
+
+    def vread(self, addr, n):
+        out = bytearray()
+        while n > 0:
+            va, o = addr & ~(PAGE - 1), addr & (PAGE - 1)
+            pa = self.page(va)
+            if pa is None:
+                raise Stop(f"read of unmapped {addr:#x}")
+            k = min(n, PAGE - o)
+            out += self.phys[pa + o:pa + o + k]
+            addr, n = addr + k, n - k
+        return bytes(out)
+
+    def vwrite(self, addr, data):
+        i = 0
+        while i < len(data):
+            va, o = (addr + i) & ~(PAGE - 1), (addr + i) & (PAGE - 1)
+            pa = self.page(va)
+            if pa is None:
+                raise Stop(f"write to unmapped {addr + i:#x}")
+            k = min(len(data) - i, PAGE - o)
+            self.phys[pa + o:pa + o + k] = data[i:i + k]
+            i += k
+
+    def extend_mmap(self, length):
+        # RISC-V: mmapGrowsDown() is false; the region grows up from mmapEnd.
+        start = self.mem["mmapEnd"]
+        while not self.unmapped(start, length):
+            start += PAGE
+        self.mem["mmapEnd"] = start + length
+        return start
+
+    def host_path(self, path):
+        path = os.path.normpath(os.path.join(self.workload["cwd"], path))
+        for g, h in self.maps.items():
+            if path == g or path.startswith(g + "/"):
+                return h + path[len(g):]
+        return path
+
+    def special_file(self, path):
+        """gem5's Linux::openSpecialFile: a host fd of generated contents, an -errno, or None."""
+        path = os.path.normpath(os.path.join(self.workload["cwd"], path))
+        prefixes = ("/proc/meminfo", "/system/", "/platform/", "/etc/passwd", "/proc/self/maps", "/dev/urandom",
+                    "/sys/devices/system/cpu/online")
+        if not path.startswith(prefixes):
+            return None
+        if path == "/sys/devices/system/cpu/online":
+            data = f"0-{len(self.threads) - 1}\n"
+        elif path == "/etc/passwd":
+            data = f"gem5-user:x:1000:1000:gem5-user,,,:{self.cwd}:/bin/bash\n"
+        elif path == "/proc/meminfo":
+            free = sum(n for _, n in self.free) * PAGE
+            data = f"MemTotal:{len(self.phys) >> 10:12d} kB\nMemFree: {free >> 10:12d} kB\n"
+        elif path in ("/proc/self/maps", "/dev/urandom"):
+            raise Stop(f"open of {path} is not emulated")
+        else:
+            return -13
+        fd, tmp = tempfile.mkstemp()
+        os.unlink(tmp)
+        os.write(fd, data.encode())
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd
+
+    def alloc_fd(self, entry):
+        fd = next(i for i in range(1024) if i not in self.fds)
+        self.fds[fd] = entry
+        return fd
+
+    def cstr(self, addr):
+        out = bytearray()
+        while True:
+            chunk = self.vread(addr + len(out), 64)
+            i = chunk.find(b"\0")
+            if i >= 0:
+                return (out + chunk[:i]).decode()
+            out += chunk
+
+    def syscall(self, n, a):
+        """Linux riscv64 syscall @n with arguments @a, as gem5 SE answers it."""
+        self.syscalls[n] = self.syscalls.get(n, 0) + 1
+        if n == 56:  # openat
+            path = self.cstr(a[1])
+            flags = a[2]
+            # Linux open flags: access mode in the low bits, O_CREAT 0x40, O_TRUNC 0x200, O_APPEND 0x400.
+            special = self.special_file(path)
+            if special is not None:
+                if isinstance(special, int):
+                    return special
+                return self.alloc_fd({"name": path, "host": special, "off": 0, "flags": flags,
+                                      "coe": bool(flags & 0x80000), "mode": a[3]})
+            host_flags = (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[flags & 3]
+            for bit, name in OPEN_FLAGS:  # the RISC-V Linux open flags gem5 translates for the host
+                if flags & bit:
+                    host_flags |= getattr(os, name, 0)
+            try:
+                host = os.open(self.host_path(path), host_flags, 0o644)
+            except OSError as e:
+                return -e.errno
+            return self.alloc_fd({"name": path, "host": host, "off": 0, "flags": flags, "coe": bool(flags & 0x80000),
+                                  "mode": a[3]})
+        if n == 57:  # close
+            e = self.fds.pop(a[0], None)
+            if e and e["host"] is not None:
+                os.close(e["host"])
+            return 0
+        if n in (63, 67):  # read, pread64
+            e = self.fds[a[0]]
+            if e["host"] is None:
+                return 0
+            data = os.pread(e["host"], a[2], a[3] if n == 67 else e["off"])
+            self.vwrite(a[1], data)
+            if n == 63:
+                e["off"] += len(data)
+            return len(data)
+        if n == 64:  # write
+            data = self.vread(a[1], a[2])
+            if a[0] in self.out:
+                self.out[a[0]] += data
+                return len(data)
+            e = self.fds[a[0]]
+            written = os.pwrite(e["host"], data, e["off"])
+            e["off"] += written
+            return written
+        if n == 62:  # lseek
+            e = self.fds[a[0]]
+            size = os.fstat(e["host"]).st_size
+            e["off"] = [a[1], e["off"] + a[1], size + a[1]][a[2]]
+            return e["off"]
+        if n in (79, 80):  # newfstatat, fstat: the host's stat as gem5's copyOutStatBuf writes it
+            if n == 80:
+                e = self.fds.get(a[0])
+                if e is None:
+                    return -9
+                host_fd = e["host"] if e["host"] is not None else a[0]
+                st, tty = os.fstat(host_fd), e["host"] is None and a[0] == 1
+                buf = a[1]
+            else:
+                path = self.cstr(a[1])
+                if not path and not a[3] & 0x1000:
+                    return -2
+                try:
+                    st = os.fstat(self.fds[a[0]]["host"]) if not path else os.stat(self.host_path(path))
+                except (OSError, KeyError) as err:
+                    return -getattr(err, "errno", 9)
+                tty, buf = False, a[2]
+            out = bytearray(self.vread(buf, 128))
+            struct.pack_into("<QQII", out, 0, 0xA if tty else st.st_dev, st.st_ino,
+                             (st.st_mode & ~0o170000 | 0o020000) if tty else st.st_mode, st.st_nlink)
+            struct.pack_into("<IIQ", out, 24, st.st_uid, st.st_gid, 0x880D if tty else st.st_rdev)
+            struct.pack_into("<q", out, 48, st.st_size)
+            struct.pack_into("<i", out, 56, 0x2000)  # gem5 forces 8 KiB
+            struct.pack_into("<q", out, 64, st.st_blocks)
+            for at, t in ((72, st.st_atime), (88, st.st_mtime), (104, st.st_ctime)):
+                struct.pack_into("<q", out, at, int(t))
+            self.vwrite(buf, bytes(out))
+            return 0
+        if n == 61:  # getdents64: the host's entries, as gem5 passes them on
+            return self.getdents(a[0], a[1], a[2])
+        if n == 214:  # brk
+            old = self.mem["brkPoint"]
+            new = a[0]
+            if new == 0:
+                return old
+            if new < old:
+                if up(old) > up(new):
+                    self.unmap_region(up(new), up(old) - up(new))
+            elif up(new) > up(old):
+                if not self.unmapped(up(old), up(new) - up(old)):
+                    return old
+                self.map_region(up(old), up(new) - up(old), "heap")
+            self.mem["brkPoint"] = new
+            return new
+        if n == 222:  # mmap
+            start, length, flags, fd, off = a[0], up(a[1]), a[3], a[4], a[5]
+            if not flags & MAP_FIXED and not (start and self.unmapped(start, length)):
+                start = self.extend_mmap(length)
+            if flags & MAP_FIXED:
+                self.unmap_region(start, length)
+            anon = flags & MAP_ANON
+            self.map_region(start, length, "anon" if anon else self.fds[fd]["name"], None if anon else fd, off)
+            return start
+        if n == 215:  # munmap
+            self.unmap_region(a[0], up(a[1]))
+            return 0
+        if n in (226, 233, 99, 135, 134):  # mprotect madvise set_robust_list sigprocmask sigaction
+            return 0
+        if n == 113:  # clock_gettime
+            self.tick += 1_000_000
+            ns = self.tick // 1000
+            self.vwrite(a[1], struct.pack("<qq", ns // 1_000_000_000, ns % 1_000_000_000))
+            return 0
+        if n in (220, 435):  # clone, clone3
+            if n == 435:
+                flags, _pidfd, ctid, ptid, _sig, stack, size, tls = struct.unpack("<8Q", self.vread(a[0], 64))
+                stack += size
+            else:
+                flags, stack, ptid, tls, ctid = a[0], a[1], a[2], a[3], a[4]
+            child = next((t for t in self.threads if t["status"] == 3), None)
+            if child is None:
+                return -11
+            pids = {t["pid"] for t in self.threads if t["pid"] is not None}
+            pid = min(pids) + 1
+            while pid in pids:
+                pid += 1
+            if flags & 0x100000:
+                self.vwrite(ptid, b"\0\0\0\0")
+            for _ in range(self.clone_leak):
+                self.alloc_page()
+            regs = self.save_regs()
+            child.update(x=list(regs["x"]), f=list(regs["f"]), pc=regs["pc"], fcsr=regs["fcsr"], status=0, pid=pid,
+                         clear_tid=ctid if flags & 0x200000 else 0)
+            if flags & 0x1000000:
+                self.vwrite(ctid, b"\0\0\0\0")
+            if flags & 0x80000:
+                child["x"][4] = tls
+            if stack:
+                child["x"][2] = stack
+            child["x"][10] = 0
+            return pid
+        if n == 98:  # futex
+            addr, op, val, val3 = a[0], a[1] & ~(128 | 256), a[2] & 0xffffffff, a[5] & 0xffffffff
+            if op in (0, 9):
+                mem = struct.unpack("<I", self.vread(addr, 4))[0]
+                if mem != val:
+                    return -11
+                self.futex.append([addr, self.cur, 0xffffffff if op == 0 else val3])
+                self.threads[self.cur]["status"] = 1
+                self.switch = True
+                return 0
+            if op in (1, 10):
+                mask = 0xffffffff if op == 1 else val3
+                return self.wake(addr, val if op == 1 else 0x7fffffff, mask)
+            raise Stop(f"futex op {op}")
+        if n == 124:  # sched_yield
+            self.switch = True
+            return 0
+        if n == 123:  # sched_getaffinity
+            mask = bytearray(self.vread(a[2], a[1]))
+            for i in range(len(self.threads)):
+                mask[i // 8] |= 1 << (i % 8)
+            self.vwrite(a[2], bytes(mask))
+            return 8
+        if n == 278:  # getrandom
+            self.vwrite(a[0], bytes(a[1]))
+            return a[1]
+        if n == 179:  # sysinfo: gem5 sets uptime, totalram and mem_unit over the guest's buffer
+            out = bytearray(self.vread(a[0], 112))
+            struct.pack_into("<q", out, 0, self.tick // 10**12)
+            struct.pack_into("<Q", out, 32, len(self.phys))
+            struct.pack_into("<I", out, 104, 1)
+            self.vwrite(a[0], bytes(out))
+            return 0
+        if n == 93:  # exit (one thread)
+            t = self.threads[self.cur]
+            if t["clear_tid"]:
+                self.vwrite(t["clear_tid"], b"\0\0\0\0")
+                self.wake(t["clear_tid"], 1, 0xffffffff)
+            t["status"] = 3
+            t["pid"] = None
+            self.switch = True
+            if not any(x["status"] == 0 for x in self.threads):
+                raise Stop("all threads exited")
+            return 0
+        if n == 78:  # readlinkat: /proc/self/exe is the program as gem5 was given it
+            path = self.cstr(a[1])
+            if path == "/proc/self/exe":
+                target = self.guest_exe.encode()
+            else:
+                try:
+                    target = os.readlink(self.host_path(path)).encode()
+                except OSError as e:
+                    return -e.errno
+            self.vwrite(a[2], target[:a[3]])
+            return min(len(target), a[3])
+        if n == 96:  # set_tid_address
+            self.threads[self.cur]["clear_tid"] = a[0]
+            return 100
+        if n == 261:  # prlimit64: gem5 makes up the stack (8 MiB) and data (256 MiB) limits
+            if a[0]:
+                return -1
+            if a[3]:
+                limit = {3: 8 << 20, 2: 256 << 20}.get(a[1])
+                if limit is None:
+                    return -22
+                self.vwrite(a[3], struct.pack("<QQ", limit, limit))
+            return 0
+        if n == 17:  # getcwd
+            cwd = self.cwd.encode()
+            if len(cwd) >= a[1]:
+                return -34
+            self.vwrite(a[0], cwd + b"\0")
+            return len(cwd)
+        if n == 160:  # uname: gem5 strcpy()s each field over the guest's buffer
+            fields = (b"Linux", b"sim.gem5.org", self.workload["release"].encode(),
+                      b"#1 Mon Aug 18 11:32:15 EDT 2003", b"riscv64")
+            for k, text in enumerate(fields):
+                self.vwrite(a[0] + 65 * k, text + b"\0")
+            return 0
+        if n in (174, 175, 176, 177):  # getuid geteuid getgid getegid
+            return int(self.workload[("uid", "euid", "gid", "egid")[n - 174]])
+        if n == 48:  # faccessat: the host's access() on the redirected path
+            try:
+                return 0 if os.access(self.host_path(self.cstr(a[1])), a[2]) else -2
+            except OSError as e:
+                return -e.errno
+        if n == 25:  # fcntl, as gem5: close-on-exec kept here, status flags from the host
+            e = self.fds.get(a[0])
+            if e is None:
+                return -9
+            if a[1] == 1:  # F_GETFD
+                return int(e.get("coe", False))
+            if a[1] == 2:  # F_SETFD
+                e["coe"] = bool(a[2])
+                return 0
+            if a[1] in (3, 4):  # F_GETFL, F_SETFL
+                if e["host"] is None or not sys.platform.startswith("linux"):
+                    return e.get("flags", 2) if a[1] == 3 else 0
+                try:
+                    return fcntl.fcntl(e["host"], a[1], a[2] & 0xffffffff)
+                except OSError as err:
+                    return -err.errno
+            return 0
+        if n == 29:  # ioctl: gem5 answers -ENOTTY for files and the standard streams
+            return -25
+        if n == 172:  # getpid
+            return 100
+        if n == 178:  # gettid
+            return self.threads[self.cur]["pid"]
+        if n == 94:
+            raise Stop(f"exit_group {a[0]}")
+        raise Stop(f"syscall {n} unhandled")
+
+    def export(self, template_dir, out_dir, tick_advance=10**12, raw=False, full=False):
+        """Write a gem5 SE checkpoint of the stopped state, using the checkpoint the run was
+        restored from for every section this emulation does not change."""
+        os.makedirs(out_dir, exist_ok=True)
+        sections, cur = [], None
+        with open(f"{template_dir}/m5.cpt", errors="replace") as f:
+            text = f.read()
+        for line in text.splitlines():
+            if line.startswith("[") and line.endswith("]"):
+                cur = [line[1:-1], []]
+                sections.append(cur)
+            elif cur is not None and line:
+                cur[1].append(line)
+        wl = f"{self.cpus[0]}.workload"
+        family = re.compile(rf"^({re.escape(wl)}\.(ptable\.Entry|vmalist\.Vma)|system\.workload\.mempools\.pool0\.free_list\.free)\d+$")
+        tick = int(self.cpt["root.globals"]["curTick"]) + tick_advance
+        cpu0_misc = self.cpt[f"{self.cpus[0]}.isa"]["miscRegFile"]
+
+        def regbytes(values, template):
+            b = bytearray(int(x) for x in template.split())
+            b[:8 * len(values)] = struct.pack(f"<{len(values)}Q", *values)
+            return " ".join(str(x) for x in b)
+
+        def boxed(v):
+            # gem5 keeps single-precision values NaN-boxed; Unicorn returns them without the box.
+            return v | 0xffffffff00000000 if 0 < v < 1 << 32 else v
+
+        def fill(name, lines):
+            kv = OrderedDict(l.split("=", 1) if "=" in l else (l, None) for l in lines)
+            def put(k, v):
+                kv[k] = str(v)
+            m = re.fullmatch(rf"({'|'.join(map(re.escape, self.cpus))})\.xc\.0", name)
+            if m and self.cpus.index(m.group(1)) < len(self.threads):
+                t = self.threads[self.cpus.index(m.group(1))]
+                put("_status", t["status"])
+                put("regs.integer", regbytes([0] + t["x"][1:32], kv["regs.integer"]))
+                put("regs.floating_point", regbytes([boxed(v) for v in t["f"][:32]], kv["regs.floating_point"]))
+                put("_pc", t["pc"])
+                put("_npc", t["pc"] + 4)
+            m = re.fullmatch(rf"({'|'.join(map(re.escape, self.cpus))})\.power_state", name)
+            if m and self.cpus.index(m.group(1)) < len(self.threads) and self.threads[self.cpus.index(m.group(1))]["status"] != 3:
+                put("currState", 2)
+                put("prvEvalTick", tick)
+            m = re.fullmatch(rf"({'|'.join(map(re.escape, self.cpus))})\.isa", name)
+            if m and self.cpus.index(m.group(1)) < len(self.threads) and self.threads[self.cpus.index(m.group(1))]["status"] != 3:
+                # mstatus (index 6): the threads ran floating point, so FS is dirty (and SD set), as in gem5.
+                misc = cpu0_misc.split()
+                misc[6] = str(int(misc[6]) | 0x8000000000006000)
+                put("miscRegFile", " ".join(misc))
+            m = re.fullmatch(rf"{re.escape(wl)}\.fdarray\.Entry([12])", name)
+            if m and "_fileOffset" in kv:
+                put("_fileOffset", int(kv["_fileOffset"]) + len(self.out[int(m.group(1))]))
+            if name == "root.globals":
+                put("curTick", tick)
+            if name == "system":
+                put("futexWaiters", len(self.futex))
+                put("futexAddr", " ".join(str(w[0]) for w in self.futex))
+                put("futexTgid", " ".join("100" for _ in self.futex))
+                put("futexContext", " ".join(str(self.threads[w[1]]["cpu"]) for w in self.futex))
+                put("futexMask", " ".join(str(w[2]) for w in self.futex))
+            if name == wl:
+                for k in ("brkPoint", "stackMin", "mmapEnd", "stackSize", "nextThreadStackBase"):
+                    put(k, self.mem[k])
+            if name == f"{wl}.vmalist":
+                put("size", len(self.vmas))
+            if name == f"{wl}.ptable":
+                put("size", len(self.ptable))
+            if name == "system.workload.mempools.pool0.free_list":
+                put("size", len(self.free))
+            return [k if v is None else f"{k}={v}" for k, v in kv.items()]
+
+        out = []
+        for name, lines in sections:
+            if family.match(name):
+                continue
+            out.append(f"[{name}]")
+            out += fill(name, lines)
+            out.append("")
+            if name == f"{wl}.vmalist":
+                for i, v in enumerate(self.vmas):
+                    if v["fd"] is not None:
+                        raise Stop("file-backed VMA at a checkpoint is not exported")
+                    out += [f"[{wl}.vmalist.Vma{i}]", f"name={v['name']}", f"addrRangeStart={v['start']}",
+                            f"addrRangeEnd={v['end']}", ""]
+            if name == f"{wl}.ptable":
+                for i, (va, pa) in enumerate(self.ptable.items()):
+                    out += [f"[{wl}.ptable.Entry{i}]", f"vaddr={va}", f"paddr={pa}", "flags=0", ""]
+            if name == "system.workload.mempools.pool0.free_list":
+                for i, (b, n) in enumerate(self.free):
+                    out += [f"[system.workload.mempools.pool0.free_list.free{i}]", f"base={b}", f"size={n}", ""]
+        extra = [k for k in self.fds if k > 2]
+        if extra:
+            raise Stop(f"open files at a checkpoint are not exported: {extra}")
+        with open(f"{out_dir}/m5.cpt", "w") as f:
+            f.write("\n".join(out) + "\n")
+        name = self.cpt["system.physmem.store0"]["filename"]
+        view = memoryview(self.phys)
+        if raw and self.base is not None and not full:
+            # An overlay on the raw image this run started from (gem5 maps it copy-on-write and
+            # writes these pages over it): the pages that differ from it, and a zero page for each
+            # of its pages that has been freed (gem5 zeroes a freed page; a later one starts zero).
+            base_path, base = self.base
+            zero = bytes(PAGE)
+            mapped = set(self.ptable.values())
+            with open(f"{out_dir}/{name}", "wb") as f:
+                f.write(b"SOCMOVL1" + struct.pack("<Q", len(base_path.encode())) + base_path.encode())
+                for pa in sorted(mapped):
+                    if view[pa:pa + PAGE] != base[pa:pa + PAGE]:
+                        f.write(struct.pack("<Q", pa))
+                        f.write(view[pa:pa + PAGE])
+                for pa in sorted(self.base_pages - mapped):
+                    if base[pa:pa + PAGE] != zero:
+                        f.write(struct.pack("<Q", pa) + zero)
+        elif raw:
+            # gem5 restores a non-gzip image by mapping it copy-on-write; zero pages stay holes.
+            # Only mapped pages hold anything the program can see: unmapped pages were zeroed when
+            # freed, or are the pages a clone's initState() took and never mapped.
+            with open(f"{out_dir}/{name}", "wb") as f:
+                f.truncate(len(self.phys))
+                for pa in sorted(self.ptable.values()):
+                    f.seek(pa)
+                    f.write(view[pa:pa + PAGE])
+        else:
+            with gzip.open(f"{out_dir}/{name}", "wb", compresslevel=1) as f:
+                for at in range(0, len(self.phys), 1 << 24):
+                    f.write(view[at:at + (1 << 24)])
+
+    def getdents(self, fd, buf, count):
+        host = self.fds[fd]["host"]
+        if sys.platform.startswith("linux"):
+            out = ctypes.create_string_buffer(count)
+            got = ctypes.CDLL(None, use_errno=True).syscall(61, host, out, count)
+            if got < 0:
+                return -ctypes.get_errno()
+            self.vwrite(buf, out.raw[:got])
+            return got
+        # Elsewhere (a prototype on macOS): the entries in the host's order, from where the last call stopped.
+        e = self.fds[fd]
+        names = e.setdefault("entries", [".", ".."] + sorted(os.listdir(self.host_path(e["name"]))))
+        data = bytearray()
+        while e.get("next", 0) < len(names):
+            name = names[e.get("next", 0)].encode()
+            size = (19 + len(name) + 1 + 7) & ~7
+            if len(data) + size > count:
+                break
+            e["next"] = e.get("next", 0) + 1
+            data += struct.pack("<QqHB", 1, e["next"], size, 4) + name + bytes(size - 19 - len(name))
+        self.vwrite(buf, bytes(data))
+        return len(data)
+
+    def wake(self, addr, count, mask):
+        woken = 0
+        for w in list(self.futex):
+            if woken >= count:
+                break
+            if w[0] == addr and w[2] & mask:
+                self.futex.remove(w)
+                self.threads[w[1]]["status"] = 0
+                woken += 1
+        return woken
+
+    def save_regs(self):
+        uc = self.uc
+        return {"x": [0] + [uc.reg_read(rc.UC_RISCV_REG_X0 + i) for i in range(1, 32)],
+                "f": [uc.reg_read(rc.UC_RISCV_REG_F0 + i) for i in range(32)],
+                "pc": uc.reg_read(rc.UC_RISCV_REG_PC), "fcsr": uc.reg_read(rc.UC_RISCV_REG_FCSR)}
+
+    def load_regs(self, t):
+        uc = self.uc
+        for i in range(1, 32):
+            uc.reg_write(rc.UC_RISCV_REG_X0 + i, t["x"][i])
+        for i in range(32):
+            uc.reg_write(rc.UC_RISCV_REG_F0 + i, t["f"][i])
+        uc.reg_write(rc.UC_RISCV_REG_FCSR, t.get("fcsr", 0))
+
+    def run(self, slice_us=200_000):
+        uc = self.uc
+        uc.reg_write(rc.UC_RISCV_REG_MSTATUS, uc.reg_read(rc.UC_RISCV_REG_MSTATUS) | 0x6000)
+        stop = {}
+
+        def on_intr(uc, intno, _):
+            pc = uc.reg_read(rc.UC_RISCV_REG_PC)
+            try:
+                if intno in (8, 9, 11):
+                    a = [uc.reg_read(rc.UC_RISCV_REG_A0 + i) for i in range(6)]
+                    num = uc.reg_read(rc.UC_RISCV_REG_A7)
+                    r = self.syscall(num, a)
+                    if self.syslog is not None:
+                        self.syslog.append(f"{num} {' '.join(hex(x) for x in a[:4])} -> {r}\n")
+                    uc.reg_write(rc.UC_RISCV_REG_A0, r & (2 ** 64 - 1))
+                    if self.switch:
+                        uc.emu_stop()
+                    return
+                raise Stop(f"trap {intno} at {pc:#x}")
+            except Stop as s:
+                stop["why"] = str(s)
+                stop["pc"] = uc.reg_read(rc.UC_RISCV_REG_PC)
+                stop["thread"] = self.cur
+                uc.emu_stop()
+
+        def on_custom3(uc, pc, size, word):
+            if word & 0x7f == 0x73:
+                # Host time would make every run differ: count reads instead.
+                self.counter += 1000
+                rd = (word >> 7) & 31
+                if rd:
+                    uc.reg_write(rc.UC_RISCV_REG_X0 + rd, self.counter)
+                uc.reg_write(rc.UC_RISCV_REG_PC, pc + 4)
+                return
+            try:
+                if word & 0x7000 == 0:
+                    func = word >> 25
+                    uc.reg_write(rc.UC_RISCV_REG_PC, pc + 4)
+                    if func == 0x30:
+                        uc.reg_write(rc.UC_RISCV_REG_A0, self.init_param)
+                        return
+                    if func in (0x40, 0x42, 0x5a, 0x5b):
+                        return
+                    if func == 0x43:
+                        self.checkpoints += 1
+                        raise Stop("checkpoint")
+                    raise Stop(f"m5 op {func:#x}")
+                rs1 = uc.reg_read(rc.UC_RISCV_REG_X0 + ((word >> 15) & 31)) if (word >> 15) & 31 else 0
+                rs2 = uc.reg_read(rc.UC_RISCV_REG_X0 + ((word >> 20) & 31)) if (word >> 20) & 31 else 0
+                rd = ctypes.c_uint64(0)
+                answered = self.lib.ffg_issue(self.gemmini, word, rs1, rs2, self.threads[self.cur]["cpu"], ctypes.byref(rd))
+                self.rocc += 1
+                if word & 0x4000 and (word >> 7) & 31:
+                    if not answered:
+                        raise Stop(f"rocc {word:#010x} expected an answer")
+                    uc.reg_write(rc.UC_RISCV_REG_X0 + ((word >> 7) & 31), rd.value)
+                uc.reg_write(rc.UC_RISCV_REG_PC, pc + 4)
+            except Stop as s:
+                stop["why"] = str(s)
+                stop["pc"] = pc
+                stop["thread"] = self.cur
+                uc.emu_stop()
+
+        self._stop = stop
+        if not getattr(self, "_hooked", False):
+            self._hooked = True
+            uc.hook_add(UC_HOOK_INTR, lambda *a: self._on_intr(*a))
+            uc.hook_add(UC_HOOK_TLB_FILL, self.tlb_fill)
+            for addr, word in self.sites:
+                uc.hook_add(UC_HOOK_CODE, lambda *a: self._on_custom3(*a), word, addr, addr)
+        self._on_intr, self._on_custom3 = on_intr, on_custom3
+        t0 = time.monotonic()
+        if not getattr(self, "_started", False):
+            self._started = True
+            self.cur = next(i for i, t in enumerate(self.threads) if t["status"] == 0)
+            self.load_regs(self.threads[self.cur])
+            self.switches = 0
+        while not stop:
+            t = self.threads[self.cur]
+            self.switch = False
+            try:
+                uc.emu_start(t["pc"], 0, timeout=slice_us)
+            except UcError as e:
+                stop.update(why=f"unicorn: {e}", pc=uc.reg_read(rc.UC_RISCV_REG_PC), thread=self.cur)
+                break
+            t.update(self.save_regs())
+            if stop:
+                break
+            ready = [i for i, x in enumerate(self.threads) if x["status"] == 0]
+            if not ready:
+                stop["why"] = "deadlock: no runnable thread"
+                break
+            later = [i for i in ready if i > self.cur] + [i for i in ready if i <= self.cur]
+            nxt = later[0]
+            if nxt != self.cur:
+                self.switches += 1
+                self.cur = nxt
+                self.load_regs(self.threads[nxt])
+        stop["s"] = round(time.monotonic() - t0, 3)
+        stop["switches"] = self.switches
+        return stop
+
+
+def main(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("cpt")
+    p.add_argument("--map", action="append", default=[])
+    p.add_argument("--init-param", type=int, default=0)
+    p.add_argument("--exe", required=True)
+    p.add_argument("--config", required=True)
+    p.add_argument("--out", help="write each m5_checkpoint as <out>/cpt.<n>")
+    p.add_argument("--raw", action="store_true",
+                   help="write memory as a sparse raw image gem5 maps copy-on-write, or as an overlay on CHECKPOINT's when that is raw")
+    p.add_argument("--full", action="store_true", help="with --raw: write whole images, not overlays on CHECKPOINT's")
+    p.add_argument("--first", action="store_true", help="end at the first m5_checkpoint once it is written")
+    a = p.parse_args(argv)
+    m = Machine(a.cpt, dict(x.split("=", 1) for x in a.map), a.init_param, a.exe, a.config)
+    while True:
+        stop = m.run()
+        if stop.get("why") != "checkpoint" or not a.out:
+            break
+        t = time.monotonic()
+        n = m.checkpoints - 1
+        m.export(a.cpt, f"{a.out}/cpt.{n}", tick_advance=10**12 * (n + 1), raw=a.raw, full=a.full)
+        print(f"SOCM checkpoint {n} written in {time.monotonic() - t:.1f}s (ran {stop['s']}s)", flush=True)
+        if a.first:
+            break
+    if m.syslog is not None:
+        Path(os.environ["SOCM_FF_SYSLOG"]).write_text("".join(m.syslog))
+    ok = stop.get("why") in ("m5 op 0x21", "exit_group 0", "all threads exited") or (a.first and m.checkpoints > 0)
+    faults = m.lib.ffg_faults(m.gemmini)
+    print(f"SOCM fastforward {'done' if ok and not faults else 'failed'}: {stop.get('why')}; "
+          f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {faults} Gemmini faults "
+          f"{m.lib.ffg_last_fault(m.gemmini).decode()}", flush=True)
+    if not ok:
+        sys.stderr.write(m.out[2][-2000:].decode(errors="replace"))
+    return 0 if ok and not faults else 1
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

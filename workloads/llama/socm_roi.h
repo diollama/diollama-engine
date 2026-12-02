@@ -7,6 +7,11 @@
  *                     switches from the fast-forward CPU to the timed one.
  *   socm_roi_mark()   m5_dump_reset_stats: closes one stats block.
  *   socm_roi_end()    m5_work_end.
+ *   socm_checkpoint() m5_checkpoint: the runner writes a checkpoint here.
+ *   socm_exit()       m5_exit: ends the simulation.
+ *   socm_init_param() m5_init_param: system.init_param, which a run restored
+ *                     from a checkpoint sets (the memory still holds the
+ *                     values of the run that wrote the checkpoint).
  *   socm_cycle()      rdcycle   (simulated core cycles)
  *   socm_instret()    rdinstret (retired instructions)
  *
@@ -35,6 +40,14 @@ static inline void socm_roi_begin(void) {
 }
 static inline void socm_roi_mark(void) { SOCM_M5OP(0x42); } /* M5OP_DUMP_RESET_STATS */
 static inline void socm_roi_end(void)  { SOCM_M5OP(0x5b); } /* M5OP_WORK_END */
+static inline void socm_checkpoint(void) { SOCM_M5OP(0x43); } /* M5OP_CHECKPOINT */
+static inline void socm_exit(void)       { SOCM_M5OP(0x21); } /* M5OP_EXIT */
+static inline uint64_t socm_init_param(void) {
+    register uint64_t a0 __asm__("a0") = 0;
+    register uint64_t a1 __asm__("a1") = 0;
+    __asm__ volatile(".word 0x7b | (0x30 << 25)" : "+r"(a0) : "r"(a1) : "memory"); /* M5OP_INIT_PARAM */
+    return a0;
+}
 
 static inline uint64_t socm_cycle(void) {
     uint64_t v;
@@ -52,6 +65,9 @@ static inline uint64_t socm_instret(void) {
 static inline void socm_roi_begin(void) {}
 static inline void socm_roi_mark(void) {}
 static inline void socm_roi_end(void) {}
+static inline void socm_checkpoint(void) {}
+static inline void socm_exit(void) {}
+static inline uint64_t socm_init_param(void) { return 0; }
 static inline uint64_t socm_cycle(void) { return 0; }
 static inline uint64_t socm_instret(void) { return 0; }
 

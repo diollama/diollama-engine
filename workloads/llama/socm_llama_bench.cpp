@@ -48,6 +48,21 @@ struct Recorder {
     int                 step = 0;
     int                 node = 0;
     bool                roi  = true;
+    // SOCM_ROI_LAYER=L: the ROI (and the runner's switch to the timed CPU) begins after the first node
+    // of layer L in step 0 instead of before the first decode; -1 keeps the usual ROI.
+    int                 roi_layer = -1;
+    bool                roi_begun = false;
+    // Segments (docs/llama-measurement.md, workloads/llama/segments.py). An event is the first node of
+    // a layer in a step, numbered step * 256 + layer. --checkpoints a,b,... asks for a checkpoint at
+    // each of those events, and the run ends after the last one. A segment run reads
+    // system.init_param = 1 << 32 | (start + 1) << 16 | (end + 1): its ROI begins at event start (start -1:
+    // where it usually does) and it exits at event end (end -1: at the program's end), its records
+    // in <records>.seg<start>.
+    std::vector<int>    checkpoints;
+    int                 layer_seen = -1;
+    std::string         path;
+    int                 n_prompt = 0;
+    bool                ops = false;
 
     Record &add(char kind, int node_id) {
         records.push_back(Record{kind, step, node_id, socm_cycle(), socm_instret(), "-", "-", "-", "-"});
@@ -56,6 +71,71 @@ struct Recorder {
 };
 
 Recorder g_rec;
+
+void put_field(FILE *f, const char *s);
+
+bool write_records(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "w");
+    if (f == nullptr) {
+        fprintf(stderr, "error: cannot write %s\n", path.c_str());
+        return false;
+    }
+    fprintf(f, "M\t-1\t-1\t0\t0\t-\t-\t-\tn_prompt=%d\n", g_rec.n_prompt);
+    fprintf(f, "M\t-1\t-1\t0\t0\t-\t-\t-\tops=%d\n", g_rec.ops ? 1 : 0);
+    for (const Record &r : g_rec.records) {
+        fprintf(f, "%c\t%d\t%d\t%llu\t%llu\t%s\t%s\t%s\t", r.kind, r.step, r.node, (unsigned long long) r.cycle,
+                (unsigned long long) r.instret, r.op, r.backend, r.shape);
+        put_field(f, r.name);
+        fputc('\n', f);
+    }
+    fclose(f);
+    return true;
+}
+
+struct Segment {
+    bool on;
+    int  start, end;
+};
+
+Segment segment() {
+    const uint64_t p = socm_init_param();
+    return {p != 0, int((p >> 16) & 0xffff) - 1, int(p & 0xffff) - 1};
+}
+
+void begin_roi() {
+    if (g_rec.roi && !g_rec.roi_begun) {
+        socm_roi_begin();
+        g_rec.roi_begun = true;
+    }
+}
+
+// After the first node of each layer of each step.
+void on_layer(int step, int layer) {
+    const int event = step * 256 + layer;
+    const auto [on, start, end] = segment();
+    if (!on) {
+        for (int at : g_rec.checkpoints) {
+            if (at == event) {
+                socm_checkpoint();
+                // A run restored from here has its segment in init_param and goes on.
+                if (event == g_rec.checkpoints.back() && !segment().on) {
+                    socm_exit();
+                }
+            }
+        }
+        if (step == 0 && layer == g_rec.roi_layer) {
+            begin_roi();
+        }
+        return;
+    }
+    if (event == start) {
+        begin_roi();
+    }
+    if (event == end) {
+        write_records(g_rec.path + ".seg" + std::to_string(start));
+        socm_exit();
+    }
+}
 
 bool on_node(struct ggml_tensor *t, bool ask, void *) {
     if (ask) {
@@ -67,6 +147,14 @@ bool on_node(struct ggml_tensor *t, bool ask, void *) {
     snprintf(r.shape, sizeof(r.shape), "%lldx%lldx%lldx%lld", (long long) t->ne[0], (long long) t->ne[1],
              (long long) t->ne[2], (long long) t->ne[3]);
     snprintf(r.name, sizeof(r.name), "%s", t->name[0] ? t->name : "-");
+    const char *dash = strrchr(t->name, '-');
+    if (dash != nullptr && dash[1] >= '0' && dash[1] <= '9') {
+        const int layer = atoi(dash + 1);
+        if (layer > g_rec.layer_seen) {
+            g_rec.layer_seen = layer;
+            on_layer(g_rec.step, layer);
+        }
+    }
     return true;
 }
 
@@ -84,7 +172,7 @@ void put_field(FILE *f, const char *s) {
 void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s -m model.gguf [-n n_predict] [-p prompt | -f FILE --n-prompt L [--offset K]] [--ngl N] [-t threads]\n"
-            "       [--ops] [--records FILE] [--no-roi]\n",
+            "       [--ops] [--records FILE] [--no-roi] [--request FILE] [--checkpoints E,E,...]\n",
             argv0);
 }
 
@@ -146,38 +234,57 @@ int main(int argc, char **argv) {
     int         ngl          = 99;
     int         threads      = 1;
     bool        ops          = false;
+    std::string request_path;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string a        = argv[i];
-        const bool        has_next = i + 1 < argc;
-        if (a == "-m" && has_next) {
-            model_path = argv[++i];
-        } else if (a == "-n" && has_next) {
-            n_predict = std::atoi(argv[++i]);
-        } else if (a == "-p" && has_next) {
-            prompt = argv[++i];
-        } else if (a == "-f" && has_next) {
-            prompt_file = argv[++i];
-        } else if (a == "--n-prompt" && has_next) {
-            n_file = std::atoi(argv[++i]);
-        } else if (a == "--offset" && has_next) {
-            offset = std::atoi(argv[++i]);
-        } else if (a == "-t" && has_next) {
-            threads = std::atoi(argv[++i]);
-        } else if (a == "--ngl" && has_next) {
-            ngl = std::atoi(argv[++i]);
-        } else if (a == "--records" && has_next) {
-            records_path = argv[++i];
-        } else if (a == "--ops") {
-            ops = true;
-        } else if (a == "--no-roi") {
-            g_rec.roi = false;
-        } else {
-            usage(argv[0]);
-            return 2;
+    // The command line, then (with --request) the request file: arguments ended by NUL bytes.
+    auto parse = [&](const std::vector<std::string> &args) {
+        for (size_t i = 0; i < args.size(); ++i) {
+            const std::string &a        = args[i];
+            const bool         has_next = i + 1 < args.size();
+            if (a == "-m" && has_next) {
+                model_path = args[++i];
+            } else if (a == "--request" && has_next) {
+                request_path = args[++i];
+            } else if (a == "--checkpoints" && has_next) {
+                g_rec.checkpoints.clear();
+                const std::string list = args[++i];
+                for (size_t at = 0; at < list.size(); at = list.find(',', at) + 1) {
+                    g_rec.checkpoints.push_back(std::atoi(list.c_str() + at));
+                    if (list.find(',', at) == std::string::npos) {
+                        break;
+                    }
+                }
+            } else if (a == "-n" && has_next) {
+                n_predict = std::atoi(args[++i].c_str());
+            } else if (a == "-p" && has_next) {
+                prompt = args[++i];
+            } else if (a == "-f" && has_next) {
+                prompt_file = args[++i];
+            } else if (a == "--n-prompt" && has_next) {
+                n_file = std::atoi(args[++i].c_str());
+            } else if (a == "--offset" && has_next) {
+                offset = std::atoi(args[++i].c_str());
+            } else if (a == "-t" && has_next) {
+                threads = std::atoi(args[++i].c_str());
+            } else if (a == "--ngl" && has_next) {
+                ngl = std::atoi(args[++i].c_str());
+            } else if (a == "--records" && has_next) {
+                records_path = args[++i];
+            } else if (a == "--ops") {
+                ops = true;
+            } else if (a == "--no-roi") {
+                g_rec.roi = false;
+            } else {
+                return false;
+            }
         }
-    }
-    if (model_path.empty() || n_predict < 1 || threads < 1 || (!prompt_file.empty() && (n_file < 1 || offset < 0))) {
+        return true;
+    };
+    const auto valid = [&] {
+        return !model_path.empty() && n_predict >= 1 && n_predict <= 255 && threads >= 1 &&
+               (prompt_file.empty() || (n_file >= 1 && offset >= 0));
+    };
+    if (!parse(std::vector<std::string>(argv + 1, argv + argc)) || !valid()) {
         usage(argv[0]);
         return 2;
     }
@@ -195,6 +302,31 @@ int main(int argc, char **argv) {
         return 1;
     }
     const llama_vocab *vocab = llama_model_get_vocab(model);
+
+    // A loaded model is the same for every run of this program, model and system: the runner
+    // checkpoints it here, and each run restored from it reads what it is asked to do now.
+    if (!request_path.empty()) {
+        socm_checkpoint();
+        FILE *f = fopen(request_path.c_str(), "r");
+        if (f == nullptr) {
+            fprintf(stderr, "error: cannot read %s\n", request_path.c_str());
+            return 1;
+        }
+        std::string text;
+        char        buf[1 << 16];
+        for (size_t got; (got = fread(buf, 1, sizeof(buf), f)) > 0;) {
+            text.append(buf, got);
+        }
+        fclose(f);
+        std::vector<std::string> args;
+        for (size_t at = 0, end; (end = text.find('\0', at)) != std::string::npos; at = end + 1) {
+            args.push_back(text.substr(at, end - at));
+        }
+        if (!parse(args) || !valid()) {
+            fprintf(stderr, "error: bad request in %s\n", request_path.c_str());
+            return 2;
+        }
+    }
 
     std::vector<llama_token> prompt_tokens;
     if (!prompt_file.empty()) {
@@ -231,12 +363,20 @@ int main(int argc, char **argv) {
     std::string text;
     llama_batch batch = llama_batch_get_one(prompt_tokens.data(), prompt_tokens.size());
 
-    if (g_rec.roi) {
-        socm_roi_begin();
+    if (const char *layer = getenv("SOCM_ROI_LAYER")) {
+        g_rec.roi_layer = atoi(layer);
+    }
+    g_rec.path     = records_path;
+    g_rec.n_prompt = n_prompt;
+    g_rec.ops      = ops;
+    // A checkpointing run leaves the ROI to the runs restored from its checkpoints.
+    if (g_rec.roi_layer < 0 && (g_rec.checkpoints.empty() || segment().on)) {
+        begin_roi();
     }
     for (int step = 0; step < n_predict; ++step) {
-        g_rec.step = step;
-        g_rec.node = 0;
+        g_rec.step       = step;
+        g_rec.node       = 0;
+        g_rec.layer_seen = -1;
         g_rec.add('S', -1);
         if (llama_decode(ctx, batch)) {
             fprintf(stderr, "error: llama_decode failed at step %d\n", step);
@@ -264,20 +404,10 @@ int main(int argc, char **argv) {
     printf("%s%s\n", prompt.c_str(), text.c_str());
     llama_perf_context_print(ctx);
 
-    FILE *f = fopen(records_path.c_str(), "w");
-    if (f == nullptr) {
-        fprintf(stderr, "error: cannot write %s\n", records_path.c_str());
+    const Segment seg = segment();
+    if (!write_records(seg.on ? records_path + ".seg" + std::to_string(seg.start) : records_path)) {
         return 1;
     }
-    fprintf(f, "M\t-1\t-1\t0\t0\t-\t-\t-\tn_prompt=%d\n", n_prompt);
-    fprintf(f, "M\t-1\t-1\t0\t0\t-\t-\t-\tops=%d\n", ops ? 1 : 0);
-    for (const Record &r : g_rec.records) {
-        fprintf(f, "%c\t%d\t%d\t%llu\t%llu\t%s\t%s\t%s\t", r.kind, r.step, r.node, (unsigned long long) r.cycle,
-                (unsigned long long) r.instret, r.op, r.backend, r.shape);
-        put_field(f, r.name);
-        fputc('\n', f);
-    }
-    fclose(f);
 
     llama_sampler_free(smpl);
     llama_free(ctx);
