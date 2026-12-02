@@ -1,0 +1,165 @@
+"""Report on a DioLlama event file (docs/diollama-sdk.md sections 3, 5 and 10 row 8).
+
+    dio_report.py EVENTS [--json OUT] [--ticks-per-second N]
+
+report(rows) turns parsed rows (dio_events.parse) into a dict: the ROI, TTFT and TPOT from the
+`llama.token` marks, the token ids, one entry per decode step (layer windows, counter deltas, top-level span
+totals), spans aggregated by name (inclusive and self time) and metric statistics. Times are in microseconds.
+"""
+
+import argparse
+import itertools
+import json
+import sys
+
+import dio_events
+
+TOKEN_MARK = "llama.token"
+TOKEN_ID = "llama.token_id"
+
+
+def report(rows, ticks_per_second=10**12):
+    us = 1e6 / ticks_per_second
+    layer_rows = [r for r in rows if r.kind != "layer" or r.hart == 0]
+    spans, steps, layers = dio_events.intervals(layer_rows)
+
+    begin = next((r.tick for r in rows if r.kind == "roi_begin"), rows[0].tick if rows else 0)
+    end = next((r.tick for r in reversed(rows) if r.kind == "roi_end"), rows[-1].tick if rows else 0)
+
+    marks = [r.tick for r in rows if r.kind == "mark" and r.name == TOKEN_MARK]
+    gaps = [b - a for a, b in itertools.pairwise(marks)]
+
+    counters = {}
+    for r in rows:
+        if r.kind == "counter":
+            counters.setdefault(r.tick, {})[(r.name, r.hart)] = r.value
+
+    self_ticks, top_level = _span_times(spans)
+    by_step = {}
+    for (step, name), ticks in top_level.items():
+        by_step.setdefault(step, {})[name] = ticks * us
+
+    step_out = []
+    for w in steps:
+        deltas = {}
+        for (name, hart), value in counters.get(w.end, {}).items():
+            start = counters.get(w.begin, {}).get((name, hart))
+            if start is not None:
+                deltas.setdefault(name, {})[hart] = value - start
+        step_out.append(
+            {
+                "step": w.step,
+                "begin_tick": w.begin,
+                "end_tick": w.end,
+                "us": (w.end - w.begin) * us,
+                "layers": [{"layer": x.layer, "us": (x.end - x.begin) * us} for x in layers if x.step == w.step],
+                "counters": deltas,
+                "spans": by_step.get(w.step, {}),
+            }
+        )
+
+    agg = {}
+    for s, own in zip(spans, self_ticks):
+        a = agg.setdefault(s.name, {"count": 0, "total_us": 0.0, "self_us": 0.0, "harts": set()})
+        a["count"] += 1
+        a["total_us"] += (s.end - s.begin) * us
+        a["self_us"] += own * us
+        a["harts"].add(s.hart)
+    for a in agg.values():
+        a["harts"] = sorted(a["harts"])
+
+    metrics = {}
+    for r in rows:
+        if r.kind == "metric":
+            m = metrics.setdefault(r.name, {"count": 0, "sum": 0, "min": r.value, "max": r.value})
+            m["count"] += 1
+            m["sum"] += r.value
+            m["min"] = min(m["min"], r.value)
+            m["max"] = max(m["max"], r.value)
+
+    return {
+        "roi": {"begin": begin, "end": end, "us": (end - begin) * us},
+        "ttft_us": (marks[0] - begin) * us if marks else None,
+        "tpot_us": sum(gaps) / len(gaps) * us if gaps else None,
+        "tokens": [r.value for r in rows if r.kind == "metric" and r.name == TOKEN_ID],
+        "steps": step_out,
+        "spans": agg,
+        "metrics": metrics,
+    }
+
+
+def _span_times(spans):
+    """(self ticks per span, {(step, name): ticks} of top-level spans); a span's children are the spans
+    nested directly inside it on its hart."""
+    own = [s.end - s.begin for s in spans]
+    top = {}
+    by_hart = {}
+    for i, s in enumerate(spans):
+        by_hart.setdefault(s.hart, []).append(i)
+    for idx in by_hart.values():
+        idx.sort(key=lambda i: (spans[i].begin, -spans[i].end))
+        stack = []
+        for i in idx:
+            s = spans[i]
+            while stack and spans[stack[-1]].end <= s.begin and not (s.begin == s.end == spans[stack[-1]].end):
+                stack.pop()
+            if stack:
+                own[stack[-1]] -= s.end - s.begin
+            elif s.step is not None:
+                key = (s.step, s.name)
+                top[key] = top.get(key, 0) + s.end - s.begin
+            stack.append(i)
+    return own, top
+
+
+def render(rep, top=10):
+    def fmt(v):
+        return "n/a" if v is None else f"{v:.3f}"
+
+    out = [
+        f"ROI: {rep['roi']['us']:.3f} us (ticks {rep['roi']['begin']}..{rep['roi']['end']})",
+        f"TTFT: {fmt(rep['ttft_us'])} us",
+        f"TPOT: {fmt(rep['tpot_us'])} us",
+        f"tokens: {len(rep['tokens'])} {rep['tokens']}",
+        "",
+        "steps:",
+    ]
+    out += [f"  step {s['step']}: {s['us']:.3f} us" for s in rep["steps"]] or ["  none"]
+    layer_us = {}
+    for s in rep["steps"]:
+        for x in s["layers"]:
+            layer_us.setdefault(x["layer"], []).append(x["us"])
+    if layer_us:
+        out += ["", "layers (us):", "  layer  count      mean       max"]
+        out += [
+            f"  {n:5d}  {len(v):5d}  {sum(v) / len(v):8.3f}  {max(v):8.3f}" for n, v in sorted(layer_us.items())
+        ]
+    out += ["", f"top spans by self time (of {len(rep['spans'])}):", "  name  count  self_us  total_us  harts"]
+    ranked = sorted(rep["spans"].items(), key=lambda kv: -kv[1]["self_us"])[:top]
+    out += [
+        f"  {n}  {a['count']}  {a['self_us']:.3f}  {a['total_us']:.3f}  {','.join(map(str, a['harts']))}"
+        for n, a in ranked
+    ] or ["  none"]
+    out += ["", "metrics:", "  name  count  sum  min  max"]
+    out += [f"  {n}  {m['count']}  {m['sum']}  {m['min']}  {m['max']}" for n, m in sorted(rep["metrics"].items())]
+    if not rep["metrics"]:
+        out.append("  none")
+    return "\n".join(out)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="Report on a DioLlama event file")
+    ap.add_argument("events")
+    ap.add_argument("--json", metavar="OUT", help="also write the report as JSON")
+    ap.add_argument("--ticks-per-second", type=int, default=10**12)
+    args = ap.parse_args(argv)
+    rep = report(dio_events.parse(args.events), args.ticks_per_second)
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(rep, f, indent=2)
+    print(render(rep))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
