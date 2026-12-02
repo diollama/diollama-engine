@@ -14,7 +14,7 @@
 #include "npu/Device.h"
 #include "npu/gemmini/GemminiDevice.h"
 
-namespace npu = socmulator::npu;
+namespace npu = diollama::npu;
 
 extern "C" typedef int64_t (*ffg_translate)(uint64_t vaddr, int write);
 

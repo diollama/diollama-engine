@@ -27,8 +27,8 @@ class RoccFrontend : public NpuBridge, public RiscvISA::RoccAccelerator
 
   private:
     const ContextID hostContext;
-    void command_unstalled(socmulator::npu::Tick now) override;
-    void response_ready(socmulator::npu::Tick now, uint64_t command_id,
+    void command_unstalled(diollama::npu::Tick now) override;
+    void response_ready(diollama::npu::Tick now, uint64_t command_id,
                         uint64_t value) override;
     void wakeWaiters();
     void dispatchPosted();
@@ -52,7 +52,7 @@ class RoccFrontend : public NpuBridge, public RiscvISA::RoccAccelerator
     uint64_t nextCommandId = 1;
     struct Posted
     {
-        socmulator::npu::RawCommand command;
+        diollama::npu::RawCommand command;
         AddressSpacePtr space;
     };
     std::deque<Posted> posted;

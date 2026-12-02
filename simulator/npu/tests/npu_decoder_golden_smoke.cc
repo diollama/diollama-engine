@@ -26,8 +26,8 @@
 #include <stdexcept>
 #include <string>
 
-using namespace socmulator::npu;
-using namespace socmulator::npu::isa;
+using namespace diollama::npu;
+using namespace diollama::npu::isa;
 
 /* "0x1234" -> 0x1234;  "A+1024" -> (1 << 40) + 1024. */
 static uint64_t operand(const std::string &text)

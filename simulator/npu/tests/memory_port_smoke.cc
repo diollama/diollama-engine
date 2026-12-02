@@ -5,7 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 
-using namespace socmulator::npu;
+using namespace diollama::npu;
 
 static void check(bool condition, const char* message) {
   if (!condition) {

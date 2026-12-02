@@ -9,7 +9,7 @@
 
 #include <algorithm>
 
-namespace socmulator::npu::isa
+namespace diollama::npu::isa
 {
 namespace
 {
@@ -365,4 +365,4 @@ bool decode_flush_skip(uint64_t rs1) noexcept
     return get<bool>(rs1, FLUSH_SKIP);
 }
 
-} /* namespace socmulator::npu::isa */
+} /* namespace diollama::npu::isa */

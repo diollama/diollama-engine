@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds socm-llama-bench against a llama.cpp source tree for SE-mode gem5.
+# Builds diollama-bench against a llama.cpp source tree for SE-mode gem5.
 #
 #   workloads/llama/build.sh <llama.cpp source> <out dir> [-DVAR=VALUE ...]
 #
@@ -10,11 +10,11 @@
 # default to 0 so llama.cpp's own logging does not perturb the measurement.
 # DIO=1 builds the DioLlama SDK instrumented variant: the bench gets -DDIO_INSTRUMENTATION=1 and
 # -I<repo>/sdk/include, llama.cpp gets -DGGML_GEMMINI_DIO=ON -DDIOLLAMA_SDK_INCLUDE=<repo>/sdk/include,
-# and the output is <out dir>/socm-llama-bench-dio (libraries in <out dir>/llama-dio), so the legacy
+# and the output is <out dir>/diollama-bench-dio (libraries in <out dir>/llama-dio), so the legacy
 # binary is untouched.
 # The harness is then compiled with the same C++ compiler and linked
 # statically against the resulting libraries; it needs only llama.h.
-# Run it where the RISC-V toolchain lives (the socm-engine image).
+# Run it where the RISC-V toolchain lives (the diollama-engine image).
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -27,13 +27,13 @@ out=$(cd "$2" && pwd)
 shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 lib_dir=$out/llama
-bench=socm-llama-bench
+bench=diollama-bench
 dio=()
 dio_cxx=()
 if [ "${DIO:-0}" = 1 ]; then
     sdk=$(cd "$here/../../sdk/include" && pwd)
     lib_dir=$out/llama-dio
-    bench=socm-llama-bench-dio
+    bench=diollama-bench-dio
     dio=(-DGGML_GEMMINI_DIO=ON -DDIOLLAMA_SDK_INCLUDE="$sdk")
     dio_cxx=(-DDIO_INSTRUMENTATION=1 -I"$sdk")
 fi
@@ -58,7 +58,7 @@ if grep -qa GOMP_parallel "${libs[@]}"; then
 fi
 "$cxx" -O2 -std=c++17 -static "${omp[@]}" "${dio_cxx[@]}" \
     -I"$src/include" -I"$src/ggml/include" -I"$here" \
-    "$here/socm_llama_bench.cpp" -o "$out/$bench" \
+    "$here/diollama_bench.cpp" -o "$out/$bench" \
     -Wl,--start-group "${libs[@]}" -Wl,--end-group -lpthread -lm
 
 {

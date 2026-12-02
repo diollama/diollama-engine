@@ -20,7 +20,7 @@ prefill every --layers-per layers and each decode step. Then:
    next segment's start. The first starts from the load checkpoint, the last runs to the end.
 4. merge: the segments' records, Gemmini trace, function trace and stats become one run's,
    each segment's cycles and ticks moved to follow the previous segment's end, in --outdir
-   under the names one gem5 run writes (socm_records.tsv via the bench's --records, stats.txt,
+   under the names one gem5 run writes (diollama_records.tsv via the bench's --records, stats.txt,
    trace.json, ftrace.system.switch_cpus[0], simout.txt, simerr.txt).
 
 A bench built with DioLlama instrumentation on (its .diollama record, docs/diollama-sdk.md section 8) is
@@ -47,7 +47,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-REQUEST = "/tmp/socm-llama-request"
+REQUEST = "/tmp/diollama-llama-request"
 TRACE_ARGS = {"--trace": 1, "--function-trace": 0, "--function-trace-scope": 1, "--trace-dma-requests": 0}
 LAYER = re.compile(r"-(\d+)$")
 # What one segment holds of its own: gem5, the KV cache, activations and the pages it writes.
@@ -172,7 +172,7 @@ def load_checkpoint(a, runner, outdir, load_argv, key_parts):
     model = Path(load_argv[2])
     g = Path(a.gem5).stat()
     key.update(json.dumps([str(model), model.stat().st_size, g.st_size, g.st_mtime_ns, key_parts,
-                           "fastforward"]).encode())
+                           "fastforward:DIOLOVL1"]).encode())
     home = Path(a.cache) / key.hexdigest()[:20]
     if (home / "m5.cpt").is_file():
         return home, False
@@ -222,7 +222,7 @@ def run(a, runner, bench_argv):
     (outdir / "seg").mkdir(parents=True, exist_ok=True)
     bench, model = bench_argv[0], option(bench_argv, "-m")
     run_args = without(bench_argv[1:], {"-m": 1, "--records": 1, "--checkpoints": 1, "--request": 1})
-    records = option(bench_argv, "--records", str(outdir / "socm_records.tsv"))
+    records = option(bench_argv, "--records", str(outdir / "diollama_records.tsv"))
     steps = int(option(run_args, "-n", "16"))
     layers = gguf_layers(model)
     dio = instrumented(bench)
@@ -279,7 +279,7 @@ def run(a, runner, bench_argv):
         if atomic is not None:
             said = outdir / "seg" / ("ck.log" if fast else "ck/simout.txt")
             ended = atomic.poll() is not None
-            written = said.read_text(errors="replace").count("SOCM checkpoint") if said.is_file() else 0
+            written = said.read_text(errors="replace").count("DIOLLAMA checkpoint") if said.is_file() else 0
             ready = 1 + written
             if ended and fast and atomic.returncode != 0 and written == 0 and not dio:
                 # The fast-forward met something it does not emulate: take the checkpoints on gem5
@@ -357,7 +357,7 @@ def stat(block, suffix):
 def edges(work):
     """(a, b): the tick a segment switched to the timed CPU and the tick it exited, each None if not said."""
     said = (work / "simout.txt").read_text(errors="replace")
-    switched = re.search(r"SOCM switched to \S+ @ tick (\d+)", said)
+    switched = re.search(r"DIOLLAMA switched to \S+ @ tick (\d+)", said)
     exited = re.search(r"Exiting @ tick (\d+)", said)
     return int(switched.group(1)) if switched else None, int(exited.group(1)) if exited else None
 

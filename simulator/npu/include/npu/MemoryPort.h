@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
     enum class MemoryOp : uint8_t
     {
@@ -107,4 +107,4 @@ namespace socmulator::npu
         std::unordered_map<uint64_t, Pending> _pending;
     };
 
-} // namespace socmulator::npu
+} // namespace diollama::npu

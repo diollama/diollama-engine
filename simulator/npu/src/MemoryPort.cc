@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
   MemoryPort::MemoryPort(std::size_t capacity)
       : _capacity(capacity)
@@ -184,4 +184,4 @@ namespace socmulator::npu
     return _requests.size();
   }
 
-} // namespace socmulator::npu
+} // namespace diollama::npu

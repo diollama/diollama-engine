@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 using Tick = uint64_t;
@@ -33,4 +33,4 @@ struct Clock
     }
 };
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

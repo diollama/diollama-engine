@@ -30,7 +30,7 @@
 
 #include "npu/Trace.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 class ChromeTraceWriter final : public TraceSink
@@ -84,4 +84,4 @@ private:
     std::unordered_map<uint64_t, Tick>                   request_issued_;
 };
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

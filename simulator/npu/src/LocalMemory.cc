@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 /* ---- signed integers of an arbitrary width ------------------------------ */
@@ -176,4 +176,4 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
     }
 }
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

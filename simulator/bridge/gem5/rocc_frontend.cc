@@ -8,7 +8,7 @@
 namespace gem5
 {
 
-namespace npu = socmulator::npu;
+namespace npu = diollama::npu;
 
 RoccFrontend::RoccFrontend(const GemminiRoccParams &p)
     : NpuBridge(p),

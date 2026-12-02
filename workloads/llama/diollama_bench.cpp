@@ -1,10 +1,10 @@
-// SoCmulator measurement harness for llama.cpp. It uses only the public
+// DioLlama measurement harness for llama.cpp. It uses only the public
 // llama.h / ggml API, so llama.cpp itself stays unmodified: -t threads (one per core, default 1),
 // greedy decoding, one ROI stats block per step (step 0 = prompt prefill
 // plus the first sampled token, then one step per generated token) and,
 // with --ops, one record per evaluated ggml graph node (cb_eval).
 //
-//   socm-llama-bench -m model.gguf [-n n_predict] [-p prompt] [--ngl N] [-t threads]
+//   diollama-bench -m model.gguf [-n n_predict] [-p prompt] [--ngl N] [-t threads]
 //                    [-f FILE --n-prompt L [--offset K]]
 //                    [--ops] [--records FILE] [--no-roi]
 //
@@ -12,7 +12,7 @@
 // tokenizer, the first of them replaced by BOS when the model adds one: one
 // chunk as llama-perplexity -c L reads it (K = chunk * L).
 //
-// Records go to FILE (default socm_records.tsv) after the ROI ends, one
+// Records go to FILE (default diollama_records.tsv) after the ROI ends, one
 // tab-separated line each: kind step node cycle instret op backend shape name
 //   M  meta (name = key=value)    S/E  step start/end
 //   N  node finished (cb_eval)    T    sampled token (node = id, name = piece)
@@ -20,16 +20,16 @@
 
 #include "ggml-backend.h"
 #include "llama.h"
-#include "socm_roi.h"
+#include "diollama_roi.h"
 
-// DIO_INSTRUMENTATION=1: the DioLlama SDK (docs/diollama-sdk.md) replaces socm_roi_begin/end and the
-// per-step socm_roi_mark with dio_roi_begin/end and dio_step/dio_mark/dio_metric events. Without it
+// DIO_INSTRUMENTATION=1: the DioLlama SDK (docs/diollama-sdk.md) replaces diollama_roi_begin/end and the
+// per-step diollama_roi_mark with dio_roi_begin/end and dio_step/dio_mark/dio_metric events. Without it
 // this file is the legacy harness.
 #if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
 #include "diollama.h"
-#define SOCM_BENCH_DIO 1
+#define DIOLLAMA_BENCH_DIO 1
 #else
-#define SOCM_BENCH_DIO 0
+#define DIOLLAMA_BENCH_DIO 0
 #endif
 
 #include <cstdint>
@@ -58,7 +58,7 @@ struct Recorder {
     int                 step = 0;
     int                 node = 0;
     bool                roi  = true;
-    // SOCM_ROI_LAYER=L: the ROI (and the runner's switch to the timed CPU) begins after the first node
+    // DIOLLAMA_ROI_LAYER=L: the ROI (and the runner's switch to the timed CPU) begins after the first node
     // of layer L in step 0 instead of before the first decode; -1 keeps the usual ROI.
     int                 roi_layer = -1;
     bool                roi_begun = false;
@@ -75,7 +75,7 @@ struct Recorder {
     bool                ops = false;
 
     Record &add(char kind, int node_id) {
-        records.push_back(Record{kind, step, node_id, socm_cycle(), socm_instret(), "-", "-", "-", "-"});
+        records.push_back(Record{kind, step, node_id, diollama_cycle(), diollama_instret(), "-", "-", "-", "-"});
         return records.back();
     }
 };
@@ -108,16 +108,16 @@ struct Segment {
 };
 
 Segment segment() {
-    const uint64_t p = socm_init_param();
+    const uint64_t p = diollama_init_param();
     return {p != 0, int((p >> 16) & 0xffff) - 1, int(p & 0xffff) - 1};
 }
 
 void begin_roi() {
     if (g_rec.roi && !g_rec.roi_begun) {
-#if SOCM_BENCH_DIO
+#if DIOLLAMA_BENCH_DIO
         dio_roi_begin();
 #else
-        socm_roi_begin();
+        diollama_roi_begin();
 #endif
         g_rec.roi_begun = true;
     }
@@ -130,10 +130,10 @@ void on_layer(int step, int layer) {
     if (!on) {
         for (int at : g_rec.checkpoints) {
             if (at == event) {
-                socm_checkpoint();
+                diollama_checkpoint();
                 // A run restored from here has its segment in init_param and goes on.
                 if (event == g_rec.checkpoints.back() && !segment().on) {
-                    socm_exit();
+                    diollama_exit();
                 }
             }
         }
@@ -147,7 +147,7 @@ void on_layer(int step, int layer) {
     }
     if (event == end) {
         write_records(g_rec.path + ".seg" + std::to_string(start));
-        socm_exit();
+        diollama_exit();
     }
 }
 
@@ -240,7 +240,7 @@ bool read_slice(const llama_vocab *vocab, const std::string &path, int offset, i
 int main(int argc, char **argv) {
     std::string model_path;
     std::string prompt       = "Once upon a time";
-    std::string records_path = "socm_records.tsv";
+    std::string records_path = "diollama_records.tsv";
     std::string prompt_file;
     int         n_file       = 0;
     int         offset       = 0;
@@ -320,7 +320,7 @@ int main(int argc, char **argv) {
     // A loaded model is the same for every run of this program, model and system: the runner
     // checkpoints it here, and each run restored from it reads what it is asked to do now.
     if (!request_path.empty()) {
-        socm_checkpoint();
+        diollama_checkpoint();
         FILE *f = fopen(request_path.c_str(), "r");
         if (f == nullptr) {
             fprintf(stderr, "error: cannot read %s\n", request_path.c_str());
@@ -377,13 +377,13 @@ int main(int argc, char **argv) {
     std::string text;
     llama_batch batch = llama_batch_get_one(prompt_tokens.data(), prompt_tokens.size());
 
-    if (const char *layer = getenv("SOCM_ROI_LAYER")) {
+    if (const char *layer = getenv("DIOLLAMA_ROI_LAYER")) {
         g_rec.roi_layer = atoi(layer);
     }
     g_rec.path     = records_path;
     g_rec.n_prompt = n_prompt;
     g_rec.ops      = ops;
-#if SOCM_BENCH_DIO
+#if DIOLLAMA_BENCH_DIO
     dio_version(DIO_SDK_VERSION);
 #endif
     // A checkpointing run leaves the ROI to the runs restored from its checkpoints.
@@ -395,7 +395,7 @@ int main(int argc, char **argv) {
         g_rec.node       = 0;
         g_rec.layer_seen = -1;
         g_rec.add('S', -1);
-#if SOCM_BENCH_DIO
+#if DIOLLAMA_BENCH_DIO
         dio_step((uint32_t) step);
 #endif
         if (llama_decode(ctx, batch)) {
@@ -403,16 +403,16 @@ int main(int argc, char **argv) {
             return 1;
         }
         llama_token id = llama_sampler_sample(smpl, ctx, -1);
-#if SOCM_BENCH_DIO
+#if DIOLLAMA_BENCH_DIO
         dio_mark("llama.token");
         dio_metric("llama.token_id", (int64_t) id);
 #endif
         char        piece[128];
         const int   n = llama_vocab_is_eog(vocab, id) ? 0 : llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, true);
         g_rec.add('E', -1);
-#if !SOCM_BENCH_DIO
+#if !DIOLLAMA_BENCH_DIO
         if (g_rec.roi) {
-            socm_roi_mark();
+            diollama_roi_mark();
         }
 #endif
         Record &t = g_rec.add('T', id);
@@ -424,10 +424,10 @@ int main(int argc, char **argv) {
         batch = llama_batch_get_one(&id, 1);
     }
     if (g_rec.roi) {
-#if SOCM_BENCH_DIO
+#if DIOLLAMA_BENCH_DIO
         dio_roi_end();
 #else
-        socm_roi_end();
+        diollama_roi_end();
 #endif
     }
 

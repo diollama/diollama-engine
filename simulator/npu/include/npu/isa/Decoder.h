@@ -19,7 +19,7 @@
 #include "npu/isa/Isa.h"
 #include "npu/isa/Operands.h"
 
-namespace socmulator::npu::isa
+namespace diollama::npu::isa
 {
 
 /* Outcome of decode_command(), checked in this order. */
@@ -71,4 +71,4 @@ LoopWsFields     decode_loop_ws(uint64_t rs1, uint64_t rs2) noexcept;
 CounterFields    decode_counter(uint64_t rs1) noexcept;
 bool             decode_flush_skip(uint64_t rs1) noexcept; /* FLUSH rs1[0] */
 
-} /* namespace socmulator::npu::isa */
+} /* namespace diollama::npu::isa */

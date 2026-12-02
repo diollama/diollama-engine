@@ -27,7 +27,7 @@
 
 #include "npu/NpuConfig.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 /* ---- signed integers of an arbitrary width (1..64 bits) --------------- */
@@ -108,4 +108,4 @@ private:
     std::vector<int64_t> acc_;    /* acc_rows_ * dim_ values            */
 };
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

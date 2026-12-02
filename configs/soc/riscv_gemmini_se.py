@@ -23,9 +23,9 @@ which starts on core 0 and whose threads gem5 places on the idle cores as the
 program creates them (as gem5's se.py runs a multithreaded program).
 
 --validate-only builds and instantiates the system (writing config.ini
-and config.json), prints SOCM_VALIDATE_OK and exits without simulating.
+and config.json), prints DIOLLAMA_VALIDATE_OK and exits without simulating.
 
-A guest m5_work_begin (workloads/llama/socm_roi.h) starts the region of
+A guest m5_work_begin (workloads/llama/diollama_roi.h) starts the region of
 interest: gem5 dumps the stats gathered so far (the pre-ROI block) and
 resets them. With --switch-to the cores also switch there from --cpu to
 the detailed model, so a run can fast-forward start-up (e.g. model load)
@@ -43,9 +43,8 @@ from pathlib import Path
 from struct import error as StructError
 
 import m5
-from m5.objects import *
-
 from gemmini_options import add_gemmini_options, gemmini_overrides
+from m5.objects import *
 
 
 def dio_marker(text: str) -> tuple[int, int]:
@@ -339,11 +338,11 @@ if args.checkpoint_raw:
 root = Root(full_system=args.bare_metal, system=system)
 m5.instantiate(args.restore or None)
 if args.validate_only:
-    print("SOCM_VALIDATE_OK")
+    print("DIOLLAMA_VALIDATE_OK")
     sys.exit(0)
 if args.checkpoint_at_start and args.checkpoint_dir:
     m5.checkpoint(f"{args.checkpoint_dir}/cpt.0")
-    print(f"SOCM checkpoint 0 @ tick {m5.curTick()}", flush=True)
+    print(f"DIOLLAMA checkpoint 0 @ tick {m5.curTick()}", flush=True)
     sys.exit(0)
 switched = False
 checkpoints = 0
@@ -362,13 +361,13 @@ while True:
             m5.switchCpus(system, list(zip(system.cpu, switch_cpus)))
             switched = True
             tick = boundary_tick if cause == "dio_switch" else m5.curTick()
-            print(f"SOCM switched to {args.switch_to} @ tick {tick}")
+            print(f"DIOLLAMA switched to {args.switch_to} @ tick {tick}")
         continue
     if cause == "workend":
         continue
     if cause == "checkpoint" and args.checkpoint_dir:
         m5.checkpoint(f"{args.checkpoint_dir}/cpt.{checkpoints}")
-        print(f"SOCM checkpoint {checkpoints} @ tick {m5.curTick()}", flush=True)
+        print(f"DIOLLAMA checkpoint {checkpoints} @ tick {m5.curTick()}", flush=True)
         checkpoints += 1
         if args.exit_after_checkpoint:
             break

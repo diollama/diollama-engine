@@ -1,6 +1,6 @@
 Import('*')
 
-# Built into gem5 when SoCmulator/simulator is passed as EXTRAS.
+# Built into gem5 when DioLlama/simulator is passed as EXTRAS.
 env.Append(CPPPATH=[Dir('include').srcnode()])
 
 for src in ['ChromeTrace.cc', 'Device.cc', 'LocalMemory.cc', 'MemoryPort.cc', 'TogsimTrace.cc',

@@ -8,10 +8,10 @@ gem5 version 26.0.0.0
 gem5 compiled Dec  2 2026 15:37:49
 gem5 started Dec  2 2026 16:03:20
 gem5 executing on f589aae8b978, pid 7243
-command line: gem5/build/RISCV/gem5.fast -re --outdir=/v3/s_on/seg/s4 configs/soc/riscv_gemmini_se.py --cpu atomic --switch-to minor --caches --clock 1GHz --gemmini-dim 32 --gemmini-dataflow ws --num-cores 4 --env OMP_NUM_THREADS=4 --env OMP_WAIT_POLICY=PASSIVE --instrumentation on --restore /v3/s_on/seg/cpt/cpt.3 --dio-switch-at 2 /v3/socm-llama-bench-dio -m /q/stories15M-i8pt.gguf --request /tmp/socm-llama-request
+command line: gem5/build/RISCV/gem5.fast -re --outdir=/v3/s_on/seg/s4 configs/soc/riscv_gemmini_se.py --cpu atomic --switch-to minor --caches --clock 1GHz --gemmini-dim 32 --gemmini-dataflow ws --num-cores 4 --env OMP_NUM_THREADS=4 --env OMP_WAIT_POLICY=PASSIVE --instrumentation on --restore /v3/s_on/seg/cpt/cpt.3 --dio-switch-at 2 /v3/diollama-bench-dio -m /q/stories15M-i8pt.gguf --request /tmp/diollama-llama-request
 
 info: Standard input is not a terminal, disabling listeners.
 switching cpus
-SOCM switched to minor @ tick 5011837611000
+DIOLLAMA switched to minor @ tick 5011837611000
 Once upon a time, there was a little girl named Lily. She loved to play outside in the park with her friends. One day, she saw a big red ball under a tree. She ran to the ball and picked it up. Her friend Tom came over and said, "Can I play with the ball too?" Lily smiled and said yes. They played together all day until the sun went down and it was time to go home. Lily said
 Exiting @ tick 5067613402000 because exiting with last active thread context (code 0)

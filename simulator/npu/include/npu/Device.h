@@ -44,7 +44,7 @@
 #include "npu/Trace.h"
 #include "npu/isa/Command.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 /*
@@ -190,4 +190,4 @@ private:
     TraceSink          *trace_    = nullptr;
 };
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

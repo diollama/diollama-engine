@@ -1,6 +1,6 @@
 # Gemmini timing calibration against RTL
 
-The SoCmulator Gemmini model (`simulator/npu`) is a transaction-level timing
+The DioLlama Gemmini model (`simulator/npu`) is a transaction-level timing
 model. This directory holds the RTL reference it is calibrated against, the
 comparison tool, and the calibration result.
 
@@ -49,7 +49,7 @@ are reported, not gated.
 # RTL reference (host, Verilator): see .omo/rtl for the chipyard copy and env.sh
 python3 -I compare.py --emit-reference <dir of <test>.log>  > rtl-reference.tsv
 
-# gem5 (container socm-gem5-dev), per test:
+# gem5 (container diollama-gem5-dev), per test:
 gem5/build/RISCV/gem5.opt -re --outdir=<dir>/<test> configs/soc/riscv_gemmini_se.py \
     --bare-metal --caches --clock 500MHz --iocache-latency 1 <core flags> <elf>
 python3 -I compare.py rtl-reference.tsv <dir>     # exit 1 if a gated metric is out

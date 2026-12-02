@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SoC breakdown of one SoCmulator gem5 run.
+"""SoC breakdown of one DioLlama gem5 run.
 
     analyze.py <gem5 outdir> [--trace trace.json] [--stats stats.txt] [--json]
                [--block N]
@@ -255,12 +255,14 @@ def markdown(r):
     t, c = r["time"], r["core"]
     pct = lambda us: 100 * us / t["sim_us"] if t["sim_us"] else 0.0
     lines = [
-        "# SoCmulator breakdown",
+        "# DioLlama breakdown",
         "",
-        f"sim {t['sim_us']:.3f} us, core {c['cycles']:.0f} cycles "
-        f"(IPC {c['ipc']:.3f}), {c['gemmini_commands']:.0f} RoCC commands, "
-        f"{c['loops']} LOOP_WS, {c['model_faults']:.0f} model faults; "
-        f"NPU active span {t['npu_active_span_us']:.3f} us",
+        (
+            f"sim {t['sim_us']:.3f} us, core {c['cycles']:.0f} cycles "
+            f"(IPC {c['ipc']:.3f}), {c['gemmini_commands']:.0f} RoCC commands, "
+            f"{c['loops']} LOOP_WS, {c['model_faults']:.0f} model faults; "
+            f"NPU active span {t['npu_active_span_us']:.3f} us"
+        ),
         "",
         "## Time",
         "",
@@ -281,8 +283,8 @@ def markdown(r):
                      f"{u['mean_queue_wait_us']:.3f} |")
 
     lines += ["", "## DMA", "",
-              "| | requests | bytes | GB/s over sim | GB/s while active | "
-              "mean latency ns | p95 latency ns |",
+              ("| | requests | bytes | GB/s over sim | GB/s while active | "
+               "mean latency ns | p95 latency ns |"),
               "|---|---:|---:|---:|---:|---:|---:|"]
     for op, d in r["dma"].items():
         lines.append(f"| {op} | {d['requests']} | {d['bytes']} | "

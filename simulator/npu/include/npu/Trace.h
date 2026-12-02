@@ -20,7 +20,7 @@
 #include "npu/MemoryPort.h"
 #include "npu/Time.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 /* The hardware unit that executes a command (one timeline track each). */
@@ -94,4 +94,4 @@ private:
     std::vector<TraceSink *> sinks_;
 };
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

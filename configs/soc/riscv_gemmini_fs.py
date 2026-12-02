@@ -18,13 +18,13 @@ requires a checkpoint booted with perf_user_access=2. The
 board options (memory, cores) must match the run that saved it. Binaries travel inside the m5
 readfile script (base64), so the disk image is not modified. Around each
 binary the script resets and dumps gem5 stats, so stats.txt holds one
-block per binary, and prints "SOCM <name> exit=<code>" on the console.
+block per binary, and prints "DIOLLAMA <name> exit=<code>" on the console.
 
 --num-cores N boots N cores with private L1/L2. Gemmini's RoCC port is
 wired to core 0 only, so every binary runs pinned to CPU 0 (taskset);
 each core count needs its own boot checkpoint. --validate-only builds
 and instantiates the board (writing config.json), prints
-SOCM_VALIDATE_OK and exits.
+DIOLLAMA_VALIDATE_OK and exits.
 """
 
 import argparse
@@ -46,9 +46,8 @@ from gem5.resources.resource import obtain_resource
 from gem5.simulate.exit_handler import ExitHandler, ExitHypercall
 from gem5.simulate.simulator import Simulator
 from gem5.utils.override import overrides
-from m5.objects import GemminiRocc
-
 from gemmini_options import add_gemmini_options, gemmini_overrides
+from m5.objects import GemminiRocc
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--cpu", choices=["minor", "timing", "o3"],
@@ -75,19 +74,19 @@ def guest_script(binaries):
     lines = [
         "#!/bin/bash",
         m5,
-        'echo "SOCM perf_user_access=$(cat /proc/sys/kernel/perf_user_access)"',
-        'echo "SOCM cpus=$(nproc)"',
+        'echo "DIOLLAMA perf_user_access=$(cat /proc/sys/kernel/perf_user_access)"',
+        'echo "DIOLLAMA cpus=$(nproc)"',
     ]
     for path in binaries:
         payload = base64.b64encode(path.read_bytes()).decode()
         lines += [
-            f"base64 -d > /tmp/{path.name} <<'SOCM_EOF'",
+            f"base64 -d > /tmp/{path.name} <<'DIOLLAMA_EOF'",
             payload,
-            "SOCM_EOF",
+            "DIOLLAMA_EOF",
             f"chmod +x /tmp/{path.name}",
             "$M5 resetstats",
             f"taskset -c 0 /tmp/{path.name}",
-            f'echo "SOCM {path.name} exit=$?"',
+            f'echo "DIOLLAMA {path.name} exit=$?"',
             "$M5 dumpstats",
         ]
     lines.append("$M5 exit")
@@ -150,10 +149,10 @@ class SwitchAfterBoot(ExitHandler, hypercall=ExitHypercall.AFTER_BOOT):
     @overrides(ExitHandler)
     def _process(self, simulator):
         if args.checkpoint_out:
-            print("SOCM boot done: saving checkpoint to", args.checkpoint_out)
+            print("DIOLLAMA boot done: saving checkpoint to", args.checkpoint_out)
             simulator.save_checkpoint(args.checkpoint_out)
             return
-        print("SOCM boot done: switching to", args.cpu)
+        print("DIOLLAMA boot done: switching to", args.cpu)
         processor.switch()
 
     @overrides(ExitHandler)
@@ -164,7 +163,7 @@ class SwitchAfterBoot(ExitHandler, hypercall=ExitHypercall.AFTER_BOOT):
 simulator = Simulator(board=board)
 if args.validate_only:
     simulator._instantiate()
-    print("SOCM_VALIDATE_OK")
+    print("DIOLLAMA_VALIDATE_OK")
     raise SystemExit(0)
 simulator.run()
-print("SOCM simulation ended")
+print("DIOLLAMA simulation ended")

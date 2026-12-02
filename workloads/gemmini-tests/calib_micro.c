@@ -1,4 +1,4 @@
-// Directed timing micro-benchmarks for calibrating the SoCmulator Gemmini
+// Directed timing micro-benchmarks for calibrating the DioLlama Gemmini
 // model against RTL. Each pattern runs twice (the first warms the caches);
 // the second run's cycles, from issue to the end of a fence, are printed as
 // "CALIB <name> <cycles>".

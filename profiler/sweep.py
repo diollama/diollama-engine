@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sweep SoCmulator gem5 runs over config-flag axes and compare them.
+"""Sweep DioLlama gem5 runs over config-flag axes and compare them.
 
     sweep.py --gem5 <gem5.opt> --config <config.py> --root <out root>
              --axis NAME=frag1,frag2,... [--axis ...] [--jobs N] [--dry-run]
@@ -45,7 +45,7 @@ from pathlib import Path
 # analyze.py sits beside this file; python3 -I leaves the script directory
 # off sys.path, so add it explicitly.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import analyze  # noqa: E402
+import analyze
 
 
 def parse_axis(text):
@@ -97,7 +97,7 @@ def run_one(job):
     start = time.monotonic()
     try:
         with open(outdir / "gem5.log", "w") as log:
-            run["exit"] = subprocess.run(run["cmd"], stdout=log,
+            run["exit"] = subprocess.run(run["cmd"], check=False, stdout=log,
                                          stderr=subprocess.STDOUT).returncode
     except OSError as e:
         run["exit"], run["error"] = 127, f"cannot run gem5: {e}"
@@ -121,8 +121,8 @@ def exit_cell(run):
 
 
 def table(runs):
-    lines = ["| point | workload | exit | wall s | sim us | NPU active span us | "
-             "EXECUTE util (NPU span) | DMA read GB/s active | core stall us |",
+    lines = [("| point | workload | exit | wall s | sim us | NPU active span us | "
+              "EXECUTE util (NPU span) | DMA read GB/s active | core stall us |"),
              "|---|---|---|---:|---:|---:|---:|---:|---|"]
     for r in runs:
         m = r.get("metrics")

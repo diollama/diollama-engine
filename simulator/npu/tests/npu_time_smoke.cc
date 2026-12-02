@@ -11,7 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 
-using namespace socmulator::npu;
+using namespace diollama::npu;
 
 [[noreturn]] static void fail(int line, const char *expr)
 {

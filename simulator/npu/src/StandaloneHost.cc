@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 StandaloneHost::StandaloneHost(std::size_t memory_bytes, Tick memory_latency)
@@ -155,4 +155,4 @@ void StandaloneHost::complete_memory(uint64_t request_id)
     device_->memory_port().complete(std::move(response));
 }
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

@@ -12,8 +12,8 @@
 #include <cstdlib>
 #include <iostream>
 
-using namespace socmulator::npu;
-using namespace socmulator::npu::isa;
+using namespace diollama::npu;
+using namespace diollama::npu::isa;
 
 [[noreturn]] static void fail(int line, const char *expr)
 {

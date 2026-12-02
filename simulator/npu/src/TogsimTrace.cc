@@ -1,6 +1,6 @@
 #include "npu/TogsimTrace.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 void TogsimTraceWriter::command(const CommandEvent &e)
@@ -15,4 +15,4 @@ void TogsimTraceWriter::command(const CommandEvent &e)
          << "][INST_ID=" << e.command_id << "] " << e.name << '\n';
 }
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
     enum class Architecture : uint8_t
@@ -129,4 +129,4 @@ namespace socmulator::npu
             return value >= 32 && value <= 37;
         }
     } // namespace isa
-} // namespace socmulator::npu
+} // namespace diollama::npu

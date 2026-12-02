@@ -5,7 +5,7 @@
 
 #include <stdexcept>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 Device::Device(DeviceHost &host, Clock clock, std::size_t memory_capacity)
@@ -111,4 +111,4 @@ void Device::notify_host()
     }
 }
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

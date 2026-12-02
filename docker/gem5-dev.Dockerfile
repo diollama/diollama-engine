@@ -1,8 +1,8 @@
-# gem5-dev: native build environment for SoCmulator's gem5 (RISC-V) and
+# gem5-dev: native build environment for DioLlama's gem5 (RISC-V) and
 # RISC-V Linux test programs.
 #
-#   docker build -f docker/gem5-dev.Dockerfile -t socm-gem5-dev .
-#   docker run --rm -it -v "$PWD":/src -w /src socm-gem5-dev
+#   docker build -f docker/gem5-dev.Dockerfile -t diollama-gem5-dev .
+#   docker run --rm -it -v "$PWD":/src -w /src diollama-gem5-dev
 #
 # gem5 v26 needs C++20 and Python 3.10+; Ubuntu 24.04 provides GCC 13 and
 # Python 3.12. The riscv64-linux-gnu cross compiler builds static SE-mode

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 
 #include "include/gemmini_testutils.h"
-#include "socm_mc.h"
+#include "diollama_mc.h"
 
 #define MAT (2 * DIM)
 #define SUM_TERMS 4000
@@ -21,16 +21,16 @@ static elem_t gold[MAT][MAT];
 
 static volatile uint64_t arrived, finished;
 static volatile int64_t sums[MAX_HARTS];
-volatile uint64_t socm_trap_save[2];
+volatile uint64_t diollama_trap_save[2];
 
-// Records mcause in socm_trap_save[1] and resumes after the faulting
-// 4-byte instruction. t0 is kept in mscratch and t1 in socm_trap_save[0].
-__asm__(".text\n.align 4\n.globl socm_trap\nsocm_trap:\n"
-        "  csrw mscratch, t0\n  la t0, socm_trap_save\n  sd t1, 0(t0)\n"
+// Records mcause in diollama_trap_save[1] and resumes after the faulting
+// 4-byte instruction. t0 is kept in mscratch and t1 in diollama_trap_save[0].
+__asm__(".text\n.align 4\n.globl diollama_trap\ndiollama_trap:\n"
+        "  csrw mscratch, t0\n  la t0, diollama_trap_save\n  sd t1, 0(t0)\n"
         "  csrr t1, mcause\n  sd t1, 8(t0)\n  csrr t1, mepc\n"
         "  addi t1, t1, 4\n  csrw mepc, t1\n  ld t1, 0(t0)\n"
         "  csrr t0, mscratch\n  mret\n");
-void socm_trap(void);
+void diollama_trap(void);
 
 static int64_t private_sum(uint64_t hart)
 {
@@ -40,11 +40,11 @@ static int64_t private_sum(uint64_t hart)
     return s;
 }
 
-void socm_secondary(uint64_t hart)
+void diollama_secondary(uint64_t hart)
 {
     __atomic_fetch_add(&arrived, 1, __ATOMIC_ACQ_REL);
     if (hart == 1) {
-        __asm__ volatile("csrw mtvec, %0" ::"r"(socm_trap));
+        __asm__ volatile("csrw mtvec, %0" ::"r"(diollama_trap));
         gemmini_flush(0);
     }
     if (hart < MAX_HARTS)
@@ -56,7 +56,7 @@ void socm_secondary(uint64_t hart)
 
 int main(void)
 {
-    socm_release_secondaries();
+    diollama_release_secondaries();
 
     for (int i = 0; i < MAT; i++)
         for (int j = 0; j < MAT; j++) {
@@ -86,7 +86,7 @@ int main(void)
             if (C[i][j] != gold[i][j])
                 ok = 0;
     if (!ok)
-        printf("SOCM_MC matmul mismatch\n");
+        printf("DIOLLAMA_MC matmul mismatch\n");
 
     // Every released hart counts itself in before it finishes, so once
     // the counts agree and stay put no hart is still on its way.
@@ -99,16 +99,16 @@ int main(void)
 
     for (uint64_t hart = 1; hart <= seen && hart < MAX_HARTS; hart++)
         if (sums[hart] != private_sum(hart)) {
-            printf("SOCM_MC hart %lu sum mismatch\n", (unsigned long)hart);
+            printf("DIOLLAMA_MC hart %lu sum mismatch\n", (unsigned long)hart);
             ok = 0;
         }
-    const uint64_t cause = socm_trap_save[1];
+    const uint64_t cause = diollama_trap_save[1];
     if (cause != ILLEGAL_INSTRUCTION) {
-        printf("SOCM_MC hart 1 RoCC mcause=%lu, want %d\n",
+        printf("DIOLLAMA_MC hart 1 RoCC mcause=%lu, want %d\n",
                (unsigned long)cause, ILLEGAL_INSTRUCTION);
         ok = 0;
     }
-    printf("SOCM_MC harts=%lu rocc_trap_mcause=%lu %s\n",
+    printf("DIOLLAMA_MC harts=%lu rocc_trap_mcause=%lu %s\n",
            (unsigned long)(seen + 1), (unsigned long)cause,
            ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

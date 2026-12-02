@@ -13,7 +13,7 @@ functionally (Unicorn, RV64GC) with simulator/npu's GemminiDevice for its RoCC c
 same gem5 system restores; --first ends after the first. With --raw the memory is an overlay on
 CHECKPOINT's raw image (the pages that differ, a zero page for each since freed), or with --full
 a whole sparse raw image; gem5 maps either copy-on-write. Otherwise it ends at the bench's m5_exit
-or its exit. SOCM_FF_SYSLOG=FILE writes every syscall and its result.
+or its exit. DIOLLAMA_FF_SYSLOG=FILE writes every syscall and its result.
 
 The state follows gem5 SE so a restored run continues as if gem5 had run up to the checkpoint
 (src/sim/mem_state.cc, process.cc, syscall_emul.hh, base/free_list.hh): VMAs; RISC-V mmap grows up
@@ -238,9 +238,9 @@ class Machine:
         self.out = {1: bytearray(), 2: bytearray()}
         self.tick = int(self.cpt["root.globals"]["curTick"])
         self.syscalls = {}
-        # SOCM_FF_SYSLOG=FILE: every syscall, its first arguments and result, to compare with gem5's
+        # DIOLLAMA_FF_SYSLOG=FILE: every syscall, its first arguments and result, to compare with gem5's
         # SyscallBase debug output.
-        self.syslog = [] if os.environ.get("SOCM_FF_SYSLOG") else None
+        self.syslog = [] if os.environ.get("DIOLLAMA_FF_SYSLOG") else None
         print(f"loaded in {time.monotonic() - t:.1f}s: {len(self.ptable)} pages, {len(self.vmas)} vmas, "
               f"threads {[(t['cpu'], t['status']) for t in self.threads]}", flush=True)
 
@@ -846,7 +846,7 @@ class Machine:
             zero = bytes(PAGE)
             mapped = set(self.ptable.values())
             with open(f"{out_dir}/{name}", "wb") as f:
-                f.write(b"SOCMOVL1" + struct.pack("<Q", len(base_path.encode())) + base_path.encode())
+                f.write(b"DIOLOVL1" + struct.pack("<Q", len(base_path.encode())) + base_path.encode())
                 for pa in sorted(mapped):
                     if view[pa:pa + PAGE] != base[pa:pa + PAGE]:
                         f.write(struct.pack("<Q", pa))
@@ -1060,27 +1060,27 @@ def main(argv):
         t = time.monotonic()
         n = m.checkpoints - 1
         m.export(a.cpt, f"{a.out}/cpt.{n}", tick_advance=10**12 * (n + 1), raw=a.raw, full=a.full)
-        print(f"SOCM checkpoint {n} written in {time.monotonic() - t:.1f}s (ran {stop['s']}s)", flush=True)
+        print(f"DIOLLAMA checkpoint {n} written in {time.monotonic() - t:.1f}s (ran {stop['s']}s)", flush=True)
         if m.hit is not None:
             written.append(f"{marker_name(m.hit)}=cpt.{n}")
             m.hit = None
         if a.first:
             break
     if m.syslog is not None:
-        Path(os.environ["SOCM_FF_SYSLOG"]).write_text("".join(m.syslog))
+        Path(os.environ["DIOLLAMA_FF_SYSLOG"]).write_text("".join(m.syslog))
     ok = stop.get("why") in ("m5 op 0x21", "exit_group 0", "all threads exited") or (a.first and m.checkpoints > 0)
     faults = m.lib.ffg_faults(m.gemmini)
     if a.fault_log:
         Path(a.fault_log).write_text(json.dumps(m.fault_log(), indent=1) + "\n")
-    print(f"SOCM fastforward {'done' if ok and not faults else 'failed'}: {stop.get('why')}; "
+    print(f"DIOLLAMA fastforward {'done' if ok and not faults else 'failed'}: {stop.get('why')}; "
           f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {sum(m.events.values())} events, {faults} Gemmini faults "
           f"{m.lib.ffg_last_fault(m.gemmini).decode()}", flush=True)
     if not ok:
         sys.stderr.write(m.out[2][-2000:].decode(errors="replace"))
     if a.checkpoint_at:
-        print(f"SOCM checkpoint-at wrote {', '.join(written) or 'nothing'}", flush=True)
+        print(f"DIOLLAMA checkpoint-at wrote {', '.join(written) or 'nothing'}", flush=True)
         if m.pending and not (a.first and m.checkpoints > 0):
-            sys.stderr.write(f"SOCM checkpoint-at: never reached: {','.join(map(marker_name, m.pending))}\n")
+            sys.stderr.write(f"DIOLLAMA checkpoint-at: never reached: {','.join(map(marker_name, m.pending))}\n")
             return 1
     return 0 if ok and not faults else 1
 

@@ -13,7 +13,7 @@
 namespace gem5
 {
 
-namespace npu = socmulator::npu;
+namespace npu = diollama::npu;
 
 namespace
 {

@@ -11,7 +11,7 @@
 
 #include <algorithm>
 
-namespace socmulator::npu::gemmini
+namespace diollama::npu::gemmini
 {
 
 void GemminiDevice::expand_loop_conv(const Queued &q)
@@ -242,4 +242,4 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     loops_[q.command.command_id] = {q, generated_.size() - before};
 }
 
-} /* namespace socmulator::npu::gemmini */
+} /* namespace diollama::npu::gemmini */

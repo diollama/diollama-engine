@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <vector>
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 namespace
@@ -213,4 +213,4 @@ void ChromeTraceWriter::memory_request(const MemoryEvent &e)
     emit(line);
 }
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

@@ -1,6 +1,6 @@
 /*
  * TogsimTrace.h - TraceSink writing TOGSim's instruction trace lines, so
- * SoCmulator runs can be compared with TOGSim runs by the same scripts.
+ * DioLlama runs can be compared with TOGSim runs by the same scripts.
  *
  * Format (TOGSim CoreTraceLog.cc, tags from TraceLogTags.h):
  *
@@ -18,7 +18,7 @@
 
 #include "npu/Trace.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 class TogsimTraceWriter final : public TraceSink
@@ -38,4 +38,4 @@ private:
     uint32_t      core_;
 };
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace socmulator::npu {
+namespace diollama::npu {
     struct RawCommand {
         uint64_t command_id = 0;
         uint32_t hart_id = 0;

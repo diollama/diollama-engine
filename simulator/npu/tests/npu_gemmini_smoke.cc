@@ -21,8 +21,8 @@
 #include <string>
 #include <vector>
 
-using namespace socmulator::npu;
-using namespace socmulator::npu::gemmini;
+using namespace diollama::npu;
+using namespace diollama::npu::gemmini;
 
 [[noreturn]] static void fail(int line, const char *expr)
 {

@@ -15,7 +15,7 @@
 
 #include "npu/NpuConfig.h"
 
-namespace socmulator::npu::isa
+namespace diollama::npu::isa
 {
 
 /*
@@ -186,4 +186,4 @@ struct CounterFields
     bool    external       = false; /* rs1[31]    external event source    */
 };
 
-} /* namespace socmulator::npu::isa */
+} /* namespace diollama::npu::isa */

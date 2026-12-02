@@ -51,7 +51,7 @@
 #include "npu/NpuConfig.h"
 #include "npu/isa/Decoder.h"
 
-namespace socmulator::npu::gemmini
+namespace diollama::npu::gemmini
 {
 
 /*
@@ -459,4 +459,4 @@ private:
     Tick     last_entry_ = 0;
 };
 
-} /* namespace socmulator::npu::gemmini */
+} /* namespace diollama::npu::gemmini */

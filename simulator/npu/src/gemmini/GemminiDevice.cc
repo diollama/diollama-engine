@@ -19,7 +19,7 @@
 #include <iterator>
 #include <stdexcept>
 
-namespace socmulator::npu::gemmini
+namespace diollama::npu::gemmini
 {
 
 using isa::ConfigKind;
@@ -2232,4 +2232,4 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
     }
 }
 
-} /* namespace socmulator::npu::gemmini */
+} /* namespace diollama::npu::gemmini */

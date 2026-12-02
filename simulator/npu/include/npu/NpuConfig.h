@@ -6,7 +6,7 @@
 
 #include "npu/isa/Isa.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
     // Gemmini Configs.scala `dataflow`. Both keeps a dataflow register that
     // CONFIG_EX sets; a fixed dataflow ignores the CONFIG_EX bit
@@ -187,4 +187,4 @@ namespace socmulator::npu
         }
     };
 
-} // namespace socmulator::npu
+} // namespace diollama::npu

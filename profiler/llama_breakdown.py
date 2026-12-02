@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end breakdown of one socm-llama-bench run on SoCmulator.
+"""End-to-end breakdown of one diollama-bench run on DioLlama.
 
-    llama_breakdown.py <gem5 outdir> [--records socm_records.tsv]
+    llama_breakdown.py <gem5 outdir> [--records diollama_records.tsv]
                        [--trace trace.json] [--stats stats.txt]
                        [--json] [--perfetto OUT.json]
 
-Inputs are the records file written by workloads/llama/socm_llama_bench
+Inputs are the records file written by workloads/llama/diollama_bench
 (one S/E pair per step, one N per ggml graph node with --ops, one T per
 sampled token, each stamped with rdcycle/rdinstret) and gem5's stats.txt,
 where the ROI start dumps one pre-ROI block and every step dumps one
@@ -273,7 +273,7 @@ def markdown(r):
     prefill = [s for s in steps if s["phase"] == "prefill"]
     decode = [s for s in steps if s["phase"] == "decode"]
     if not any(s["nodes"][:-1] for s in steps):
-        lines += ["", "No node records: run socm-llama-bench with --ops for the per-op breakdown."]
+        lines += ["", "No node records: run diollama-bench with --ops for the per-op breakdown."]
         return "\n".join(lines) + "\n"
     for label, group in (("prefill", prefill), ("decode (mean per token)", decode)):
         if not group:
@@ -442,7 +442,7 @@ def timeline(r, stats_path, trace_path, ftrace_path=None):
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("outdir", type=Path)
-    p.add_argument("--records", default="socm_records.tsv")
+    p.add_argument("--records", default="diollama_records.tsv")
     p.add_argument("--trace", default="")
     p.add_argument("--stats", default="stats.txt")
     p.add_argument("--json", action="store_true", help="print JSON instead of Markdown")

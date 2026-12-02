@@ -27,7 +27,7 @@
 
 #include "npu/Device.h"
 
-namespace socmulator::npu
+namespace diollama::npu
 {
 
 class StandaloneHost final : public DeviceHost
@@ -98,4 +98,4 @@ private:
     std::priority_queue<Event, std::vector<Event>, std::greater<Event>> events_;
 };
 
-} /* namespace socmulator::npu */
+} /* namespace diollama::npu */

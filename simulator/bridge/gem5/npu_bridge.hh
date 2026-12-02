@@ -25,7 +25,7 @@
 namespace gem5
 {
 
-class NpuBridge : public ClockedObject, public socmulator::npu::DeviceHost
+class NpuBridge : public ClockedObject, public diollama::npu::DeviceHost
 {
   public:
     PARAMS(NpuBridge);
@@ -35,7 +35,7 @@ class NpuBridge : public ClockedObject, public socmulator::npu::DeviceHost
     void init() override;
 
   protected:
-    socmulator::npu::Accept submit(const socmulator::npu::RawCommand &command,
+    diollama::npu::Accept submit(const diollama::npu::RawCommand &command,
                                    const AddressSpacePtr &space);
     bool deviceBusy() const { return !device.quiescent(); }
     virtual void onDeviceProgress() = 0;
@@ -57,12 +57,12 @@ class NpuBridge : public ClockedObject, public socmulator::npu::DeviceHost
     } stats;
 
   private:
-    void schedule_wakeup(socmulator::npu::Tick when) override;
-    void memory_requests_pending(socmulator::npu::Tick now) override;
-    void model_fault(socmulator::npu::Tick now, uint64_t command_id,
+    void schedule_wakeup(diollama::npu::Tick when) override;
+    void memory_requests_pending(diollama::npu::Tick now) override;
+    void model_fault(diollama::npu::Tick now, uint64_t command_id,
                      const char *reason) override;
-    void startTransfer(socmulator::npu::IssuedMemoryRequest issued);
-    void finishTransfer(uint64_t id, socmulator::npu::MemoryOp op,
+    void startTransfer(diollama::npu::IssuedMemoryRequest issued);
+    void finishTransfer(uint64_t id, diollama::npu::MemoryOp op,
                         std::shared_ptr<std::vector<uint8_t>> data, bool ok);
 
     // As before, DMA uses the last address space submitted by this issuer.
@@ -83,14 +83,14 @@ class NpuBridge : public ClockedObject, public socmulator::npu::DeviceHost
             : DmaPort(&owner, sys), bridge(owner) {}
     } putPort;
     const unsigned dmaMinResponseCycles;
-    socmulator::npu::gemmini::GemminiDevice device;
+    diollama::npu::gemmini::GemminiDevice device;
     bool stopOnFault;
 
     std::ofstream traceFile;
     std::ofstream togsimFile;
-    std::unique_ptr<socmulator::npu::ChromeTraceWriter> tracer;
-    std::unique_ptr<socmulator::npu::TogsimTraceWriter> togsimTracer;
-    socmulator::npu::TraceFanout traceSinks;
+    std::unique_ptr<diollama::npu::ChromeTraceWriter> tracer;
+    std::unique_ptr<diollama::npu::TogsimTraceWriter> togsimTracer;
+    diollama::npu::TraceFanout traceSinks;
 
     std::set<Tick> wakeTicks;
     EventFunctionWrapper wakeEvent;

@@ -101,20 +101,20 @@ CFLAGS := $(filter-out -static,$(CFLAGS)) -mabi=lp64d -mcmodel=medany \
           -DBAREMETAL --specs=picolibc.specs --oslib=semihost --crt0=semihost \
           -Wl,--defsym=__flash=0x80000000 -Wl,--defsym=__flash_size=0x1000000 \
           -Wl,--defsym=__ram=0x81000000 -Wl,--defsym=__ram_size=0x4000000 \
-          -Wl,--defsym=__stack_size=0x10000 -Wl,-e,_socm_entry
-# Every hart starts at the ELF entry; socm_start.S parks harts 1..N-1
-# (or runs a test's socm_secondary) above __ram + __ram_size.
-RUNTIME := socm_start.S
+          -Wl,--defsym=__stack_size=0x10000 -Wl,-e,_diollama_entry
+# Every hart starts at the ELF entry; diollama_start.S parks harts 1..N-1
+# (or runs a test's diollama_secondary) above __ram + __ram_size.
+RUNTIME := diollama_start.S
 else
 CC := riscv64-linux-gnu-gcc
 endif
 
 # Directed tests kept in this directory. multicore needs --num-cores >= 2;
-# socm_idle is the SE --secondary-binary for cores 1..N-1.
+# diollama_idle is the SE --secondary-binary for cores 1..N-1.
 ifeq ($(BAREMETAL),1)
 LOCAL_TESTS ?= rocc_backpressure multicore
 else
-LOCAL_TESTS ?= rocc_backpressure socm_idle
+LOCAL_TESTS ?= rocc_backpressure diollama_idle
 endif
 
 all: $(TESTS:%=$(OUT)/%) $(LOCAL_TESTS:%=$(OUT)/%)
