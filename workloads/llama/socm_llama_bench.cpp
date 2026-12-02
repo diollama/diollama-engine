@@ -22,6 +22,16 @@
 #include "llama.h"
 #include "socm_roi.h"
 
+// DIO_INSTRUMENTATION=1: the DioLlama SDK (docs/diollama-sdk.md) replaces socm_roi_begin/end and the
+// per-step socm_roi_mark with dio_roi_begin/end and dio_step/dio_mark/dio_metric events. Without it
+// this file is the legacy harness.
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+#include "diollama.h"
+#define SOCM_BENCH_DIO 1
+#else
+#define SOCM_BENCH_DIO 0
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -104,7 +114,11 @@ Segment segment() {
 
 void begin_roi() {
     if (g_rec.roi && !g_rec.roi_begun) {
+#if SOCM_BENCH_DIO
+        dio_roi_begin();
+#else
         socm_roi_begin();
+#endif
         g_rec.roi_begun = true;
     }
 }
@@ -369,6 +383,9 @@ int main(int argc, char **argv) {
     g_rec.path     = records_path;
     g_rec.n_prompt = n_prompt;
     g_rec.ops      = ops;
+#if SOCM_BENCH_DIO
+    dio_version(DIO_SDK_VERSION);
+#endif
     // A checkpointing run leaves the ROI to the runs restored from its checkpoints.
     if (g_rec.roi_layer < 0 && (g_rec.checkpoints.empty() || segment().on)) {
         begin_roi();
@@ -378,17 +395,26 @@ int main(int argc, char **argv) {
         g_rec.node       = 0;
         g_rec.layer_seen = -1;
         g_rec.add('S', -1);
+#if SOCM_BENCH_DIO
+        dio_step((uint32_t) step);
+#endif
         if (llama_decode(ctx, batch)) {
             fprintf(stderr, "error: llama_decode failed at step %d\n", step);
             return 1;
         }
         llama_token id = llama_sampler_sample(smpl, ctx, -1);
+#if SOCM_BENCH_DIO
+        dio_mark("llama.token");
+        dio_metric("llama.token_id", (int64_t) id);
+#endif
         char        piece[128];
         const int   n = llama_vocab_is_eog(vocab, id) ? 0 : llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, true);
         g_rec.add('E', -1);
+#if !SOCM_BENCH_DIO
         if (g_rec.roi) {
             socm_roi_mark();
         }
+#endif
         Record &t = g_rec.add('T', id);
         snprintf(t.name, sizeof(t.name), "%.*s", n < 0 ? 0 : n, piece);
         if (n <= 0) {
@@ -398,7 +424,11 @@ int main(int argc, char **argv) {
         batch = llama_batch_get_one(&id, 1);
     }
     if (g_rec.roi) {
+#if SOCM_BENCH_DIO
+        dio_roi_end();
+#else
         socm_roi_end();
+#endif
     }
 
     printf("%s%s\n", prompt.c_str(), text.c_str());
