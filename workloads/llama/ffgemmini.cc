@@ -3,6 +3,7 @@
 // by the caller (an absent page is a DMA fault; this shim allocates nothing, while gem5's NpuBridge
 // can allocate through fixupFault, see docs/diollama-sdk.md 7.4), data moves in the caller's physical
 // memory. Every model fault is kept with its command id and hart (ffg_fault_at).
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -25,6 +26,10 @@ class Host final : public npu::DeviceHost
   public:
     Host(uint8_t *phys, uint64_t phys_size, ffg_translate tr, npu::Tick period)
         : phys_(phys), size_(phys_size), tr_(tr), period_(period) {}
+
+    // Python adds mappings lazily; only cache successful lookups. Unmap can
+    // change an existing mapping and clears the cache before the guest resumes.
+    void invalidate_translations() { translations_.fill({}); }
 
     npu::Device *device = nullptr;
     bool blocked = false;
@@ -89,15 +94,30 @@ class Host final : public npu::DeviceHost
     };
     void push(npu::Tick when, Kind kind, uint64_t id = 0) { events_.push({when, order_++, kind, id}); }
 
-    bool span(uint64_t vaddr, uint32_t size, bool write, std::vector<std::pair<uint64_t, uint32_t>> &out)
+    int64_t translate(uint64_t page, bool write)
     {
+        const uint64_t vpn = page >> 12;
+        auto &entry = translations_[((vpn ^ (vpn >> 11)) * 2 + write) % translations_.size()];
+        if (entry.pa >= 0 && entry.page == page)
+            return entry.pa;
+        const int64_t pa = tr_(page, write);
+        if (pa >= 0 && size_ >= 4096 && uint64_t(pa) <= size_ - 4096)
+            entry = {page, pa};
+        else
+            return -1;
+        return pa;
+    }
+
+    bool span(uint64_t vaddr, uint32_t size, bool write)
+    {
+        pieces_.clear();
         for (uint32_t off = 0; off < size;) {
             const uint64_t va = vaddr + off;
             const uint32_t n = std::min<uint64_t>(size - off, 4096 - va % 4096);
-            const int64_t pa = tr_(va & ~uint64_t(4095), write) ;
-            if (pa < 0 || uint64_t(pa) + 4096 > size_)
+            const int64_t pa = translate(va & ~uint64_t(4095), write);
+            if (pa < 0)
                 return false;
-            out.push_back({uint64_t(pa) + va % 4096, n});
+            pieces_.push_back({uint64_t(pa) + va % 4096, n});
             off += n;
         }
         return true;
@@ -110,21 +130,20 @@ class Host final : public npu::DeviceHost
             ++it;
         const npu::MemoryRequest &req = it->request;
         npu::MemoryResponse resp{id, npu::MemoryStatus::Ok, {}};
-        std::vector<std::pair<uint64_t, uint32_t>> pieces;
         const bool write = req.op == npu::MemoryOp::Write;
-        if (!span(req.address, req.size, write, pieces)) {
+        if (!span(req.address, req.size, write)) {
             ++dma_faults;
             resp.status = npu::MemoryStatus::Error;
         } else if (!write) {
             resp.data.resize(req.size);
             uint32_t at = 0;
-            for (auto &[pa, n] : pieces) {
+            for (auto &[pa, n] : pieces_) {
                 std::memcpy(resp.data.data() + at, phys_ + pa, n);
                 at += n;
             }
         } else {
             uint32_t at = 0;
-            for (auto &[pa, n] : pieces) {
+            for (auto &[pa, n] : pieces_) {
                 std::memcpy(phys_ + pa, req.data.data() + at, n);
                 at += n;
             }
@@ -136,6 +155,13 @@ class Host final : public npu::DeviceHost
     uint8_t *phys_;
     uint64_t size_;
     ffg_translate tr_;
+    struct Translation
+    {
+        uint64_t page = 0;
+        int64_t pa = -1;
+    };
+    std::array<Translation, 4096> translations_{};
+    std::vector<std::pair<uint64_t, uint32_t>> pieces_;
     npu::Tick period_;
     uint64_t order_ = 0;
     std::deque<npu::IssuedMemoryRequest> inflight_;
@@ -232,6 +258,7 @@ int ffg_issue(void *h, uint32_t inst, uint64_t rs1, uint64_t rs2, uint32_t hart,
 
 uint64_t ffg_faults(void *h) { return static_cast<Shim *>(h)->host.faults.size(); }
 uint64_t ffg_dma_faults(void *h) { return static_cast<Shim *>(h)->host.dma_faults; }
+void ffg_invalidate_translations(void *h) { static_cast<Shim *>(h)->host.invalidate_translations(); }
 const char *ffg_last_fault(void *h)
 {
     const auto &f = static_cast<Shim *>(h)->host.faults;

@@ -269,6 +269,8 @@ class Machine:
                                    ctypes.c_char_p, ctypes.c_int]
         lib.ffg_issue.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32,
                                   ctypes.POINTER(ctypes.c_uint64)]
+        lib.ffg_invalidate_translations.argtypes = [ctypes.c_void_p]
+        lib.ffg_invalidate_translations.restype = None
         lib.ffg_faults.argtypes = lib.ffg_dma_faults.argtypes = lib.ffg_last_fault.argtypes = [ctypes.c_void_p]
         lib.ffg_faults.restype = lib.ffg_dma_faults.restype = ctypes.c_uint64
         lib.ffg_last_fault.restype = ctypes.c_char_p
@@ -375,6 +377,7 @@ class Machine:
         for va in range(start, end, PAGE):
             if va in self.ptable:
                 self.free_page(self.ptable.pop(va))
+        self.lib.ffg_invalidate_translations(self.gemmini)
         self.uc._Uc__ctl_w(UC_CTL_TLB_FLUSH)
 
     def page(self, va):
