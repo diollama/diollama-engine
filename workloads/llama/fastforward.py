@@ -523,8 +523,9 @@ class Machine:
             if n == 63:
                 e["off"] += len(data)
             return len(data)
-        if n == 64:  # write
-            data = self.vread(a[1], a[2])
+        if n in (64, 66):  # write, writev (a[2] iovecs of 64-bit base and length at a[1]); gem5 has no readv
+            iov = [struct.unpack("<QQ", self.vread(a[1] + 16 * i, 16)) for i in range(a[2])] if n == 66 else []
+            data = b"".join(self.vread(base, size) for base, size in iov) if n == 66 else self.vread(a[1], a[2])
             if a[0] in self.out:
                 self.out[a[0]] += data
                 return len(data)
