@@ -386,18 +386,26 @@ def merge(outdir, ran, starts, ends, seg_records, records):
                         if (m := line.match(text.rstrip("\n"))) and lo <= int(m.group(1)) <= hi:
                             out.write(f"\n{int(m.group(1)) + int(shift)}: {m.group(2)}")
 
-    by_step, faults = {}, 0.0
+    by_step, faults, shards = {}, 0.0, []
     for k in ran:
         blocks = stats_blocks(seg / f"s{k}" / "stats.txt")
         faults += sum(stat(b, "gemmini.modelFaults") for b in blocks)
         said = (seg / f"s{k}" / "simout.txt").read_text(errors="replace")
         switched = re.search(r"SOCM switched to \S+ @ tick (\d+)", said)
         at = int(switched.group(1)) if switched else 0
+        exited = re.search(r"Exiting @ tick (\d+)", said)
+        if switched and exited and (seg / f"s{k}" / "diollama-events.tsv").is_file():
+            shards.append((seg / f"s{k}" / "diollama-events.tsv", at, int(exited.group(1))))
         step = 0 if starts[k] < 0 else starts[k] // 256
         # The blocks the timed CPU ran: the warm-up layer may close an earlier step's block first.
         for b in (b for b in blocks if stat(b, "finalTick") > at):
             by_step[step] = by_step.get(step, 0.0) + stat(b, "gemmini.commands")
             step += 1
+    if shards and len(shards) == len(ran):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "profiler"))
+        import dio_events
+
+        dio_events.write(outdir / "diollama-events.tsv", dio_events.merge(shards))
     for name in ("load", "ck"):
         if (seg / name / "stats.txt").is_file():
             faults += sum(stat(b, "gemmini.modelFaults") for b in stats_blocks(seg / name / "stats.txt"))
