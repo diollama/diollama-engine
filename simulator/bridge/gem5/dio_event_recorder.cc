@@ -66,6 +66,7 @@ constexpr std::array<std::string_view, 9> FixedNames = {
     "dio.version", "dio.roi", "dio.roi", "", "", "dio.step", "dio.layer",
     "", ""
 };
+constexpr int StepMarker = -2;
 
 std::optional<std::string_view>
 readName(ThreadContext *tc, Addr va, std::array<char, 64> &buf)
@@ -99,7 +100,9 @@ readName(ThreadContext *tc, Addr va, std::array<char, 64> &buf)
 
 DioEventRecorder::DioEventRecorder(const Params &p)
     : SimObject(p), system(p.system), wiredHart(p.wired_hart),
-      sdkVersion(p.sdk_version), stats(this)
+      sdkVersion(p.sdk_version), switchStep(p.switch_step),
+      switchLayer(p.switch_layer), exitStep(p.exit_step),
+      exitLayer(p.exit_layer), currentStep(p.initial_step), stats(this)
 {
 }
 
@@ -229,6 +232,21 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
     if (tag == Step)
         snapshotCounters(tick);
     ++stats.events;
+
+    if (hart != 0 || (tag != Step && tag != Layer))
+        return;
+    if (tag == Step)
+        currentStep = value;
+    const int64_t layer = tag == Step ? StepMarker : value;
+    // If both controls name this marker, stopping takes precedence.
+    if (exitStep >= 0 && currentStep == exitStep && layer == exitLayer) {
+        flush();
+        exitSimLoop("dio_exit");
+    } else if (switchStep >= 0 && currentStep == switchStep &&
+               layer == switchLayer) {
+        flush();
+        exitSimLoop("dio_switch");
+    }
 }
 
 } // namespace gem5

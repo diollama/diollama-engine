@@ -23,6 +23,14 @@ prefill every --layers-per layers and each decode step. Then:
    under the names one gem5 run writes (socm_records.tsv via the bench's --records, stats.txt,
    trace.json, ftrace.system.switch_cpus[0], simout.txt, simerr.txt).
 
+A bench built with DioLlama instrumentation on (its .diollama record, docs/diollama-sdk.md section 8) is
+cut at the same places by its coordinator's markers instead: "S" (step S) or "S.L" (layer L of step S).
+The request has no --checkpoints, fastforward.py checkpoints at the warm-up markers (--checkpoint-at),
+each segment runs with --instrumentation on --dio-switch-at <its cut> --dio-exit-at <the next>, and the
+merge moves each segment's ticks from its switch to its exit to follow the previous one's: the segments'
+diollama-events.tsv become one, and the bench's own records (if --records is given) are the last
+segment's.
+
 progress.json in --outdir says how far it is. The exit code is the first failed gem5's, else 0.
 """
 
@@ -38,6 +46,7 @@ import sys
 import time
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2]
 REQUEST = "/tmp/socm-llama-request"
 TRACE_ARGS = {"--trace": 1, "--function-trace": 0, "--function-trace-scope": 1, "--trace-dma-requests": 0}
 LAYER = re.compile(r"-(\d+)$")
@@ -118,6 +127,28 @@ def plan(layers, steps, per):
     return starts, [before(e) for e in starts[1:]]
 
 
+def marker(event, layer=False):
+    """The marker tuple of an event: "S" for a step's start, "S.L" for a layer (always, with `layer`)."""
+    step, at = divmod(event, 256)
+    return f"{step}.{at}" if at or layer or not step else f"{step}"
+
+
+def dio_plan(layers, steps, per):
+    """plan() as marker tuples: the starts (events), each segment's cut (None for the first, which starts
+    at the ROI begin) and the warm-up marker one layer before each later cut."""
+    starts, checkpoints = plan(layers, steps, per)
+    return starts, [None, *(marker(e) for e in starts[1:])], [marker(e, layer=True) for e in checkpoints]
+
+
+def instrumented(bench):
+    """Whether the bench's .diollama record says it was built with instrumentation on."""
+    sys.path.insert(0, str(ROOT / "sdk" / "tools"))
+    import dio_preflight
+
+    info = dio_preflight.read_build_info(bench)
+    return bool(info and info["instrumentation"])
+
+
 class Progress:
     def __init__(self, outdir, segments):
         self.path, self.state = outdir / "progress.json", {"phase": "load", "segments": segments, "done": 0,
@@ -194,12 +225,20 @@ def run(a, runner, bench_argv):
     records = option(bench_argv, "--records", str(outdir / "socm_records.tsv"))
     steps = int(option(run_args, "-n", "16"))
     layers = gguf_layers(model)
-    starts, checkpoints = plan(layers, steps, a.layers_per)
+    dio = instrumented(bench)
+    if dio:
+        # The runner's preflight refuses an instrumented bench without it, the load included.
+        runner = [*without(runner, {"--instrumentation": 1}), "--instrumentation", "on"]
+        starts, cuts, checkpoints = dio_plan(layers, steps, a.layers_per)
+        seg_records = None
+        request = [*run_args, *(["--records", records] if "--records" in bench_argv else [])]
+    else:
+        starts, checkpoints = plan(layers, steps, a.layers_per)
+        seg_records = outdir / "seg" / "rec.tsv"
+        request = [*run_args, "--records", str(seg_records)]
+        if checkpoints:
+            request += ["--checkpoints", ",".join(map(str, checkpoints))]
     ends = [*starts[1:], -1]
-    seg_records = outdir / "seg" / "rec.tsv"
-    request = [*run_args, "--records", str(seg_records)]
-    if checkpoints:
-        request += ["--checkpoints", ",".join(map(str, checkpoints))]
     Path(REQUEST).write_bytes(b"".join(arg.encode() + b"\0" for arg in request))
     quiet = without(runner, TRACE_ARGS)
     load_argv = [bench, "-m", model, "--request", REQUEST]
@@ -212,10 +251,15 @@ def run(a, runner, bench_argv):
 
     def segment(k):
         restore = home if k == 0 else outdir / "seg" / "cpt" / f"cpt.{k - 1}"
-        param = 1 << 32 | (starts[k] + 1) << 16 | (ends[k] + 1)
+        if dio:
+            # The first segment switches at the ROI begin (workbegin), the last runs to the end.
+            cut = [*(["--dio-switch-at", cuts[k]] if k else []),
+                   *(["--dio-exit-at", cuts[k + 1]] if k + 1 < len(cuts) else [])]
+        else:
+            cut = ["--init-param", str(1 << 32 | (starts[k] + 1) << 16 | (ends[k] + 1))]
         work = outdir / "seg" / f"s{k}"
         return gem5([a.gem5, "-re", f"--outdir={work}", a.runner, *runner, "--restore", str(restore),
-                     "--init-param", str(param), *load_argv], outdir / "seg" / f"s{k}.log")
+                     *cut, *load_argv], outdir / "seg" / f"s{k}.log")
 
     def gem5_pass():
         return gem5([a.gem5, "-re", f"--outdir={outdir / 'seg' / 'ck'}", a.runner, *quiet, "--restore", str(home),
@@ -226,7 +270,8 @@ def run(a, runner, bench_argv):
     if checkpoints:
         config = gem5_config(a, quiet, outdir, home, load_argv)
         atomic = gem5([sys.executable, str(Path(__file__).with_name("fastforward.py")), str(home), "--exe", bench,
-                       "--config", str(config), "--out", str(outdir / "seg" / "cpt"), "--raw"],
+                       "--config", str(config), "--out", str(outdir / "seg" / "cpt"), "--raw",
+                       *(["--checkpoint-at", ",".join(checkpoints)] if dio else [])],
                       outdir / "seg" / "ck.log")
         fast = True
     ready, running, codes, atomic_code = 1, {}, {}, 0
@@ -236,8 +281,9 @@ def run(a, runner, bench_argv):
             ended = atomic.poll() is not None
             written = said.read_text(errors="replace").count("SOCM checkpoint") if said.is_file() else 0
             ready = 1 + written
-            if ended and fast and atomic.returncode != 0 and written == 0:
-                # The fast-forward met something it does not emulate: take the checkpoints on gem5.
+            if ended and fast and atomic.returncode != 0 and written == 0 and not dio:
+                # The fast-forward met something it does not emulate: take the checkpoints on gem5
+                # (at the bench's --checkpoints, which an instrumented run does not have).
                 shutil.copyfile(said, outdir / "seg" / "fastforward.log")
                 atomic, fast = gem5_pass(), False
                 progress.set(fastforward="failed, gem5 atomic pass instead")
@@ -264,7 +310,7 @@ def run(a, runner, bench_argv):
     failed = [c for c in (atomic_code, *codes.values()) if c not in (0, None)]
     progress.set(phase="merge")
     ran = [k for k in range(len(starts)) if codes.get(k) == 0]
-    merge(outdir, ran, starts, ends, seg_records, Path(records))
+    merge(outdir, ran, starts, ends, seg_records, None if dio else Path(records))
     # What one run leaves stays; the segments' traces and checkpoints are merged or spent.
     shutil.rmtree(outdir / "seg" / "cpt", ignore_errors=True)
     shutil.rmtree(outdir / "seg" / "load", ignore_errors=True)
@@ -308,37 +354,59 @@ def stat(block, suffix):
     return next((v for k, v in block.items() if k == suffix or k.endswith("." + suffix)), 0.0)
 
 
+def edges(work):
+    """(a, b): the tick a segment switched to the timed CPU and the tick it exited, each None if not said."""
+    said = (work / "simout.txt").read_text(errors="replace")
+    switched = re.search(r"SOCM switched to \S+ @ tick (\d+)", said)
+    exited = re.search(r"Exiting @ tick (\d+)", said)
+    return int(switched.group(1)) if switched else None, int(exited.group(1)) if exited else None
+
+
 def merge(outdir, ran, starts, ends, seg_records, records):
-    """One run's files out of the segments' (see the module text)."""
+    """One run's files out of the segments' (see the module text). Without seg_records (an instrumented run)
+    each segment's window is its switch to its exit tick and the steps are those of the merged events."""
     if not ran:
         return
     seg = outdir / "seg"
-    rows = {k: read_rows(f"{seg_records}.seg{starts[k]}") for k in ran}
     last = ran[-1]
-    base = rows[last]
     period = stat(stats_blocks(seg / f"s{last}" / "stats.txt")[0], "clk_domain.clock") or 1000.0
-    first_row = next(i for i, f in enumerate(base) if f[0] == "S")
-    cycles: dict[int, int] = {}
-    insts: dict[int, int] = {}
-    windows = {}
-    for k in ran:
-        r = rows[k]
-        lo = first_row if starts[k] < 0 else event_row(r, starts[k])
-        if lo is None:
-            raise SystemExit(f"segment {k} has no record of its start event {starts[k]}")
-        end = event_row(r, ends[k]) if ends[k] >= 0 else None
-        hi = len(r) - 1 if end is None else end
-        if lo not in cycles:
-            cycles[lo], insts[lo] = int(r[lo][3]), int(r[lo][4])
-        for i in range(lo + 1, hi + 1):
-            cycles[i] = cycles[i - 1] + int(r[i][3]) - int(r[i - 1][3])
-            insts[i] = insts[i - 1] + int(r[i][4]) - int(r[i - 1][4])
-        windows[k] = (int(r[lo][3]) * period, int(r[hi][3]) * period, (cycles[lo] - int(r[lo][3])) * period)
-    with open(records, "w") as out:
+    windows, marks = {}, {}
+    if seg_records is None:
+        at = None
+        for k in ran:
+            a, b = edges(seg / f"s{k}")
+            if a is None or b is None or b < a:
+                raise SystemExit(f"segment {k} did not say its switch and exit ticks")
+            at = a if at is None else at
+            windows[k] = (a, b, at - a)
+            at += b - a
+    else:
+        rows = {k: read_rows(f"{seg_records}.seg{starts[k]}") for k in ran}
+        base = rows[last]
+        first_row = next(i for i, f in enumerate(base) if f[0] == "S")
+        cycles: dict[int, int] = {}
+        insts: dict[int, int] = {}
+        for k in ran:
+            r = rows[k]
+            lo = first_row if starts[k] < 0 else event_row(r, starts[k])
+            if lo is None:
+                raise SystemExit(f"segment {k} has no record of its start event {starts[k]}")
+            end = event_row(r, ends[k]) if ends[k] >= 0 else None
+            hi = len(r) - 1 if end is None else end
+            if lo not in cycles:
+                cycles[lo], insts[lo] = int(r[lo][3]), int(r[lo][4])
+            for i in range(lo + 1, hi + 1):
+                cycles[i] = cycles[i - 1] + int(r[i][3]) - int(r[i - 1][3])
+                insts[i] = insts[i - 1] + int(r[i][4]) - int(r[i - 1][4])
+            windows[k] = (int(r[lo][3]) * period, int(r[hi][3]) * period, (cycles[lo] - int(r[lo][3])) * period)
+        with open(records, "w") as out:
+            for i, f in enumerate(base):
+                if f[0] != "M" and i in cycles:
+                    f = [*f[:3], str(cycles[i]), str(insts[i]), *f[5:]]
+                out.write("\t".join(f) + "\n")
         for i, f in enumerate(base):
-            if f[0] != "M" and i in cycles:
-                f = [*f[:3], str(cycles[i]), str(insts[i]), *f[5:]]
-            out.write("\t".join(f) + "\n")
+            if f[0] in "SE" and i in cycles:
+                marks.setdefault(int(f[1]), {})[f[0]] = cycles[i]
 
     # One segment's events in memory at a time (a long run's traces are GBs together).
     traces = [(k, seg / f"s{k}" / "trace.json") for k in ran if (seg / f"s{k}" / "trace.json").is_file()]
@@ -390,29 +458,28 @@ def merge(outdir, ran, starts, ends, seg_records, records):
     for k in ran:
         blocks = stats_blocks(seg / f"s{k}" / "stats.txt")
         faults += sum(stat(b, "gemmini.modelFaults") for b in blocks)
-        said = (seg / f"s{k}" / "simout.txt").read_text(errors="replace")
-        switched = re.search(r"SOCM switched to \S+ @ tick (\d+)", said)
-        at = int(switched.group(1)) if switched else 0
-        exited = re.search(r"Exiting @ tick (\d+)", said)
-        if switched and exited and (seg / f"s{k}" / "diollama-events.tsv").is_file():
-            shards.append((seg / f"s{k}" / "diollama-events.tsv", at, int(exited.group(1))))
+        a, b = edges(seg / f"s{k}")
+        at = a or 0
+        if a is not None and b is not None and (seg / f"s{k}" / "diollama-events.tsv").is_file():
+            shards.append((seg / f"s{k}" / "diollama-events.tsv", at, b))
         step = 0 if starts[k] < 0 else starts[k] // 256
         # The blocks the timed CPU ran: the warm-up layer may close an earlier step's block first.
         for b in (b for b in blocks if stat(b, "finalTick") > at):
             by_step[step] = by_step.get(step, 0.0) + stat(b, "gemmini.commands")
             step += 1
     if shards and len(shards) == len(ran):
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "profiler"))
+        sys.path.insert(0, str(ROOT / "profiler"))
         import dio_events
 
-        dio_events.write(outdir / "diollama-events.tsv", dio_events.merge(shards))
+        events = dio_events.merge(shards)
+        dio_events.write(outdir / "diollama-events.tsv", events)
+        if seg_records is None:
+            # The steps' merged ticks in cycles, as the records give them (markers retire on clock edges).
+            for w in dio_events.intervals(events)[1]:
+                marks[w.step] = {"S": w.begin / period, "E": w.end / period}
     for name in ("load", "ck"):
         if (seg / name / "stats.txt").is_file():
             faults += sum(stat(b, "gemmini.modelFaults") for b in stats_blocks(seg / name / "stats.txt"))
-    marks = {}
-    for i, f in enumerate(base):
-        if f[0] in "SE" and i in cycles:
-            marks.setdefault(int(f[1]), {})[f[0]] = cycles[i]
     with open(outdir / "stats.txt", "w") as out:
         def block(values):
             out.write("\n---------- Begin Simulation Statistics ----------\n")

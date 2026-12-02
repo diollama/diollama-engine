@@ -3,6 +3,7 @@
 
     fastforward.py CHECKPOINT --exe BENCH --config CONFIG.json --out DIR [--raw [--full]] [--first]
                    [--init-param N] [--map GUEST=HOST ...] [--wired-hart N] [--fault-log FILE]
+                   [--checkpoint-at S|S.L,...]
 
 CHECKPOINT is a gem5 checkpoint of the bench: the process before its first instruction
 (riscv_gemmini_se.py --checkpoint-at-start) or after the model load; CONFIG.json is gem5's config
@@ -24,7 +25,8 @@ yields, and cycle/time/instret reads return a counter, so runs are deterministic
 from the clock differ from gem5's: the segments time themselves.
 
 The DioLlama event instruction (custom-0, funct3=3, rd=x0; docs/diollama-sdk.md 4) advances the pc and is
-counted by kind; the coordinator markers (roi, step, layer) are kept in order in Machine.markers and no
+counted by kind; --checkpoint-at S,S.L,... (in program order) also writes a checkpoint, like an m5_checkpoint, when the
+coordinator's (thread 0) dio_step(S) or dio_layer(L) event of step S retires, and exits 1 if a tuple is never reached; the coordinator markers (roi, step, layer) are kept in order in Machine.markers and no
 event stream is written. A RoCC command from a hart other than --wired-hart (default 0) stops the run as
 an illegal instruction (7.3). --fault-log writes the Gemmini model faults as JSON (7.5).
 """
@@ -88,6 +90,26 @@ def up(x):
     return (x + PAGE - 1) & ~(PAGE - 1)
 
 
+def marker_name(key):
+    return str(key[0]) if key[1] is None else f"{key[0]}.{key[1]}"
+
+
+def parse_markers(text):
+    """--checkpoint-at: "S" (step S) or "S.L" (layer L of step S), comma separated, in program order."""
+    keys = []
+    for item in text.split(","):
+        m = re.fullmatch(r"(\d+)(?:\.(\d+))?", item.strip())
+        if not m:
+            raise argparse.ArgumentTypeError(f"bad marker {item!r}: expected S or S.L with decimal integers")
+        key = (int(m[1]), None if m[2] is None else int(m[2]))
+        # A step event precedes the layer events of its step.
+        if keys and (key[0], -1 if key[1] is None else key[1]) <= (keys[-1][0], -1 if keys[-1][1] is None else keys[-1][1]):
+            raise argparse.ArgumentTypeError(
+                f"marker {marker_name(key)} does not come after {marker_name(keys[-1])} in program order")
+        keys.append(key)
+    return keys
+
+
 class Stop(Exception):
     pass
 
@@ -145,6 +167,9 @@ class Machine:
         self.wired_hart = wired_hart
         self.events = {}  # event kind -> executed count, malformed ones included
         self.markers = []  # coordinator markers in execution order: ("roi_begin",), ("step", n), ("layer", n)
+        self.pending = []  # --checkpoint-at tuples not yet reached, in program order
+        self.step = None  # the coordinator's current step
+        self.hit = None  # the tuple whose event retired last and asks for a checkpoint
         self.clone_leak = clone_leak_pages(exe)
         self.config = config
         t = time.monotonic()
@@ -272,7 +297,8 @@ class Machine:
         return out
 
     def event(self, word, rs2):
-        """The DioLlama event (custom-0): counted, markers noted in order, the version checked."""
+        """The DioLlama event (custom-0): counted, markers noted in order, the version checked.
+        True when it is the next --checkpoint-at tuple, a checkpoint is due."""
         if (word >> 12) & 7 != 3 or word >> 25 or (word >> 7) & 31:
             raise Stop(f"illegal custom-0 {word:#010x}")
         tag, payload = rs2 >> 60, rs2 & (1 << 60) - 1
@@ -283,7 +309,16 @@ class Machine:
         if kind == "roi_begin" or kind == "roi_end":
             self.markers.append((kind,))
         elif kind in ("step", "layer"):
-            self.markers.append((kind, payload & 0xffffffff))
+            value = payload & 0xffffffff
+            self.markers.append((kind, value))
+            if self.cur == 0:
+                if kind == "step":
+                    self.step = value
+                key = (self.step, None) if kind == "step" else (self.step, value)
+                if self.pending and self.pending[0] == key:
+                    self.hit = self.pending.pop(0)
+                    return True
+        return False
 
     def alloc_page(self):
         # gem5 FreeList::allocate: best fit, the last of equally small ranges.
@@ -919,8 +954,11 @@ class Machine:
                 if word & 0x7f == 0x0b:
                     # Before any RoCC path; the operands are registers, not memory.
                     rs2 = uc.reg_read(rc.UC_RISCV_REG_X0 + ((word >> 20) & 31)) if (word >> 20) & 31 else 0
-                    self.event(word, rs2)
+                    due = self.event(word, rs2)
                     uc.reg_write(rc.UC_RISCV_REG_PC, pc + 4)
+                    if due:
+                        self.checkpoints += 1
+                        raise Stop("checkpoint")
                     return
                 if word & 0x7000 == 0:
                     func = word >> 25
@@ -1007,8 +1045,14 @@ def main(argv):
     p.add_argument("--first", action="store_true", help="end at the first m5_checkpoint once it is written")
     p.add_argument("--wired-hart", type=int, default=0, help="the only hart that may issue RoCC commands")
     p.add_argument("--fault-log", help="write the Gemmini model faults to FILE as JSON")
+    p.add_argument("--checkpoint-at", type=parse_markers, metavar="S|S.L,...",
+                   help="also write a checkpoint when the coordinator's step S or layer L of step S event retires")
     a = p.parse_args(argv)
+    if a.checkpoint_at and not a.out:
+        p.error("--checkpoint-at needs --out")
     m = Machine(a.cpt, dict(x.split("=", 1) for x in a.map), a.init_param, a.exe, a.config, a.wired_hart)
+    m.pending = list(a.checkpoint_at or [])
+    written = []
     while True:
         stop = m.run()
         if stop.get("why") != "checkpoint" or not a.out:
@@ -1017,6 +1061,9 @@ def main(argv):
         n = m.checkpoints - 1
         m.export(a.cpt, f"{a.out}/cpt.{n}", tick_advance=10**12 * (n + 1), raw=a.raw, full=a.full)
         print(f"SOCM checkpoint {n} written in {time.monotonic() - t:.1f}s (ran {stop['s']}s)", flush=True)
+        if m.hit is not None:
+            written.append(f"{marker_name(m.hit)}=cpt.{n}")
+            m.hit = None
         if a.first:
             break
     if m.syslog is not None:
@@ -1030,6 +1077,11 @@ def main(argv):
           f"{m.lib.ffg_last_fault(m.gemmini).decode()}", flush=True)
     if not ok:
         sys.stderr.write(m.out[2][-2000:].decode(errors="replace"))
+    if a.checkpoint_at:
+        print(f"SOCM checkpoint-at wrote {', '.join(written) or 'nothing'}", flush=True)
+        if m.pending and not (a.first and m.checkpoints > 0):
+            sys.stderr.write(f"SOCM checkpoint-at: never reached: {','.join(map(marker_name, m.pending))}\n")
+            return 1
     return 0 if ok and not faults else 1
 
 if __name__ == "__main__":

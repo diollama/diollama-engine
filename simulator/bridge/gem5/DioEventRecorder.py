@@ -38,3 +38,8 @@ class DioEventRecorder(SimObject):
     file = Param.String("diollama-events.tsv", "DioLlama event file in simout")
     wired_hart = Param.Unsigned(0, "Hart attributed the Gemmini commands")
     sdk_version = Param.Unsigned(0, "SDK version declared in the program ELF")
+    switch_step = Param.Int(-1, "CPU switch step (-1 disables the trigger)")
+    switch_layer = Param.Int(-1, "CPU switch layer (-2 for the step marker)")
+    exit_step = Param.Int(-1, "Exit step (-1 disables the trigger)")
+    exit_layer = Param.Int(-1, "Exit layer (-2 for the step marker)")
+    initial_step = Param.Int(-1, "Step at restore before the first step marker")

@@ -58,6 +58,11 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     System *const system;
     const uint32_t wiredHart;
     const uint32_t sdkVersion;
+    const int switchStep;
+    const int switchLayer;
+    const int exitStep;
+    const int exitLayer;
+    int64_t currentStep;
     std::ofstream out;
     std::unordered_set<std::string> names;
     std::unordered_map<ContextID, std::vector<const std::string *>> spans;

@@ -31,10 +31,13 @@ resets them. With --switch-to the cores also switch there from --cpu to
 the detailed model, so a run can fast-forward start-up (e.g. model load)
 on --cpu atomic and time only the ROI. Results are unchanged by the
 switch; atomic cycle counts are not timing.
+With instrumentation on, --dio-switch-at overrides the switch boundary
+and --dio-exit-at ends simulation at a coordinator step or layer marker.
 """
 
 import argparse
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from struct import error as StructError
@@ -43,6 +46,21 @@ import m5
 from m5.objects import *
 
 from gemmini_options import add_gemmini_options, gemmini_overrides
+
+
+def dio_marker(text: str) -> tuple[int, int]:
+    """Parse a coordinator marker into signed gem5 Int parameters."""
+    match = re.fullmatch(r"([0-9]+)(?:\.([0-9]+))?", text)
+    if match is None:
+        raise argparse.ArgumentTypeError("expected S or S.L")
+    try:
+        step = int(match[1])
+        layer = int(match[2]) if match[2] is not None else -2
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("marker indices must fit a gem5 Int") from err
+    if max(step, layer) > 0x7fffffff:
+        raise argparse.ArgumentTypeError("marker indices must fit a gem5 Int")
+    return step, layer
 
 
 def dio_preflight(binary: str, instrumentation: bool,
@@ -78,11 +96,15 @@ parser.add_argument("--cpu", choices=["atomic", "minor", "timing", "o3"],
                     default="minor")
 parser.add_argument("--switch-to", choices=["minor", "timing", "o3"], default="",
                     help="start on --cpu, switch to this CPU at the guest's "
-                         "m5_work_begin")
+                         "m5_work_begin unless --dio-switch-at is set")
 parser.add_argument("--env", action="append", default=[],
                     help="SE mode: KEY=VALUE environment of the program")
 parser.add_argument("--instrumentation", choices=["on", "off"], default="off",
                     help="record DioLlama SDK events from a matching ELF")
+parser.add_argument("--dio-switch-at", type=dio_marker, metavar="S[.L]",
+                    help="switch at this coordinator marker (instrumentation on)")
+parser.add_argument("--dio-exit-at", type=dio_marker, metavar="S[.L]",
+                    help="exit at this coordinator marker (instrumentation on)")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--rocket", action="store_true",
                     help="shape the Minor core like Rocket (needs --cpu minor)")
@@ -143,6 +165,10 @@ parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 if args.num_cores < 1:
     parser.error("--num-cores must be at least 1")
+instrumentation = args.instrumentation == "on"
+first_marker = args.dio_switch_at or args.dio_exit_at
+if first_marker is not None and not instrumentation:
+    parser.error("--dio-switch-at and --dio-exit-at require --instrumentation on")
 
 system = System()
 system.clk_domain = SrcClockDomain(clock=args.clock,
@@ -195,7 +221,6 @@ system.gemmini = GemminiRocc(
                               host_context=0,
                               **gemmini_overrides(args))
 
-instrumentation = args.instrumentation == "on"
 sdk_version = dio_preflight(args.binary, instrumentation, system.gemmini)
 if instrumentation:
     if args.bare_metal:
@@ -205,6 +230,13 @@ if instrumentation:
     system.dio_events = DioEventRecorder(
         wired_hart=int(system.gemmini.host_context),
         sdk_version=sdk_version,
+        switch_step=(args.dio_switch_at or (-1, -1))[0],
+        switch_layer=(args.dio_switch_at or (-1, -1))[1],
+        exit_step=(args.dio_exit_at or (-1, -1))[0],
+        exit_layer=(args.dio_exit_at or (-1, -1))[1],
+        # A restored layer cut can arrive before the next step marker.
+        initial_step=(first_marker[0] if args.restore and first_marker
+                      and first_marker[1] >= 0 else -1),
     )
 
 if args.caches:
@@ -317,17 +349,24 @@ switched = False
 checkpoints = 0
 while True:
     event = m5.simulate()
-    if event.getCause() == "workbegin":
+    cause = event.getCause()
+    if cause == "dio_exit":
+        print(f"Exiting @ tick {m5.curTick()} because dio exit (code 0)")
+        sys.exit(0)
+    if cause in ("workbegin", "dio_switch"):
+        boundary_tick = m5.curTick()
         m5.stats.dump()
         m5.stats.reset()
-        if switch_cpus and not switched:
+        if (switch_cpus and not switched
+                and (cause == "dio_switch" or args.dio_switch_at is None)):
             m5.switchCpus(system, list(zip(system.cpu, switch_cpus)))
             switched = True
-            print(f"SOCM switched to {args.switch_to} @ tick {m5.curTick()}")
+            tick = boundary_tick if cause == "dio_switch" else m5.curTick()
+            print(f"SOCM switched to {args.switch_to} @ tick {tick}")
         continue
-    if event.getCause() == "workend":
+    if cause == "workend":
         continue
-    if event.getCause() == "checkpoint" and args.checkpoint_dir:
+    if cause == "checkpoint" and args.checkpoint_dir:
         m5.checkpoint(f"{args.checkpoint_dir}/cpt.{checkpoints}")
         print(f"SOCM checkpoint {checkpoints} @ tick {m5.curTick()}", flush=True)
         checkpoints += 1
