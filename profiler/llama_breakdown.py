@@ -291,9 +291,33 @@ def markdown(r):
     return "\n".join(lines) + "\n"
 
 
-def perfetto(r, stats_path, trace_path, out):
-    """The Gemmini trace (if any) plus a ggml-op track and a step track."""
-    events = json.loads(Path(trace_path).read_text()) if trace_path else []
+HARDWARE_TRACKS = (
+    ("npu", "NPU busy"), ("LOAD", "mvin"), ("EXECUTE", "execute"), ("STORE", "mvout"),
+    ("DMA_READ", "DMA read"), ("DMA_WRITE", "DMA write"), ("waits", "core wait"),
+)
+
+
+def hardware_perfetto(timeline, origin_us, pid=9100):
+    """A timeline's hardware lanes as Perfetto tracks (one per lane, busy intervals) plus a DMA
+    bandwidth counter, at origin_us + the lanes' ROI-relative us: the summary a run keeps instead
+    of the per-command Gemmini trace."""
+    lanes = timeline.get("lanes", {})
+    events = [{"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "Gemmini"}}]
+    for tid, (key, label) in enumerate(HARDWARE_TRACKS, start=1):
+        if not lanes.get(key):
+            continue
+        events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": label}})
+        events += [{"ph": "X", "pid": pid, "tid": tid, "name": label, "ts": origin_us + a, "dur": b - a}
+                   for a, b in lanes[key]]
+    width = timeline.get("dma_bin_us", DMA_BIN_US)
+    events += [{"ph": "C", "pid": pid, "name": "DMA bytes per us", "ts": origin_us + i * width,
+                "args": {"bytes": size / width}} for i, size in timeline.get("dma", [])]
+    return events
+
+
+def perfetto(r, stats_path, timeline, out):
+    """A step track, a ggml-op track and the timeline's hardware lanes (hardware_perfetto)."""
+    events = []
     pid = 9000
     events += [{"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "llama.cpp (ggml graph)"}},
                {"ph": "M", "name": "thread_name", "pid": pid, "tid": 1, "args": {"name": "steps"}},
@@ -309,6 +333,9 @@ def perfetto(r, stats_path, trace_path, out):
                            "ts": tl.us(n["c0"]), "dur": n["us"],
                            "args": {"kind": n["kind"], "layer": n["layer"], "backend": n["backend"],
                                     "shape": n["shape"], "insts": n["insts"]}})
+    # The timeline is in us from the first step's start; the tracks above are absolute.
+    origin = next((e["ts"] for e in events if e.get("tid") == 1 and e.get("ph") == "X"), 0.0)
+    events += hardware_perfetto(timeline, origin - timeline["steps"][0][0] if timeline.get("steps") else origin)
     Path(out).write_text(json.dumps(events))
 
 
@@ -457,7 +484,7 @@ def main(argv):
     r = breakdown(records, stats, trace)
     r["records_path"] = str(records)
     if args.perfetto:
-        perfetto(r, stats, trace, args.perfetto)
+        perfetto(r, stats, timeline(r, stats, trace), args.perfetto)
     print(json.dumps(r, indent=1) if args.json else markdown(r), end="")
     return 0
 

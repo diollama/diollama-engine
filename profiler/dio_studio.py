@@ -7,7 +7,7 @@ from pathlib import Path
 import dio_events
 import dio_report
 from analyze import load_stats, stat
-from llama_breakdown import aggregate, hardware_lanes, npu_in, npu_view
+from llama_breakdown import aggregate, hardware_lanes, hardware_perfetto, npu_in, npu_view
 
 EVENTS = "diollama-events.tsv"
 FORMAT = "diollama"
@@ -155,7 +155,7 @@ def write_reports(run: Path, prefix: str) -> None:
     report, timeline = build(dio_events.parse(run / EVENTS),
                              simout.read_text(errors="replace") if simout.is_file() else "", prefix, trace, freq)
     origin = report["roi"]["begin"] * (1e6 / freq)
-    events = json.loads(trace.read_text()) if trace else []
+    events = hardware_perfetto(timeline, origin)
     pid = 9000
     names = {0: "steps", **{s["hart"] + 1: f'hart {s["hart"]}' for s in timeline["spans"]}}
     events += [{"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "DioLlama"}}]
