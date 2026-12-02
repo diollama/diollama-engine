@@ -219,14 +219,12 @@ if args.bare_metal:
                                      semihosting=RiscvSemihosting())
 else:
     system.workload = SEWorkload.init_compatible(args.binary)
-    main = Process(cmd=[args.binary] + args.args, pid=100)
+    main = Process(cmd=[args.binary] + args.args, pid=100, env=args.env)
     for i, cpu in enumerate(system.cpu):
         if i and args.secondary_binary:
-            cpu.workload = Process(cmd=[args.secondary_binary], pid=100 + i)
+            cpu.workload = Process(cmd=[args.secondary_binary], pid=100 + i, env=args.env)
         else:
             cpu.workload = main
-        if args.env:
-            cpu.workload.env = args.env
     for i, cpu in enumerate(switch_cpus):
         cpu.workload = system.cpu[i].workload
 for cpu in system.cpu + switch_cpus:

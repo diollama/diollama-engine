@@ -25,9 +25,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 lib_dir=$out/llama
 NPU_PRESET=${NPU_PRESET:-gemmini-int8-d16-rocc}
 
+# With the Gemmini backend's OpenMP on, ggml's CPU backend uses OpenMP too, so the two share one
+# thread team: gem5 SE gives each thread a core of its own and has no core to start an extra one.
+shared_team=()
+for arg in "$@"; do
+    [[ $arg == -DGGML_GEMMINI_ENABLE_OPENMP=ON ]] && shared_team=(-DGGML_OPENMP=ON)
+done
 NPU_PRESET=$NPU_PRESET BUILD_DIR=$lib_dir \
     LOG_CYCLE=${LOG_CYCLE:-0} LOG_DEBUG=${LOG_DEBUG:-0} \
-    bash "$src/build-riscv.sh" static "$@"
+    bash "$src/build-riscv.sh" static "$@" "${shared_team[@]}"
 
 cxx=$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")$/\1/p' "$lib_dir"/CMakeFiles/*/CMakeCXXCompiler.cmake | head -1)
 mapfile -t libs < <(find "$lib_dir" -name 'lib*.a' | sort)
