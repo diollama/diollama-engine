@@ -68,6 +68,26 @@ parser.add_argument("--function-trace", action="store_true",
                          "at which each committed instruction entered another "
                          "function (the binary's symbols), from the timed CPU "
                          "only, so with --switch-to it covers the ROI")
+parser.add_argument("--checkpoint-dir", default="",
+                    help="write a checkpoint at each m5_checkpoint of the "
+                         "guest, as <dir>/cpt.<n> in order, and go on")
+parser.add_argument("--checkpoint-raw", action="store_true",
+                    help="write checkpoint memory as a sparse raw file")
+parser.add_argument("--checkpoint-at-start", action="store_true",
+                    help="with --checkpoint-dir: write cpt.0 before the first "
+                         "instruction and exit (a start for fastforward.py)")
+parser.add_argument("--exit-after-checkpoint", action="store_true",
+                    help="with --checkpoint-dir: end after the first checkpoint")
+parser.add_argument("--restore", default="",
+                    help="start from this checkpoint directory (the same "
+                         "program and system as the run that wrote it)")
+parser.add_argument("--init-param", type=int, default=0,
+                    help="system.init_param: what the guest's "
+                         "m5_init_param returns (llama: the segment)")
+parser.add_argument("--function-trace-scope", default="",
+                    help="with --function-trace: write only from the entry to "
+                         "a function whose symbol contains this text until "
+                         "the CPU is back in its caller (that line included)")
 parser.add_argument("--togsim-trace", default="",
                     help="write a TOGSim-format instruction trace to this "
                          "file in the output directory")
@@ -205,6 +225,7 @@ else:
 
 for cpu in detailed_cpus:
     cpu.function_trace = args.function_trace
+    cpu.function_trace_scope = args.function_trace_scope
 
 for cpu in system.cpu + switch_cpus:
     cpu.createInterruptController()
@@ -230,13 +251,24 @@ else:
 for cpu in system.cpu + switch_cpus:
     cpu.createThreads()
 system.exit_on_work_items = True
+system.init_param = args.init_param
+# A restore leaves zero pages of the checkpointed memory untouched: the host keeps
+# only the pages the program used, so more segments fit in memory at once.
+system.is_sparse_restore = bool(args.restore)
+if args.checkpoint_raw:
+    system.checkpoint_mem_raw = True
 
 root = Root(full_system=args.bare_metal, system=system)
-m5.instantiate()
+m5.instantiate(args.restore or None)
 if args.validate_only:
     print("SOCM_VALIDATE_OK")
     sys.exit(0)
+if args.checkpoint_at_start and args.checkpoint_dir:
+    m5.checkpoint(f"{args.checkpoint_dir}/cpt.0")
+    print(f"SOCM checkpoint 0 @ tick {m5.curTick()}", flush=True)
+    sys.exit(0)
 switched = False
+checkpoints = 0
 while True:
     event = m5.simulate()
     if event.getCause() == "workbegin":
@@ -248,6 +280,13 @@ while True:
             print(f"SOCM switched to {args.switch_to} @ tick {m5.curTick()}")
         continue
     if event.getCause() == "workend":
+        continue
+    if event.getCause() == "checkpoint" and args.checkpoint_dir:
+        m5.checkpoint(f"{args.checkpoint_dir}/cpt.{checkpoints}")
+        print(f"SOCM checkpoint {checkpoints} @ tick {m5.curTick()}", flush=True)
+        checkpoints += 1
+        if args.exit_after_checkpoint:
+            break
         continue
     break
 print(f"Exiting @ tick {m5.curTick()} because {event.getCause()} "
