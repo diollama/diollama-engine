@@ -15,13 +15,13 @@ prefill every --layers-per layers and each decode step. Then:
 2. atomic pass: from the load checkpoint, a checkpoint one layer before each segment's start;
    it ends at its last checkpoint.
 3. segments: each starts as soon as its checkpoint is written (at most --jobs at a time,
-   by default as many as the container's memory holds), runs the one layer before it on the
+   bounded by the container's memory and CPU count), runs the one layer before it on the
    atomic CPU to warm the caches, switches to the timed CPU at its start and exits at the
    next segment's start. The first starts from the load checkpoint, the last runs to the end.
-4. merge: the segments' records, Gemmini trace, function trace and stats become one run's,
+4. merge: the segments' records, Gemmini summaries, function trace and stats become one run's,
    each segment's cycles and ticks moved to follow the previous segment's end, in --outdir
    under the names one gem5 run writes (diollama_records.tsv via the bench's --records, stats.txt,
-   trace.json, ftrace.system.switch_cpus[0], simout.txt, simerr.txt).
+   npu-view.json (instead of trace.json), ftrace.system.switch_cpus[0], simout.txt, simerr.txt).
 
 A bench built with DioLlama instrumentation on (its .diollama record, docs/diollama-sdk.md section 8) is
 cut at the same places by its coordinator's markers instead: "S" (step S) or "S.L" (layer L of step S).
@@ -44,9 +44,13 @@ import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "profiler"))
+import npu_summary
+
 REQUEST = "/tmp/diollama-llama-request"
 TRACE_ARGS = {"--trace": 1, "--function-trace": 0, "--function-trace-scope": 1, "--trace-dma-requests": 0}
 LAYER = re.compile(r"-(\d+)$")
@@ -241,8 +245,10 @@ def run(a, runner, bench_argv):
     ends = [*starts[1:], -1]
     Path(REQUEST).write_bytes(b"".join(arg.encode() + b"\0" for arg in request))
     quiet = without(runner, TRACE_ARGS)
+    trace_name = option(runner, "--trace", "trace.json")
     load_argv = [bench, "-m", model, "--request", REQUEST]
-    jobs = a.jobs or default_jobs(model)
+    limit = default_jobs(model)
+    jobs = min(max(1, a.jobs), limit) if a.jobs else limit
     progress = Progress(outdir, len(starts))
 
     began = time.monotonic()
@@ -275,38 +281,49 @@ def run(a, runner, bench_argv):
                       outdir / "seg" / "ck.log")
         fast = True
     ready, running, codes, atomic_code = 1, {}, {}, 0
-    while len(codes) < len(starts) or atomic is not None:
-        if atomic is not None:
-            said = outdir / "seg" / ("ck.log" if fast else "ck/simout.txt")
-            ended = atomic.poll() is not None
-            written = said.read_text(errors="replace").count("DIOLLAMA checkpoint") if said.is_file() else 0
-            ready = 1 + written
-            if ended and fast and atomic.returncode != 0 and written == 0 and not dio:
-                # The fast-forward met something it does not emulate: take the checkpoints on gem5
-                # (at the bench's --checkpoints, which an instrumented run does not have).
-                shutil.copyfile(said, outdir / "seg" / "fastforward.log")
-                atomic, fast = gem5_pass(), False
-                progress.set(fastforward="failed, gem5 atomic pass instead")
-                continue
-            if ended:
-                atomic_code = atomic.returncode
-                # Events after the end of the program (an early end of sequence) never come.
-                for k in range(ready, len(starts)):
-                    codes.setdefault(k, None)
-                atomic = None
-        for k, p in list(running.items()):
-            if p.poll() is not None:
-                codes[k] = p.returncode
-                del running[k]
-                if k:
-                    shutil.rmtree(outdir / "seg" / "cpt" / f"cpt.{k - 1}", ignore_errors=True)
-        for k in range(len(starts)):
-            if len(running) >= jobs:
-                break
-            if k < ready and k not in running and k not in codes:
-                running[k] = segment(k)
-        progress.set(phase="segments", done=len(codes), running=len(running), ready=ready)
-        time.sleep(1)
+    order = launch_order(starts)
+    # One streaming reducer overlaps gem5 without a pool of simultaneous trace readers.
+    with ProcessPoolExecutor(max_workers=1) as reducer:
+        pending = []
+        while len(codes) < len(starts) or atomic is not None:
+            if atomic is not None:
+                said = outdir / "seg" / ("ck.log" if fast else "ck/simout.txt")
+                ended = atomic.poll() is not None
+                written = said.read_text(errors="replace").count("DIOLLAMA checkpoint") if said.is_file() else 0
+                ready = 1 + written
+                if ended and fast and atomic.returncode != 0 and written == 0 and not dio:
+                    # The fast-forward met something it does not emulate: take the checkpoints on gem5
+                    # (at the bench's --checkpoints, which an instrumented run does not have).
+                    shutil.copyfile(said, outdir / "seg" / "fastforward.log")
+                    atomic, fast = gem5_pass(), False
+                    progress.set(fastforward="failed, gem5 atomic pass instead")
+                    continue
+                if ended:
+                    atomic_code = atomic.returncode
+                    # Events after the end of the program (an early end of sequence) never come.
+                    for k in range(ready, len(starts)):
+                        codes.setdefault(k, None)
+                    atomic = None
+            for k, p in list(running.items()):
+                if p.poll() is not None:
+                    codes[k] = p.returncode
+                    del running[k]
+                    work = outdir / "seg" / f"s{k}"
+                    if p.returncode == 0 and (work / trace_name).is_file():
+                        future = reducer.submit(reduce_segment, work / trace_name, starts[k], ends[k], seg_records)
+                        pending.append(future)
+                    if k:
+                        shutil.rmtree(outdir / "seg" / "cpt" / f"cpt.{k - 1}", ignore_errors=True)
+            for k in order:
+                if len(running) >= jobs:
+                    break
+                if k < ready and k not in running and k not in codes:
+                    running[k] = segment(k)
+            progress.set(phase="segments", done=len(codes), running=len(running), ready=ready)
+            if len(codes) < len(starts) or atomic is not None:
+                time.sleep(1)
+        for future in pending:
+            future.result()
     failed = [c for c in (atomic_code, *codes.values()) if c not in (0, None)]
     progress.set(phase="merge")
     ran = [k for k in range(len(starts)) if codes.get(k) == 0]
@@ -314,7 +331,7 @@ def run(a, runner, bench_argv):
     # What one run leaves stays; the segments' traces and checkpoints are merged or spent.
     shutil.rmtree(outdir / "seg" / "cpt", ignore_errors=True)
     shutil.rmtree(outdir / "seg" / "load", ignore_errors=True)
-    for spent in (*(outdir / "seg").glob("*/trace.json"), *(outdir / "seg").glob("*/ftrace.*")):
+    for spent in (*(outdir / "seg").glob(f"*/{npu_summary.FILENAME}"), *(outdir / "seg").glob("*/ftrace.*")):
         spent.unlink()
     progress.set(phase="done", wall_s=round(time.monotonic() - began))
     return failed[0] if failed else 0
@@ -362,6 +379,34 @@ def edges(work):
     return int(switched.group(1)) if switched else None, int(exited.group(1)) if exited else None
 
 
+def launch_order(starts):
+    # The final shard runs through program exit; prefill shards cost roughly twice a decode shard.
+    # Keep checkpoint order within each priority, and let the launcher skip not-ready shards.
+    return sorted(range(len(starts)), key=lambda k: (k != len(starts) - 1, starts[k] >= 256))
+
+
+def legacy_bounds(rows, start, end):
+    lo = next(i for i, f in enumerate(rows) if f[0] == "S") if start < 0 else event_row(rows, start)
+    if lo is None:
+        raise SystemExit(f"no record of start event {start}")
+    hi = event_row(rows, end) if end >= 0 else None
+    return lo, len(rows) - 1 if hi is None else hi
+
+
+def reduce_segment(path, start, end, seg_records):
+    if seg_records is None:
+        lo, hi = edges(path.parent)
+    else:
+        # Keep the legacy record clock: these are the same rows merge uses to stitch its stats.
+        rows = read_rows(f"{seg_records}.seg{start}")
+        a, b = legacy_bounds(rows, start, end)
+        period = stat(stats_blocks(path.parent / "stats.txt")[0], "clk_domain.clock") or 1000.0
+        lo, hi = int(rows[a][3]) * period, int(rows[b][3]) * period
+    if lo is None or hi is None or hi < lo:
+        raise SystemExit(f"{path.parent} did not say its switch and exit ticks")
+    npu_summary.reduce_trace(path, (lo, hi))
+
+
 def merge(outdir, ran, starts, ends, seg_records, records):
     """One run's files out of the segments' (see the module text). Without seg_records (an instrumented run)
     each segment's window is its switch to its exit tick and the steps are those of the merged events."""
@@ -383,16 +428,11 @@ def merge(outdir, ran, starts, ends, seg_records, records):
     else:
         rows = {k: read_rows(f"{seg_records}.seg{starts[k]}") for k in ran}
         base = rows[last]
-        first_row = next(i for i, f in enumerate(base) if f[0] == "S")
         cycles: dict[int, int] = {}
         insts: dict[int, int] = {}
         for k in ran:
             r = rows[k]
-            lo = first_row if starts[k] < 0 else event_row(r, starts[k])
-            if lo is None:
-                raise SystemExit(f"segment {k} has no record of its start event {starts[k]}")
-            end = event_row(r, ends[k]) if ends[k] >= 0 else None
-            hi = len(r) - 1 if end is None else end
+            lo, hi = legacy_bounds(r, starts[k], ends[k])
             if lo not in cycles:
                 cycles[lo], insts[lo] = int(r[lo][3]), int(r[lo][4])
             for i in range(lo + 1, hi + 1):
@@ -408,36 +448,9 @@ def merge(outdir, ran, starts, ends, seg_records, records):
             if f[0] in "SE" and i in cycles:
                 marks.setdefault(int(f[1]), {})[f[0]] = cycles[i]
 
-    # One segment's events in memory at a time (a long run's traces are GBs together).
-    traces = [(k, seg / f"s{k}" / "trace.json") for k in ran if (seg / f"s{k}" / "trace.json").is_file()]
-    if traces:
-        kept: set[str] = set()
-        first = True
-        with open(outdir / "trace.json", "w") as out:
-            out.write("[")
-            for k, path in traces:
-                lo, hi, shift = windows[k]
-                events = json.loads(path.read_text())
-                for e in events:
-                    ts = e.get("ts")
-                    if ts is None:
-                        if not (first and e.get("ph") == "M"):
-                            continue
-                    else:
-                        if "id" in e:
-                            e["id"] = f"{k}.{e['id']}"
-                        if e.get("ph") == "e":
-                            if e["id"] not in kept:
-                                continue
-                        elif not lo <= ts * 1e6 <= hi:
-                            continue
-                        elif e.get("ph") == "b":
-                            kept.add(e["id"])
-                        e["ts"] = ts + shift / 1e6
-                    out.write(("" if out.tell() == 1 else ",") + json.dumps(e))
-                first = False
-                del events
-            out.write("]")
+    summaries = [(seg / f"s{k}" / npu_summary.FILENAME, windows[k][2]) for k in ran]
+    npu_summary.merge_summaries(outdir / npu_summary.FILENAME,
+                                [(path, shift) for path, shift in summaries if path.is_file()])
 
     name = next((n for n in ("ftrace.system.switch_cpus", "ftrace.system.switch_cpus0")
                  if (seg / f"s{last}" / n).is_file()), None)

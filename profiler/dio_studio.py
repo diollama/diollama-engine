@@ -8,6 +8,7 @@ import dio_events
 import dio_report
 from analyze import load_stats, stat
 from llama_breakdown import aggregate, hardware_lanes, hardware_perfetto, npu_in, npu_view
+from npu_summary import trace_input
 
 EVENTS = "diollama-events.tsv"
 FORMAT = "diollama"
@@ -148,12 +149,12 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
 
 def write_reports(run: Path, prefix: str) -> None:
     """Write Studio's JSON files; Perfetto uses the same clock as the merged hardware trace."""
-    trace, stats, simout = (run / name for name in ("trace.json", "stats.txt", "simout.txt"))
+    stats, simout = (run / name for name in ("stats.txt", "simout.txt"))
     freq = stat(load_stats(stats)[0], "simFreq") if stats.is_file() else 0.0
     freq = int(freq) or 10**12
-    trace = trace if trace.is_file() else None
     report, timeline = build(dio_events.parse(run / EVENTS),
-                             simout.read_text(errors="replace") if simout.is_file() else "", prefix, trace, freq)
+                             simout.read_text(errors="replace") if simout.is_file() else "",
+                             prefix, trace_input(run), freq)
     origin = report["roi"]["begin"] * (1e6 / freq)
     events = hardware_perfetto(timeline, origin)
     pid = 9000

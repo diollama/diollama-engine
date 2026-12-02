@@ -40,6 +40,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze import UNIT_TRACKS, intersect, length, load_stats, load_trace, stat, union
+from npu_summary import DMA_OPS, FILENAME, UNITS, load_view, trace_input
 
 LAYER_SUFFIX = re.compile(r"^(.*?)(?:-|_l)(\d+)$")
 BLOCK_MATCH = 0.01
@@ -113,12 +114,10 @@ class Timeline:
         return self.start_us + (cycle - self.origin) * self.cycle_us
 
 
-UNITS = ("LOAD", "EXECUTE", "STORE")
-DMA_OPS = ("DMA_READ", "DMA_WRITE")
-
-
 def npu_view(trace_path):
     """Busy intervals and start times per Gemmini unit and DMA direction, waits per reason."""
+    if Path(trace_path).name == FILENAME:
+        return load_view(Path(trace_path))
     units, _, waits, dma = load_trace(trace_path)
     view = {"busy": union([span for name, sl in units.items() if name != "CONFIG" for span, _ in sl]
                           + [(s, e) for _, s, e, *_ in dma])}
@@ -480,7 +479,7 @@ def main(argv):
         return path if path.is_absolute() else args.outdir / path
 
     records, stats = resolve(args.records), resolve(args.stats)
-    trace = resolve(args.trace) if args.trace else None
+    trace = resolve(args.trace) if args.trace else trace_input(args.outdir)
     r = breakdown(records, stats, trace)
     r["records_path"] = str(records)
     if args.perfetto:
