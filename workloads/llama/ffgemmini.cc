@@ -1,6 +1,8 @@
 // Gemmini for workloads/llama/fastforward.py: simulator/npu's GemminiDevice behind a C ABI. A command runs
 // to completion before ffg_issue returns; DMA addresses are guest virtual addresses translated
-// by the caller (no allocation, as gem5's NpuBridge), data moves in the caller's physical memory.
+// by the caller (an absent page is a DMA fault; this shim allocates nothing, while gem5's NpuBridge
+// can allocate through fixupFault, see docs/diollama-sdk.md 7.4), data moves in the caller's physical
+// memory. Every model fault is kept with its command id and hart (ffg_fault_at).
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -28,8 +30,15 @@ class Host final : public npu::DeviceHost
     bool blocked = false;
     bool has_response = false;
     uint64_t response_id = 0, response_value = 0;
-    uint64_t faults = 0, dma_faults = 0;
-    std::string last_fault;
+    struct Fault
+    {
+        uint64_t command_id;
+        uint32_t hart;
+        std::string reason;
+    };
+    uint64_t dma_faults = 0;
+    uint32_t hart = 0; // hart of the command being run (a command completes before the next is issued)
+    std::vector<Fault> faults;
     npu::Tick now = 0;
 
     void schedule_wakeup(npu::Tick when) override { push(when, Kind::Wakeup); }
@@ -47,10 +56,9 @@ class Host final : public npu::DeviceHost
         response_id = id;
         response_value = value;
     }
-    void model_fault(npu::Tick, uint64_t, const char *reason) override
+    void model_fault(npu::Tick, uint64_t command_id, const char *reason) override
     {
-        ++faults;
-        last_fault = reason;
+        faults.push_back({command_id, hart, reason});
     }
 
     bool step()
@@ -207,6 +215,7 @@ int ffg_issue(void *h, uint32_t inst, uint64_t rs1, uint64_t rs2, uint32_t hart,
     cmd.rs1 = rs1;
     cmd.rs2 = rs2;
     s.host.has_response = false;
+    s.host.hart = hart;
     while (s.device.try_accept(cmd, s.host.now) == npu::Accept::Stall) {
         s.host.blocked = true;
         while (s.host.blocked && s.host.step()) {
@@ -221,8 +230,27 @@ int ffg_issue(void *h, uint32_t inst, uint64_t rs1, uint64_t rs2, uint32_t hart,
     return 0;
 }
 
-uint64_t ffg_faults(void *h) { return static_cast<Shim *>(h)->host.faults; }
+uint64_t ffg_faults(void *h) { return static_cast<Shim *>(h)->host.faults.size(); }
 uint64_t ffg_dma_faults(void *h) { return static_cast<Shim *>(h)->host.dma_faults; }
-const char *ffg_last_fault(void *h) { return static_cast<Shim *>(h)->host.last_fault.c_str(); }
+const char *ffg_last_fault(void *h)
+{
+    const auto &f = static_cast<Shim *>(h)->host.faults;
+    return f.empty() ? "" : f.back().reason.c_str();
+}
+uint64_t ffg_fault_count(void *h) { return ffg_faults(h); }
+
+// Fault i (0 = first): its command id and hart, and its reason copied into reason_buf (NUL terminated,
+// cut to len). Returns 0 when i is out of range.
+int ffg_fault_at(void *h, uint64_t i, uint64_t *cmd_id, uint32_t *hart, char *reason_buf, int len)
+{
+    const auto &f = static_cast<Shim *>(h)->host.faults;
+    if (i >= f.size())
+        return 0;
+    *cmd_id = f[i].command_id;
+    *hart = f[i].hart;
+    if (len > 0)
+        std::snprintf(reason_buf, len, "%s", f[i].reason.c_str());
+    return 1;
+}
 void ffg_destroy(void *h) { delete static_cast<Shim *>(h); }
 }

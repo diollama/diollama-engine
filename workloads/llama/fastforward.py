@@ -2,7 +2,7 @@
 """Fast-forward a llama run from a gem5 SE checkpoint and write gem5 checkpoints, in Unicorn.
 
     fastforward.py CHECKPOINT --exe BENCH --config CONFIG.json --out DIR [--raw [--full]] [--first]
-                   [--init-param N] [--map GUEST=HOST ...]
+                   [--init-param N] [--map GUEST=HOST ...] [--wired-hart N] [--fault-log FILE]
 
 CHECKPOINT is a gem5 checkpoint of the bench: the process before its first instruction
 (riscv_gemmini_se.py --checkpoint-at-start) or after the model load; CONFIG.json is gem5's config
@@ -22,6 +22,11 @@ zeroed and returned on unmap; each clone first takes the pages its child's initS
 executable into; clone, futex and exit as gem5 does them. Threads switch only when one blocks or
 yields, and cycle/time/instret reads return a counter, so runs are deterministic. Values read
 from the clock differ from gem5's: the segments time themselves.
+
+The DioLlama event instruction (custom-0, funct3=3, rd=x0; docs/diollama-sdk.md 4) advances the pc and is
+counted by kind; the coordinator markers (roi, step, layer) are kept in order in Machine.markers and no
+event stream is written. A RoCC command from a hart other than --wired-hart (default 0) stops the run as
+an illegal instruction (7.3). --fault-log writes the Gemmini model faults as JSON (7.5).
 """
 import argparse
 import ctypes
@@ -103,8 +108,13 @@ def clone_leak_pages(elf_path):
     return pages + 1
 
 
-def custom3_sites(elf_path):
-    """Addresses of every custom-3 (opcode 0x7b) instruction in the executable sections, by a linear sweep."""
+EVENT_KINDS = ("version", "roi_begin", "roi_end", "span_begin", "span_end", "step", "layer", "metric", "mark")
+DIO_VERSION = 0x00010000
+
+
+def hook_sites(elf_path):
+    """Addresses of every custom-0 and custom-3 (opcode 0x0b, 0x7b) instruction and counter read in the
+    executable sections, by a linear sweep."""
     with open(elf_path, "rb") as f:
         data = f.read()
     shoff, = struct.unpack_from("<Q", data, 0x28)
@@ -122,16 +132,19 @@ def custom3_sites(elf_path):
                 continue
             if at + 4 <= size:
                 word = struct.unpack_from("<I", data, off + at)[0]
-                # custom-3 (RoCC, m5 ops), or csrrs rd, cycle/time/instret, x0 (rdcycle and kin)
-                if half & 0x7f == 0x7b or (word & 0x000ff07f == 0x00002073 and (word >> 20) in (0xc00, 0xc01, 0xc02)):
+                # custom-0 (event), custom-3 (RoCC, m5 ops), or csrrs rd, cycle/time/instret, x0 (rdcycle and kin)
+                if half & 0x7f in (0x0b, 0x7b) or (word & 0x000ff07f == 0x00002073 and (word >> 20) in (0xc00, 0xc01, 0xc02)):
                     sites.append((addr + at, word))
             at += 4
     return sites
 
 
 class Machine:
-    def __init__(self, cpt_dir, maps, init_param, exe, config):
-        self.sites = custom3_sites(exe)
+    def __init__(self, cpt_dir, maps, init_param, exe, config, wired_hart=0):
+        self.sites = hook_sites(exe)
+        self.wired_hart = wired_hart
+        self.events = {}  # event kind -> executed count, malformed ones included
+        self.markers = []  # coordinator markers in execution order: ("roi_begin",), ("step", n), ("layer", n)
         self.clone_leak = clone_leak_pages(exe)
         self.config = config
         t = time.monotonic()
@@ -234,6 +247,10 @@ class Machine:
         lib.ffg_faults.argtypes = lib.ffg_dma_faults.argtypes = lib.ffg_last_fault.argtypes = [ctypes.c_void_p]
         lib.ffg_faults.restype = lib.ffg_dma_faults.restype = ctypes.c_uint64
         lib.ffg_last_fault.restype = ctypes.c_char_p
+        lib.ffg_fault_count.argtypes = [ctypes.c_void_p]
+        lib.ffg_fault_count.restype = ctypes.c_uint64
+        lib.ffg_fault_at.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
+                                     ctypes.POINTER(ctypes.c_uint32), ctypes.c_char_p, ctypes.c_int]
         self._translate = TRANSLATE(lambda va, write: self.ptable.get(va, -1))
         err = ctypes.create_string_buffer(256)
         params = (ctypes.c_int64 * len(vals))(*vals)
@@ -244,6 +261,29 @@ class Machine:
         self.rocc = 0
         self.checkpoints = 0
         self.counter = 0
+
+    def fault_log(self):
+        out = []
+        for i in range(self.lib.ffg_fault_count(self.gemmini)):
+            cmd, hart, reason = ctypes.c_uint64(), ctypes.c_uint32(), ctypes.create_string_buffer(64)
+            self.lib.ffg_fault_at(self.gemmini, i, ctypes.byref(cmd), ctypes.byref(hart), reason, len(reason))
+            out.append({"engine": "unicorn", "hart": hart.value, "command_id": cmd.value,
+                        "reason": reason.value.decode()})
+        return out
+
+    def event(self, word, rs2):
+        """The DioLlama event (custom-0): counted, markers noted in order, the version checked."""
+        if (word >> 12) & 7 != 3 or word >> 25 or (word >> 7) & 31:
+            raise Stop(f"illegal custom-0 {word:#010x}")
+        tag, payload = rs2 >> 60, rs2 & (1 << 60) - 1
+        kind = EVENT_KINDS[tag] if tag < len(EVENT_KINDS) else f"reserved{tag}"
+        self.events[kind] = self.events.get(kind, 0) + 1
+        if kind == "version" and (payload >> 16 != DIO_VERSION >> 16 or payload & 0xffffffff != payload):
+            raise Stop(f"dio version {payload:#x} is not compatible with {DIO_VERSION:#x}")
+        if kind == "roi_begin" or kind == "roi_end":
+            self.markers.append((kind,))
+        elif kind in ("step", "layer"):
+            self.markers.append((kind, payload & 0xffffffff))
 
     def alloc_page(self):
         # gem5 FreeList::allocate: best fit, the last of equally small ranges.
@@ -539,14 +579,14 @@ class Machine:
             while pid in pids:
                 pid += 1
             if flags & 0x100000:
-                self.vwrite(ptid, b"\0\0\0\0")
+                self.vwrite(ptid, struct.pack("<I", pid))  # gem5 doClone writes the child's pid
             for _ in range(self.clone_leak):
                 self.alloc_page()
             regs = self.save_regs()
             child.update(x=list(regs["x"]), f=list(regs["f"]), pc=regs["pc"], fcsr=regs["fcsr"], status=0, pid=pid,
                          clear_tid=ctid if flags & 0x200000 else 0)
             if flags & 0x1000000:
-                self.vwrite(ctid, b"\0\0\0\0")
+                self.vwrite(ctid, struct.pack("<I", pid))
             if flags & 0x80000:
                 child["x"][4] = tls
             if stack:
@@ -876,6 +916,12 @@ class Machine:
                 uc.reg_write(rc.UC_RISCV_REG_PC, pc + 4)
                 return
             try:
+                if word & 0x7f == 0x0b:
+                    # Before any RoCC path; the operands are registers, not memory.
+                    rs2 = uc.reg_read(rc.UC_RISCV_REG_X0 + ((word >> 20) & 31)) if (word >> 20) & 31 else 0
+                    self.event(word, rs2)
+                    uc.reg_write(rc.UC_RISCV_REG_PC, pc + 4)
+                    return
                 if word & 0x7000 == 0:
                     func = word >> 25
                     uc.reg_write(rc.UC_RISCV_REG_PC, pc + 4)
@@ -890,8 +936,11 @@ class Machine:
                     raise Stop(f"m5 op {func:#x}")
                 rs1 = uc.reg_read(rc.UC_RISCV_REG_X0 + ((word >> 15) & 31)) if (word >> 15) & 31 else 0
                 rs2 = uc.reg_read(rc.UC_RISCV_REG_X0 + ((word >> 20) & 31)) if (word >> 20) & 31 else 0
+                hart = self.threads[self.cur]["cpu"]
+                if hart != self.wired_hart:
+                    raise Stop(f"illegal instruction: RoCC on hart {hart}")
                 rd = ctypes.c_uint64(0)
-                answered = self.lib.ffg_issue(self.gemmini, word, rs1, rs2, self.threads[self.cur]["cpu"], ctypes.byref(rd))
+                answered = self.lib.ffg_issue(self.gemmini, word, rs1, rs2, hart, ctypes.byref(rd))
                 self.rocc += 1
                 if word & 0x4000 and (word >> 7) & 31:
                     if not answered:
@@ -956,8 +1005,10 @@ def main(argv):
                    help="write memory as a sparse raw image gem5 maps copy-on-write, or as an overlay on CHECKPOINT's when that is raw")
     p.add_argument("--full", action="store_true", help="with --raw: write whole images, not overlays on CHECKPOINT's")
     p.add_argument("--first", action="store_true", help="end at the first m5_checkpoint once it is written")
+    p.add_argument("--wired-hart", type=int, default=0, help="the only hart that may issue RoCC commands")
+    p.add_argument("--fault-log", help="write the Gemmini model faults to FILE as JSON")
     a = p.parse_args(argv)
-    m = Machine(a.cpt, dict(x.split("=", 1) for x in a.map), a.init_param, a.exe, a.config)
+    m = Machine(a.cpt, dict(x.split("=", 1) for x in a.map), a.init_param, a.exe, a.config, a.wired_hart)
     while True:
         stop = m.run()
         if stop.get("why") != "checkpoint" or not a.out:
@@ -972,8 +1023,10 @@ def main(argv):
         Path(os.environ["SOCM_FF_SYSLOG"]).write_text("".join(m.syslog))
     ok = stop.get("why") in ("m5 op 0x21", "exit_group 0", "all threads exited") or (a.first and m.checkpoints > 0)
     faults = m.lib.ffg_faults(m.gemmini)
+    if a.fault_log:
+        Path(a.fault_log).write_text(json.dumps(m.fault_log(), indent=1) + "\n")
     print(f"SOCM fastforward {'done' if ok and not faults else 'failed'}: {stop.get('why')}; "
-          f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {faults} Gemmini faults "
+          f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {sum(m.events.values())} events, {faults} Gemmini faults "
           f"{m.lib.ffg_last_fault(m.gemmini).decode()}", flush=True)
     if not ok:
         sys.stderr.write(m.out[2][-2000:].decode(errors="replace"))
