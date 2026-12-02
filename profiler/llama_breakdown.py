@@ -32,14 +32,14 @@ is used.
 
 import argparse
 import json
-from bisect import bisect_left
 import re
 import sys
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyze import UNIT_TRACKS, intersect, length, load_stats, load_trace, stat, union  # noqa: E402
+from analyze import UNIT_TRACKS, intersect, length, load_stats, load_trace, stat, union
 
 LAYER_SUFFIX = re.compile(r"^(.*?)(?:-|_l)(\d+)$")
 BLOCK_MATCH = 0.01
@@ -140,17 +140,22 @@ def npu_view(trace_path):
 
 def npu_in(view, lo, hi):
     """What the NPU did in [lo, hi): busy time, per-unit work, DMA traffic, core waits."""
-    win = [[lo, hi]]
-    out = {"npu_busy_us": length(intersect(view["busy"], win)),
-           "waits_us": {k: length(intersect(v, win)) for k, v in view["waits"].items()},
+    def busy(spans):
+        # The unioned lane is sorted by end. Don't scan its full prefix for every op.
+        first = bisect_right(spans, lo, key=lambda span: span[1])
+        last = bisect_left(spans, hi, lo=first, key=lambda span: span[0])
+        return length(intersect(spans[first:last], [[lo, hi]]))
+
+    out = {"npu_busy_us": busy(view["busy"]),
+           "waits_us": {k: busy(v) for k, v in view["waits"].items()},
            "gemmini_commands": count_in(view["commands"], lo, hi)}
     for unit in UNITS:
-        out[unit] = {"us": length(intersect(view[unit]["busy"], win)),
+        out[unit] = {"us": busy(view[unit]["busy"]),
                      "commands": count_in(view[unit]["starts"], lo, hi)}
     for op in DMA_OPS:
         d = view[op]
         first, last = bisect_left(d["starts"], lo), bisect_left(d["starts"], hi)
-        out[op] = {"us": length(intersect(d["busy"], win)),
+        out[op] = {"us": busy(d["busy"]),
                    "bytes": sum(b for _, _, b, _ in d["spans"][first:last]),
                    "requests": sum(n for _, _, _, n in d["spans"][first:last])}
     out["dma_bytes"] = out["DMA_READ"]["bytes"] + out["DMA_WRITE"]["bytes"]
@@ -365,6 +370,31 @@ def _layer_label(node):
     return "sample" if node["op"] == "SAMPLE" else None
 
 
+def hardware_lanes(view, origin, cpu):
+    """Shared trace projection: ROI-relative hardware intervals and DMA bandwidth bins."""
+    def rel(spans):
+        return [[round(a - origin, 3), round(b - origin, 3)] for a, b in spans]
+
+    lanes = {"cpu": union(cpu)}
+    dma = defaultdict(float)
+    if view:
+        lanes["npu"] = rel(view["busy"])
+        for name in UNITS + DMA_OPS:
+            lanes[name] = rel(view[name]["busy"])
+        lanes["waits"] = rel(union([span for spans in view["waits"].values() for span in spans]))
+        for op in DMA_OPS:
+            for s, e, size, _ in view[op]["spans"]:
+                s, e = s - origin, e - origin
+                first, last = int(s // DMA_BIN_US), int(e // DMA_BIN_US)
+                for i in range(first, last + 1):
+                    part = min(e, (i + 1) * DMA_BIN_US) - max(s, i * DMA_BIN_US)
+                    dma[i] += size * (part / (e - s) if e > s else 1.0)
+    return {
+        "lanes": lanes, "dma_bin_us": DMA_BIN_US,
+        "dma": [[i, round(v)] for i, v in sorted(dma.items()) if v >= 0.5],
+    }
+
+
 def timeline(r, stats_path, trace_path, ftrace_path=None):
     """What ran when over the ROI, in us from its start, for a timeline view.
 
@@ -385,9 +415,6 @@ def timeline(r, stats_path, trace_path, ftrace_path=None):
     def at(us):
         return round(us - origin, 3)
 
-    def rel(spans):
-        return [[at(a), at(b)] for a, b in spans]
-
     steps, layers, nodes, cpu = [], [], [], []
     for st, s, tl in zip(records, r["steps"], clocks):
         steps.append([at(tl.us(st["start"][0])), at(tl.us(st["end"][0])), f'{s["phase"]} {s["step"]}'])
@@ -402,28 +429,13 @@ def timeline(r, stats_path, trace_path, ftrace_path=None):
                 layers[-1][1] = b
             else:
                 layers.append([a, b, label or "input"])
-    lanes = {"cpu": union(cpu)}
-    dma = defaultdict(float)
-    if view:
-        lanes["npu"] = rel(view["busy"])
-        for name in UNITS + DMA_OPS:
-            lanes[name] = rel(view[name]["busy"])
-        lanes["waits"] = rel(union([span for spans in view["waits"].values() for span in spans]))
-        for op in DMA_OPS:
-            for s, e, size, _ in view[op]["spans"]:
-                s, e = s - origin, e - origin
-                first, last = int(s // DMA_BIN_US), int(e // DMA_BIN_US)
-                for i in range(first, last + 1):
-                    part = min(e, (i + 1) * DMA_BIN_US) - max(s, i * DMA_BIN_US)
-                    dma[i] += size * (part / (e - s) if e > s else 1.0)
     stages = {}
     if ftrace_path:
         stages = {name: [[at(a), at(b), top] for a, b, top in spans if b > origin]
                   for name, spans in function_stages(ftrace_path).items()}
     return {
         "has_trace": bool(view), "end": steps[-1][1], "steps": steps, "layers": layers, "nodes": nodes,
-        "lanes": lanes, "stages": stages,
-        "dma_bin_us": DMA_BIN_US, "dma": [[i, round(v)] for i, v in sorted(dma.items()) if v >= 0.5],
+        **hardware_lanes(view, origin, cpu), "stages": stages,
     }
 
 
@@ -436,7 +448,10 @@ def main(argv):
     p.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     p.add_argument("--perfetto", default="", help="write trace + ggml op tracks to this file")
     args = p.parse_args(argv)
-    resolve = lambda name: Path(name) if Path(name).is_absolute() else args.outdir / name  # noqa: E731
+    def resolve(name):
+        path = Path(name)
+        return path if path.is_absolute() else args.outdir / path
+
     records, stats = resolve(args.records), resolve(args.stats)
     trace = resolve(args.trace) if args.trace else None
     r = breakdown(records, stats, trace)

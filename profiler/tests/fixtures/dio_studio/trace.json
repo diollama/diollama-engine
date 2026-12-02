@@ -1,0 +1,9 @@
+[
+  {"ph":"M","name":"thread_name","tid":1,"args":{"name":"LOAD"}},
+  {"ph":"M","name":"thread_name","tid":2,"args":{"name":"EXECUTE"}},
+  {"ph":"X","name":"mvin","tid":1,"ts":1013772,"dur":2},
+  {"ph":"X","name":"compute","tid":2,"ts":1013773,"dur":2},
+  {"ph":"b","name":"DMA_READ","id":"read","ts":1013774,"args":{"bytes":256,"requests":2}},
+  {"ph":"e","name":"DMA_READ","id":"read","ts":1013776},
+  {"ph":"X","name":"fence","tid":16,"ts":1013775,"dur":1}
+]
