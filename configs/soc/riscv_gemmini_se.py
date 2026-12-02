@@ -34,12 +34,44 @@ switch; atomic cycle counts are not timing.
 """
 
 import argparse
+import importlib.util
 import sys
+from pathlib import Path
+from struct import error as StructError
 
 import m5
 from m5.objects import *
 
 from gemmini_options import add_gemmini_options, gemmini_overrides
+
+
+def dio_preflight(binary: str, instrumentation: bool,
+                  gemmini: GemminiRocc) -> int:
+    """Check the ELF against actual SimObject parameters before launch."""
+    path = Path(__file__).resolve().parents[2] / "sdk/tools/dio_preflight.py"
+    spec = importlib.util.spec_from_file_location("dio_preflight", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load DioLlama preflight from {path}")
+    preflight = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preflight)
+    try:
+        effective_npu = None
+        if preflight.read_npu_profile(binary) is not None:
+            config = preflight.npu_config
+            fields = {"isa_revision": config.ISA_GEMMINI_AISA_V1,
+                      "wired_hart": int(gemmini.host_context)}
+            fields.update({key: getattr(gemmini, key)
+                           for key in config.CONFIG_FIELDS
+                           if key not in fields})
+            effective_npu = config.build_config(overrides=fields)
+        preflight.check(binary, instrumentation, effective_npu)
+        info = preflight.read_build_info(binary) if instrumentation else None
+        return info["sdk_version"] if info else 0
+    except (preflight.PreflightError, ValueError, OSError, StructError,
+            IndexError) as err:
+        print(f"DIO preflight failed: {err}", file=sys.stderr)
+        sys.exit(2)
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--cpu", choices=["atomic", "minor", "timing", "o3"],
@@ -49,6 +81,8 @@ parser.add_argument("--switch-to", choices=["minor", "timing", "o3"], default=""
                          "m5_work_begin")
 parser.add_argument("--env", action="append", default=[],
                     help="SE mode: KEY=VALUE environment of the program")
+parser.add_argument("--instrumentation", choices=["on", "off"], default="off",
+                    help="record DioLlama SDK events from a matching ELF")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--rocket", action="store_true",
                     help="shape the Minor core like Rocket (needs --cpu minor)")
@@ -160,6 +194,18 @@ system.gemmini = GemminiRocc(
                               serial=args.serial,
                               host_context=0,
                               **gemmini_overrides(args))
+
+instrumentation = args.instrumentation == "on"
+sdk_version = dio_preflight(args.binary, instrumentation, system.gemmini)
+if instrumentation:
+    if args.bare_metal:
+        print("DIO preflight failed: instrumentation requires SE mode",
+              file=sys.stderr)
+        sys.exit(2)
+    system.dio_events = DioEventRecorder(
+        wired_hart=int(system.gemmini.host_context),
+        sdk_version=sdk_version,
+    )
 
 if args.caches:
     for cpu in system.cpu:

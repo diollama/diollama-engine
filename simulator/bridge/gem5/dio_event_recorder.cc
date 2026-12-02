@@ -1,0 +1,234 @@
+/*
+ * Copyright (c) 2026 Ajou University AISA Lab
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met: redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer;
+ * redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution;
+ * neither the name of the copyright holders nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include "bridge/gem5/dio_event_recorder.hh"
+
+#include <array>
+#include <limits>
+#include <optional>
+#include <string_view>
+
+#include "base/bitfield.hh"
+#include "base/output.hh"
+#include "base/stats/info.hh"
+#include "base/trace.hh"
+#include "cpu/base.hh"
+#include "cpu/thread_context.hh"
+#include "debug/DioEvents.hh"
+#include "mem/se_translating_port_proxy.hh"
+#include "params/DioEventRecorder.hh"
+#include "sim/cur_tick.hh"
+#include "sim/full_system.hh"
+#include "sim/sim_exit.hh"
+#include "sim/system.hh"
+
+namespace gem5
+{
+
+namespace
+{
+
+enum Tag
+{
+    Version, RoiBegin, RoiEnd, SpanBegin, SpanEnd, Step, Layer, Metric, Mark
+};
+
+constexpr std::array<const char *, 9> Kinds = {
+    "version", "roi_begin", "roi_end", "span_begin", "span_end", "step",
+    "layer", "metric", "mark"
+};
+constexpr std::array<std::string_view, 9> FixedNames = {
+    "dio.version", "dio.roi", "dio.roi", "", "", "dio.step", "dio.layer",
+    "", ""
+};
+
+std::optional<std::string_view>
+readName(ThreadContext *tc, Addr va, std::array<char, 64> &buf)
+{
+    if (FullSystem || !va)
+        return std::nullopt;
+    SETranslatingPortProxy proxy(tc, SETranslatingPortProxy::Never);
+    bool component_start = true;
+    for (size_t i = 0; i < buf.size(); ++i) {
+        if (va > std::numeric_limits<Addr>::max() - i ||
+            !proxy.tryReadBlob(va + i, &buf[i], 1)) {
+            return std::nullopt;
+        }
+        const char c = buf[i];
+        if (c == '\0') {
+            if (!component_start)
+                return std::string_view(buf.data(), i);
+            break;
+        }
+        const bool letter = c >= 'a' && c <= 'z';
+        if (component_start ? !letter :
+            !(letter || (c >= '0' && c <= '9') || c == '_' || c == '.')) {
+            break;
+        }
+        component_start = c == '.';
+    }
+    return std::nullopt;
+}
+
+} // anonymous namespace
+
+DioEventRecorder::DioEventRecorder(const Params &p)
+    : SimObject(p), system(p.system), wiredHart(p.wired_hart),
+      sdkVersion(p.sdk_version), stats(this)
+{
+}
+
+DioEventRecorder::~DioEventRecorder()
+{
+    RiscvISA::registerDioEventSink(system, nullptr);
+}
+
+void
+DioEventRecorder::init()
+{
+    SimObject::init();
+    out.open(simout.resolve(params().file));
+    fatal_if(!out, "%s: cannot open event file %s", name(), params().file);
+    out << "tick\thart\tkind\tname\tvalue\n";
+    RiscvISA::registerDioEventSink(system, this);
+    registerExitCallback([this] { flush(); });
+}
+
+void
+DioEventRecorder::flush()
+{
+    out.flush();
+    fatal_if(!out, "%s: cannot write event file %s", name(), params().file);
+}
+
+DrainState
+DioEventRecorder::drain()
+{
+    flush();
+    return DrainState::Drained;
+}
+
+DioEventRecorder::EventStats::EventStats(statistics::Group *parent)
+    : statistics::Group(parent),
+      ADD_STAT(events, statistics::units::Count::get(), "Valid DIO events"),
+      ADD_STAT(badEvents, statistics::units::Count::get(),
+               "Malformed DIO events")
+{
+}
+
+void
+DioEventRecorder::badEvent(ThreadContext *tc, const char *reason)
+{
+    ++stats.badEvents;
+    DPRINTF(DioEvents, "hart %u: dropping DIO event: %s\n",
+            tc->contextId(), reason);
+}
+
+void
+DioEventRecorder::snapshotCounters(Tick tick)
+{
+    auto write = [&](ContextID hart, const char *stat, Counter value) {
+        out << tick << '\t' << hart << "\tcounter\tdio.counter."
+            << stat << '\t' << value << '\n';
+    };
+    for (auto *tc : system->threads) {
+        const auto *cpu = tc->getCpuPtr();
+        write(tc->contextId(), "cycles", cpu->baseStats.numCycles.value());
+        write(tc->contextId(), "insts", cpu->totalInsts());
+    }
+    if (const auto *commands = dynamic_cast<const statistics::ScalarInfo *>(
+            system->resolveStat("gemmini.commands"))) {
+        write(wiredHart, "gemmini_commands", commands->value());
+    }
+}
+
+void
+DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
+{
+    const auto tag = bits(word, 63, 60);
+    const auto payload = bits(word, 59, 0);
+    if (tag >= Kinds.size())
+        return badEvent(tc, "reserved tag");
+    if (tag == Version || tag == Step || tag == Layer) {
+        if (payload > std::numeric_limits<uint32_t>::max())
+            return badEvent(tc, "payload exceeds 32 bits");
+        if (tag == Version && sdkVersion && payload != sdkVersion)
+            return badEvent(tc, "version differs from ELF declaration");
+    } else if (tag != Metric && payload != 0) {
+        return badEvent(tc, "nonzero reserved payload");
+    }
+
+    std::array<char, 64> buf;
+    const auto guest_name = readName(tc, name_va, buf);
+    if (!guest_name)
+        return badEvent(tc, "unreadable or invalid name");
+    const auto fixed = FixedNames[tag];
+    if (fixed.empty() ? (*guest_name == "dio" ||
+                         guest_name->substr(0, 4) == "dio.") :
+                        *guest_name != fixed) {
+        return badEvent(tc, "incorrect built-in or reserved name");
+    }
+
+    const auto &event_name = *names.emplace(*guest_name).first;
+    const auto hart = tc->contextId();
+    // If restored inside an ROI, its prior stack is not in this shard.
+    // Leave unmatched endpoints for the segment reader to reconcile.
+    if (tag == RoiBegin) {
+        inRoi = true;
+    } else if (tag == SpanBegin) {
+        spans[hart].push_back(&event_name);
+    } else if (tag == SpanEnd) {
+        auto &stack = spans[hart];
+        if (!stack.empty()) {
+            if (stack.back() != &event_name)
+                return badEvent(tc, "span end does not match open span");
+            stack.pop_back();
+        } else if (inRoi) {
+            return badEvent(tc, "span end without matching begin");
+        }
+    } else if (tag == RoiEnd) {
+        for (const auto &entry : spans) {
+            if (!entry.second.empty())
+                return badEvent(tc, "ROI end with open spans");
+        }
+        inRoi = false;
+        spans.clear();
+    }
+
+    const auto tick = curTick();
+    if (tag == RoiEnd)
+        snapshotCounters(tick);
+    const int64_t value = tag == Metric ? sext<60>(payload) : payload;
+    out << tick << '\t' << hart << '\t' << Kinds[tag] << '\t'
+        << event_name << '\t' << value << '\n';
+    if (tag == Step)
+        snapshotCounters(tick);
+    ++stats.events;
+}
+
+} // namespace gem5

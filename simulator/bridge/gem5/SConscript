@@ -5,6 +5,10 @@ Source('npu_bridge.cc')
 Source('address_space.cc')
 
 if env['CONF']['USE_RISCV_ISA']:
+    SimObject('DioEventRecorder.py', sim_objects=['DioEventRecorder'],
+              tags='riscv isa')
+    Source('dio_event_recorder.cc', tags='riscv isa')
+    DebugFlag('DioEvents', tags='riscv isa')
     SimObject('GemminiRocc.py', sim_objects=['GemminiRocc'], tags='riscv isa')
     Source('rocc_frontend.cc', tags='riscv isa')
     Source('riscv_address_space.cc', tags='riscv isa')
