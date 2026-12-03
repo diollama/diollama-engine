@@ -116,12 +116,14 @@ class DioStudioTest(unittest.TestCase):
         self.assertEqual(detail["lanes"]["harts"], {"1": [[9998, 10005, 1], [10005, 10015, 0], [10015, 10017, 1]]})
         self.assertEqual(detail["lane_busy_us"]["harts"], {"1": 9})
 
-    def test_guest_keeps_trace_inputs_until_all_artifacts_are_written(self) -> None:
+    def test_guest_preserves_inputs_on_failure_and_archives_events_on_success(self) -> None:
         repo = Path(__file__).resolve().parents[2]
         guest = repo / "app/studio/service/guest/llama_report.py"
         with TemporaryDirectory() as temp:
             home = Path(temp)
-            copyfile(FIXTURE / "diollama-events.tsv", home / dio_studio.EVENTS)
+            plain = home / dio_events.EVENTS
+            archive = plain.with_suffix(".tsv.gz")
+            copyfile(FIXTURE / "diollama-events.tsv", plain)
             copyfile(FIXTURE / "trace.json", home / "trace.json")
             shard = home / "seg/s0/npu-view.json"
             shard.parent.mkdir(parents=True)
@@ -134,13 +136,18 @@ class DioStudioTest(unittest.TestCase):
             self.assertIn(b"IsADirectoryError", failed.stderr)
             self.assertTrue((home / "trace.json").exists())
             self.assertTrue(shard.exists())
+            self.assertTrue(plain.exists())
+            self.assertFalse(archive.exists())
 
             blocked.rmdir()
             run(command, capture_output=True, check=True)
             self.assertFalse((home / "trace.json").exists())
             self.assertFalse(shard.exists())
+            self.assertFalse(plain.exists())
+            self.assertEqual(dio_events.parse(archive), self.rows)
+            run(command, capture_output=True, check=True)  # Report again using only the gzip artifact.
 
-    def test_core_wait_overrides_run_on_issuing_hart_only_and_lod_keeps_exact_totals(self) -> None:
+    def test_core_wait_overrides_run_and_idle_on_issuing_hart_and_lod_keeps_exact_totals(self) -> None:
         rows = [
             dio_events.Row(tick, hart, kind, name, 0, i)
             for i, (tick, hart, kind, name) in enumerate([
@@ -164,14 +171,14 @@ class DioStudioTest(unittest.TestCase):
 
         self.assertEqual(report["core_states"], {
             "0": {"run_pct": 100, "wait_pct": 0, "idle_pct": 0},
-            "2": {"run_pct": 10.001, "wait_pct": 0.003, "idle_pct": 89.996},
+            "2": {"run_pct": 10.001, "wait_pct": 0.006, "idle_pct": 89.993},
         })
         self.assertEqual(overview["lanes"]["cores"], {
             "0": [[0, 100000, "run"]], "2": [[0, 10000, "run"], [10000, 100000, "idle"]],
         })
-        self.assertEqual(overview["lane_busy_us"]["cores"]["2"], {"run": 10001, "wait": 3, "idle": 89996})
+        self.assertEqual(overview["lane_busy_us"]["cores"]["2"], {"run": 10001, "wait": 6, "idle": 89993})
         self.assertEqual(detail["lanes"]["cores"], {
             "0": [[9998, 10008, "run"]],
-            "2": [[9998, 10001, "run"], [10001, 10004, "wait"], [10004, 10008, "idle"]],
+            "2": [[9998, 10001, "run"], [10001, 10007, "wait"], [10007, 10008, "idle"]],
         })
-        self.assertEqual(detail["lane_busy_us"]["cores"]["2"], {"run": 3, "wait": 3, "idle": 4})
+        self.assertEqual(detail["lane_busy_us"]["cores"]["2"], {"run": 3, "wait": 6, "idle": 1})

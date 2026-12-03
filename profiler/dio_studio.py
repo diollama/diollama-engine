@@ -12,7 +12,6 @@ from llama_breakdown import aggregate, hardware_lanes, hardware_perfetto, npu_in
 from npu_summary import trace_input
 from studio_timeline import write_timeline
 
-EVENTS = "diollama-events.tsv"
 FORMAT = "diollama"
 
 
@@ -62,7 +61,7 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     if problems:
         raise dio_events.FormatError(problems[0])
     if not rows or rows[-1].kind != "roi_end" or sum(row.kind == "roi_begin" for row in rows) != 1:
-        raise dio_events.FormatError("Expected one complete llama ROI in diollama-events.tsv.")
+        raise dio_events.FormatError("Expected one complete llama ROI in the event file.")
     _, _, layers = dio_events.intervals([row for row in rows if row.kind in ("step", "layer", "roi_end")
                                         and (row.kind != "layer" or row.hart == 0)])
     origin, stop = dio_events.roi_bounds(rows)
@@ -190,7 +189,7 @@ def write_reports(run: Path, prefix: str, model: Path | None = None, prompt: str
     stats, simout = (run / name for name in ("stats.txt", "simout.txt"))
     freq = stat(load_stats(stats)[0], "simFreq") if stats.is_file() else 0.0
     freq = int(freq) or 10**12
-    report, timeline = build(dio_events.parse(run / EVENTS),
+    report, timeline = build(dio_events.parse(dio_events.event_path(run)),
                              simout.read_text(errors="replace") if simout.is_file() else "",
                              prefix, trace_input(run), freq)
     add_text(report, model, prefix, prompt)

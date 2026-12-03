@@ -8,6 +8,7 @@ parse() rejects what the format forbids; validate() reports what a well-formed f
 the shards of a segmented run, each moved to follow the previous one's end.
 """
 
+import gzip
 import re
 import sys
 from bisect import bisect_right
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Literal
 
 HEADER = "tick\thart\tkind\tname\tvalue"
+EVENTS = "diollama-events.tsv"
 KINDS = {"version", "roi_begin", "roi_end", "span_begin", "span_end", "step", "layer", "metric", "mark", "counter",
          "sample", "state"}
 SAMPLE_DURATION = "dio.sample.duration_ticks"
@@ -41,9 +43,18 @@ class FormatError(ValueError):
     pass
 
 
+def event_path(directory: Path) -> Path:
+    """Prefer the finalized gzip artifact, falling back to the recorder's plain TSV."""
+    plain = directory / EVENTS
+    compressed = plain.with_suffix(".tsv.gz")
+    return compressed if compressed.is_file() else plain
+
+
 def parse(path):
     """The rows of an event file; FormatError (with the line number) for anything the format forbids."""
-    lines = Path(path).read_bytes().decode("utf-8").split("\n")
+    path = Path(path)
+    with (gzip.open if path.suffix == ".gz" else open)(path, "rb") as stream:
+        lines = stream.read().decode("utf-8").split("\n")
     if lines[-1] == "":
         lines.pop()
     if not lines or lines[0] != HEADER:
@@ -160,7 +171,7 @@ def core_intervals(
     rows: Sequence[Row], bounds: tuple[int, int],
     waits: Mapping[str, Sequence[tuple[int, int]]],
 ) -> dict[str, list[CoreInterval]]:
-    """Overlay each hart's unioned wait ticks on its active state, never its idle state."""
+    """Overlay each hart's unioned wait ticks on both run and idle."""
     begin, end = bounds
     observations: dict[str, dict[int, CoreState]] = {}
     for row in rows:
@@ -183,14 +194,13 @@ def core_intervals(
         ticks = [*events, end]
         for a, b in pairwise(ticks):
             state = events[a]
-            if state == "run":
-                i = bisect_right(hart_waits, a, key=lambda span: span[1])
-                while i < len(hart_waits) and hart_waits[i][0] < b:
-                    w, stop = hart_waits[i]
-                    emit(a, w, "run")
-                    emit(max(a, w), min(b, stop), "wait")
-                    a = min(b, stop)
-                    i += 1
+            i = bisect_right(hart_waits, a, key=lambda span: span[1])
+            while i < len(hart_waits) and hart_waits[i][0] < b:
+                w, stop = hart_waits[i]
+                emit(a, w, state)
+                emit(max(a, w), min(b, stop), "wait")
+                a = min(b, stop)
+                i += 1
             emit(a, b, state)
         cores[hart] = lane
     return cores
