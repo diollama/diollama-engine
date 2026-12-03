@@ -39,15 +39,9 @@ if [ "${DIO:-0}" = 1 ]; then
 fi
 NPU_PRESET=${NPU_PRESET:-gemmini-int8-d16-rocc}
 
-# With the Gemmini backend's OpenMP on, ggml's CPU backend uses OpenMP too, so the two share one
-# thread team: gem5 SE gives each thread a core of its own and has no core to start an extra one.
-shared_team=()
-for arg in "$@"; do
-    [[ $arg == -DGGML_GEMMINI_ENABLE_OPENMP=ON ]] && shared_team=(-DGGML_OPENMP=ON)
-done
 NPU_PRESET=$NPU_PRESET BUILD_DIR=$lib_dir \
     LOG_CYCLE=${LOG_CYCLE:-0} LOG_DEBUG=${LOG_DEBUG:-0} \
-    bash "$src/build-riscv.sh" static "$@" "${shared_team[@]}" "${dio[@]}"
+    bash "$src/build-riscv.sh" static "$@" "${dio[@]}"
 
 cxx=$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")$/\1/p' "$lib_dir"/CMakeFiles/*/CMakeCXXCompiler.cmake | head -1)
 mapfile -t libs < <(find "$lib_dir" -name 'lib*.a' | sort)
@@ -56,7 +50,16 @@ omp=()
 if grep -qa GOMP_parallel "${libs[@]}"; then
     omp=(-fopenmp)
 fi
-"$cxx" -O2 -std=c++17 -static "${omp[@]}" "${dio_cxx[@]}" \
+# With GGML_GEMMINI_DEDICATED_ISSUER the backend runs the application's main on a worker and keeps
+# hart 0 for RoCC issue only; that takes over the process entry, which only the final link can do.
+issuer=()
+if grep -qx 'GGML_GEMMINI_DEDICATED_ISSUER:BOOL=ON' "$lib_dir/CMakeCache.txt"; then
+    issuer=(-Wl,--wrap=main)
+    if [ "${DIO:-0}" = 1 ]; then
+        issuer+=(-include "$src/ggml/src/ggml-gemmini/issuer-dio.h")
+    fi
+fi
+"$cxx" -O2 -std=c++17 -static "${omp[@]}" "${dio_cxx[@]}" "${issuer[@]}" \
     -I"$src/include" -I"$src/ggml/include" -I"$here" \
     "$here/diollama_bench.cpp" -o "$out/$bench" \
     -Wl,--start-group "${libs[@]}" -Wl,--end-group -lpthread -lm
