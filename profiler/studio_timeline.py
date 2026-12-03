@@ -92,6 +92,66 @@ def _spans(spans, gap):
     ], key=lambda row: row["begin_us"])
 
 
+def _open_spans(spans):
+    """One hart's time under its spans as (begin, end, names) stretches, the outermost name first."""
+    edges = []
+    for row in spans:
+        a, b = row["begin_us"], row["end_us"]
+        if a < b:
+            edges += [(a, 1, row["depth"], row["name"]), (b, 0, -row["depth"], row["name"])]
+    # Spans nest on a hart: at one time ends sort before begins, deeper ends and shallower begins first.
+    edges.sort()
+    out, names, at = [], [], 0.0
+    for time, begins, _, name in edges:
+        if names and time > at:
+            out.append((at, time, tuple(names)))
+        at = time
+        if begins:
+            names.append(name)
+        else:
+            names.pop()
+    return out
+
+
+def _core_profile(cores, spans, width):
+    """Split each span-emitting core's exact time per overview cell by its state and open spans.
+
+    A stack is [state, *open span names from the outermost in]; a cell is [index, {stack index: us}].
+    The overview's core rows keep one state per cell, so this is what its shares can be read from.
+    """
+    by_hart = defaultdict(list)
+    for row in spans:
+        by_hart[str(row["hart"])].append(row)
+    stacks, profile = {}, {}
+    for hart, rows in cores.items():
+        if hart not in by_hart:
+            continue
+        stretches = _open_spans(by_hart[hart])
+        cells = defaultdict(lambda: defaultdict(float))
+        first = 0
+        for a, b, state in rows:
+            while first < len(stretches) and stretches[first][1] <= a:
+                first += 1
+            at, i = a, first
+            while at < b:
+                if i < len(stretches) and stretches[i][0] <= at:
+                    stop, names = min(b, stretches[i][1]), stretches[i][2]
+                    i += 1
+                else:
+                    stop, names = (min(b, stretches[i][0]) if i < len(stretches) else b), ()
+                stack = stacks.setdefault((state, *names), len(stacks))
+                for index in range(floor(at / width), ceil(stop / width)):
+                    lo, hi = max(at, index * width), min(stop, (index + 1) * width)
+                    if hi > lo:
+                        cells[index][stack] += hi - lo
+                at = stop
+        profile[hart] = [
+            [index, {stack: us for stack, total in sums.items() if (us := round(total, 3))}]
+            for index, sums in sorted(cells.items())
+        ]
+    return {"stacks": [list(stack) for stack in stacks], "cell_us": width, "cores": profile}
+
+
 def write_timeline(run, timeline):
     """Store each interval intact in every chunk it overlaps, in source order."""
     width = 10_000  # us
@@ -156,6 +216,9 @@ def write_timeline(run, timeline):
             key: {state: fsum(b - a for a, b, s in rows if s == state) for state in CORE_STATES}
             for key, rows in cores.items()
         }
+        profile = _core_profile(cores, timeline.get("spans", []), gap)
+        if profile["cores"]:
+            overview["core_profile"] = profile
     if "spans" in timeline:
         overview["spans"] = _spans(timeline["spans"], gap)
     path = run / "timeline.json.tmp"

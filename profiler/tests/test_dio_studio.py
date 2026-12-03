@@ -238,3 +238,39 @@ class DioStudioTest(unittest.TestCase):
             "2": [[9998, 10001, "run"], [10001, 10007, "wait"], [10007, 10008, "idle"]],
         })
         self.assertEqual(detail["lane_busy_us"]["cores"]["2"], {"run": 3, "wait": 6, "idle": 1})
+
+    def test_overview_profiles_a_span_emitting_core_by_state_and_open_spans(self) -> None:
+        def span(name: str, depth: int, begin: int, end: int) -> dict:
+            return {"name": name, "hart": 0, "depth": depth, "begin_us": begin, "end_us": end}
+
+        timeline = {
+            "end": 20_000, "steps": [[0, 20_000, "prefill 0"]], "layers": [], "nodes": [], "stages": {},
+            "dma": [], "dma_bin_us": 1,
+            "lanes": {"cores": {
+                "0": [[0, 10_000, "run"], [10_000, 14_000, "wait"], [14_000, 20_000, "run"]],
+                "1": [[0, 20_000, "idle"]],
+            }},
+            # The zero-length span opens nothing; siblings meet at 8002, inside a 5 us cell.
+            "spans": [span("npu.issue", 0, 2_000, 18_000), span("inner", 1, 4_000, 8_002),
+                      span("next", 1, 8_002, 9_000), span("empty", 1, 9_500, 9_500)],
+        }
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            write_timeline(home, timeline)
+            overview = read_timeline(home)["timeline"]
+        profile = overview["core_profile"]
+        self.assertEqual(profile["cell_us"], 5)
+        self.assertEqual(list(profile["cores"]), ["0"])
+        totals: dict[tuple[str, ...], float] = {}
+        for _, cell in profile["cores"]["0"]:
+            for stack, us in cell.items():
+                key = tuple(profile["stacks"][int(stack)])
+                totals[key] = totals.get(key, 0) + us
+        self.assertEqual(totals, {
+            ("run",): 4_000, ("run", "npu.issue"): 7_000, ("run", "npu.issue", "inner"): 4_002,
+            ("run", "npu.issue", "next"): 998, ("wait", "npu.issue"): 4_000,
+        })
+        seam = dict(profile["cores"]["0"])[1600]
+        self.assertEqual({tuple(profile["stacks"][int(stack)]): us for stack, us in seam.items()},
+                         {("run", "npu.issue", "inner"): 2, ("run", "npu.issue", "next"): 3})
+        self.assertEqual(overview["lane_busy_us"]["cores"]["0"], {"run": 16_000, "wait": 4_000, "idle": 0})
