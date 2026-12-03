@@ -102,12 +102,19 @@ DioEventRecorder::DioEventRecorder(const Params &p)
     : SimObject(p), system(p.system), wiredHart(p.wired_hart),
       sdkVersion(p.sdk_version), switchStep(p.switch_step),
       switchLayer(p.switch_layer), exitStep(p.exit_step),
-      exitLayer(p.exit_layer), currentStep(p.initial_step), stats(this)
+      exitLayer(p.exit_layer), currentStep(p.initial_step),
+      recordStates(p.record_states), samplePeriod(p.sample_period),
+      sampleEvent([this] {
+          sample();
+          schedule(sampleEvent, curTick() + samplePeriod);
+      }, name() + ".sample", false, Event::Progress_Event_Pri), stats(this)
 {
 }
 
 DioEventRecorder::~DioEventRecorder()
 {
+    if (sampleEvent.scheduled())
+        deschedule(sampleEvent);
     RiscvISA::registerDioEventSink(system, nullptr);
 }
 
@@ -171,6 +178,91 @@ DioEventRecorder::snapshotCounters(Tick tick)
 }
 
 void
+DioEventRecorder::HartSample::account(Tick tick)
+{
+    if (active)
+        activeTicks += tick - lastChange;
+    lastChange = tick;
+}
+
+void
+DioEventRecorder::writeState(const HartSample &hart)
+{
+    out << curTick() << '\t' << hart.hart << "\tstate\tdio.state."
+        << (hart.active ? "run" : "idle") << "\t0\n";
+}
+
+void
+DioEventRecorder::startActivity(bool restoredRoi, bool allowSamples)
+{
+    const bool collectSamples = allowSamples && samplePeriod;
+    if ((!recordStates && !collectSamples) || (!inRoi && !restoredRoi) ||
+        !sampledHarts.empty())
+        return;
+
+    sampling = collectSamples;
+    sampleBegin = curTick();
+    // This SE runner uses one thread context per CPU. Sleeping is gem5's
+    // CPU suspend/wake probe, not an inference from low IPC or guest spans.
+    sampledHarts.reserve(system->threads.size());
+    for (auto *tc : system->threads) {
+        auto *cpu = tc->getCpuPtr();
+        auto &hart = sampledHarts.emplace_back(HartSample{
+            tc->contextId(), cpu, sampling ? cpu->totalInsts() : 0, 0, sampleBegin,
+            tc->status() == ThreadContext::Active, nullptr
+        });
+        hart.listener = cpu->getProbeManager()->connect<ProbeListenerArgFunc<bool>>(
+            "Sleeping", [this, &hart](const bool &sleeping) {
+                if (hart.active == !sleeping)
+                    return;
+                if (sampling)
+                    hart.account(curTick());
+                hart.active = !sleeping;
+                if (recordStates)
+                    writeState(hart);
+            });
+        if (recordStates)
+            writeState(hart);
+    }
+    if (sampling)
+        schedule(sampleEvent, sampleBegin + samplePeriod);
+}
+
+void
+DioEventRecorder::sample()
+{
+    const Tick end = curTick();
+    if (end == sampleBegin)
+        return;
+    out << end << "\t0\tsample\tdio.sample.duration_ticks\t"
+        << end - sampleBegin << '\n';
+    for (auto &hart : sampledHarts) {
+        hart.account(end);
+        const auto insts = hart.cpu->totalInsts();
+        out << end << '\t' << hart.hart << "\tsample\tdio.sample.insts\t"
+            << insts - hart.insts << '\n'
+            << end << '\t' << hart.hart
+            << "\tsample\tdio.sample.active_ticks\t" << hart.activeTicks << '\n';
+        hart.insts = insts;
+        hart.activeTicks = 0;
+    }
+    sampleBegin = end;
+}
+
+void
+DioEventRecorder::stopActivity()
+{
+    if (sampledHarts.empty())
+        return;
+    if (sampleEvent.scheduled()) {
+        deschedule(sampleEvent);
+        sample();
+    }
+    sampledHarts.clear();
+    flush();
+}
+
+void
 DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
 {
     const auto tag = bits(word, 63, 60);
@@ -219,6 +311,7 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
             if (!entry.second.empty())
                 return badEvent(tc, "ROI end with open spans");
         }
+        stopActivity();
         inRoi = false;
         spans.clear();
     }
@@ -229,6 +322,8 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
     const int64_t value = tag == Metric ? sext<60>(payload) : payload;
     out << tick << '\t' << hart << '\t' << Kinds[tag] << '\t'
         << event_name << '\t' << value << '\n';
+    if (tag == RoiBegin)
+        startActivity(false, true);
     if (tag == Step)
         snapshotCounters(tick);
     ++stats.events;

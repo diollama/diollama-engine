@@ -37,12 +37,15 @@
 
 #include "arch/riscv/dio_event.hh"
 #include "base/statistics.hh"
+#include "sim/eventq.hh"
+#include "sim/probe/probe.hh"
 #include "sim/sim_object.hh"
 
 namespace gem5
 {
 
 struct DioEventRecorderParams;
+class BaseCPU;
 
 class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
 {
@@ -53,6 +56,8 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     void init() override;
     DrainState drain() override;
     void event(ThreadContext *tc, uint64_t name_va, uint64_t word) override;
+    void stopActivity();
+    void startActivity(bool restoredRoi, bool allowSamples);
 
   private:
     System *const system;
@@ -68,6 +73,25 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     std::unordered_map<ContextID, std::vector<const std::string *>> spans;
     bool inRoi = false;
 
+    struct HartSample
+    {
+        ContextID hart;
+        BaseCPU *cpu;
+        Counter insts;
+        Tick activeTicks = 0;
+        Tick lastChange;
+        bool active;
+        ProbeListenerPtr<ProbeListenerArgFunc<bool>> listener;
+
+        void account(Tick tick);
+    };
+    const bool recordStates;
+    const Tick samplePeriod;
+    bool sampling = false;
+    EventFunctionWrapper sampleEvent;
+    Tick sampleBegin = 0;
+    std::vector<HartSample> sampledHarts;
+
     struct EventStats : public statistics::Group
     {
         explicit EventStats(statistics::Group *parent);
@@ -76,6 +100,8 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     } stats;
 
     void flush();
+    void sample();
+    void writeState(const HartSample &hart);
     void snapshotCounters(Tick tick);
     void badEvent(ThreadContext *tc, const char *reason);
 };

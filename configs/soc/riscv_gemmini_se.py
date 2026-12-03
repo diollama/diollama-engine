@@ -100,6 +100,10 @@ parser.add_argument("--env", action="append", default=[],
                     help="SE mode: KEY=VALUE environment of the program")
 parser.add_argument("--instrumentation", choices=["on", "off"], default="off",
                     help="record DioLlama SDK events from a matching ELF")
+parser.add_argument("--dio-states", choices=["on", "off"], default="on",
+                    help="record exact per-hart ROI state transitions (instrumentation on)")
+parser.add_argument("--dio-sample-ns", type=int, default=0,
+                    help="per-hart ROI activity sample period in simulated ns (0 disables)")
 parser.add_argument("--dio-switch-at", type=dio_marker, metavar="S[.L]",
                     help="switch at this coordinator marker (instrumentation on)")
 parser.add_argument("--dio-exit-at", type=dio_marker, metavar="S[.L]",
@@ -164,6 +168,8 @@ parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 if args.num_cores < 1:
     parser.error("--num-cores must be at least 1")
+if args.dio_sample_ns < 0:
+    parser.error("--dio-sample-ns must be nonnegative")
 instrumentation = args.instrumentation == "on"
 first_marker = args.dio_switch_at or args.dio_exit_at
 if first_marker is not None and not instrumentation:
@@ -229,6 +235,8 @@ if instrumentation:
     system.dio_events = DioEventRecorder(
         wired_hart=int(system.gemmini.host_context),
         sdk_version=sdk_version,
+        record_states=args.dio_states == "on",
+        sample_period=f"{args.dio_sample_ns}ns",
         switch_step=(args.dio_switch_at or (-1, -1))[0],
         switch_layer=(args.dio_switch_at or (-1, -1))[1],
         exit_step=(args.dio_exit_at or (-1, -1))[0],
@@ -350,6 +358,7 @@ while True:
     event = m5.simulate()
     cause = event.getCause()
     if cause == "dio_exit":
+        system.dio_events.stopActivity()
         print(f"Exiting @ tick {m5.curTick()} because dio exit (code 0)")
         sys.exit(0)
     if cause in ("workbegin", "dio_switch"):
@@ -358,7 +367,17 @@ while True:
         m5.stats.reset()
         if (switch_cpus and not switched
                 and (cause == "dio_switch" or args.dio_switch_at is None)):
+            restored_roi = bool(args.restore and cause == "dio_switch")
+            if instrumentation:
+                system.dio_events.stopActivity()
+                # The cut owns the drain ticks before switchCpus finishes.
+                if restored_roi:
+                    system.dio_events.startActivity(True, False)
             m5.switchCpus(system, list(zip(system.cpu, switch_cpus)))
+            if instrumentation:
+                if restored_roi:
+                    system.dio_events.stopActivity()
+                system.dio_events.startActivity(restored_roi, True)
             switched = True
             tick = boundary_tick if cause == "dio_switch" else m5.curTick()
             print(f"DIOLLAMA switched to {args.switch_to} @ tick {tick}")

@@ -245,6 +245,11 @@ def run(a, runner, bench_argv):
     ends = [*starts[1:], -1]
     Path(REQUEST).write_bytes(b"".join(arg.encode() + b"\0" for arg in request))
     quiet = without(runner, TRACE_ARGS)
+    if dio:
+        # Activity recording does not affect the load checkpoint identity.
+        quiet = without([arg for arg in quiet if not arg.startswith(("--dio-sample-ns=", "--dio-states="))],
+                        {"--dio-sample-ns": 1, "--dio-states": 1})
+        quiet += ["--dio-sample-ns", "0", "--dio-states", "off"]
     trace_name = option(runner, "--trace", "trace.json")
     load_argv = [bench, "-m", model, "--request", REQUEST]
     limit = default_jobs(model)

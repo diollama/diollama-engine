@@ -40,6 +40,8 @@ class ParseTest(unittest.TestCase):
             "tick sign": "+1\t0\tmark\tx\t0",
             "tick range": f"{1 << 64}\t0\tmark\tx\t0",
             "hart range": f"1\t{1 << 32}\tmark\tx\t0",
+            "state name": "1\t0\tstate\tdio.state.wait\t0",
+            "state payload": "1\t0\tstate\tdio.state.run\t1",
             "blank": "",
         }
         for why, row in bad.items():
@@ -151,9 +153,42 @@ class MergeTest(unittest.TestCase):
             self.assertEqual([(r.tick, r.hart, r.name) for r in rows],
                              [(160, 1, "other"), (160, 0, "dio.step"), (161, 0, "z")])
 
+    def test_merge_keeps_cut_sample_and_drops_warmup_deltas(self) -> None:
+        def sample(end: int, duration: int, insts: int) -> list[tuple[int, int, str, str, int]]:
+            return [(end, 0, "sample", "dio.sample.duration_ticks", duration),
+                    (end, 2, "sample", "dio.sample.insts", insts),
+                    (end, 2, "sample", "dio.sample.active_ticks", 5)]
+
+        with tempfile.TemporaryDirectory() as d:
+            shards = self.shards(
+                d,
+                [(100, 0, "roi_begin", "dio.roi", 0), (160, 0, "step", "dio.step", 1), *sample(160, 60, 13)],
+                [*sample(900, 30, 999), (900, 0, "step", "dio.step", 1), *sample(910, 20, 777),
+                 *sample(940, 40, 17), (940, 0, "roi_end", "dio.roi", 0)],
+            )
+            rows = dio_events.merge(shards)
+        self.assertEqual(dio_events.validate(rows), [])
+        self.assertEqual([r.tick for r in rows if r.kind == "step"], [160])
+        self.assertEqual(list(dio_events.activity(rows)), [(2, 100, 160, 13, 5), (2, 160, 200, 17, 5)])
+
     def test_exit_before_entry(self):
         with tempfile.TemporaryDirectory() as d, self.assertRaises(dio_events.FormatError):
             dio_events.merge(self.shards(d, [], [], b1=99))
+
+    def test_state_at_measured_start_wins_at_segment_seam(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            shards = self.shards(
+                d,
+                [(100, 0, "roi_begin", "dio.roi", 0), (100, 1, "state", "dio.state.run", 0),
+                 (160, 0, "step", "dio.step", 1), (160, 1, "state", "dio.state.run", 0)],
+                [(899, 1, "state", "dio.state.run", 0), (900, 1, "state", "dio.state.idle", 0),
+                 (900, 0, "step", "dio.step", 1), (910, 1, "state", "dio.state.run", 0),
+                 (940, 0, "roi_end", "dio.roi", 0)],
+            )
+            rows = dio_events.merge(shards)
+        self.assertEqual(dio_events.validate(rows), [])
+        self.assertEqual(dio_events.core_intervals(rows, (100, 200), {}),
+                         {"1": [(100, 160, "run"), (160, 170, "idle"), (170, 200, "run")]})
 
     def test_write_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:

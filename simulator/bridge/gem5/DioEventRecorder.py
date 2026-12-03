@@ -26,13 +26,14 @@
 
 from m5.params import Param
 from m5.proxy import Parent
-from m5.SimObject import SimObject
+from m5.SimObject import PyBindMethod, SimObject
 
 
 class DioEventRecorder(SimObject):
     type = "DioEventRecorder"
     cxx_header = "bridge/gem5/dio_event_recorder.hh"
     cxx_class = "gem5::DioEventRecorder"
+    cxx_exports = [PyBindMethod("stopActivity"), PyBindMethod("startActivity")]
 
     system = Param.System(Parent.any, "System whose harts emit events")
     file = Param.String("diollama-events.tsv", "DioLlama event file in simout")
@@ -43,3 +44,5 @@ class DioEventRecorder(SimObject):
     exit_step = Param.Int(-1, "Exit step (-1 disables the trigger)")
     exit_layer = Param.Int(-1, "Exit layer (-2 for the step marker)")
     initial_step = Param.Int(-1, "Step at restore before the first step marker")
+    record_states = Param.Bool(True, "Record exact per-hart ROI state transitions")
+    sample_period = Param.Latency("0ns", "Time between CPU activity samples (0 disables)")
