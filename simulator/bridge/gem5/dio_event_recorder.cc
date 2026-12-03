@@ -283,8 +283,11 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
     if (!guest_name)
         return badEvent(tc, "unreadable or invalid name");
     const auto fixed = FixedNames[tag];
-    if (fixed.empty() ? (*guest_name == "dio" ||
-                         guest_name->substr(0, 4) == "dio.") :
+    // Spans may use the protocol's structure names (dio.part.*, dio.node.*); every other dio name is reserved.
+    const bool structure = (tag == SpanBegin || tag == SpanEnd) &&
+                           (guest_name->rfind("dio.part.", 0) == 0 || guest_name->rfind("dio.node.", 0) == 0);
+    if (fixed.empty() ? (!structure && (*guest_name == "dio" ||
+                                        guest_name->substr(0, 4) == "dio.")) :
                         *guest_name != fixed) {
         return badEvent(tc, "incorrect built-in or reserved name");
     }
