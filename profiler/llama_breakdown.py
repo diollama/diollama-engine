@@ -40,7 +40,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze import UNIT_TRACKS, intersect, length, load_stats, load_trace, stat, union
-from npu_summary import DMA_OPS, FILENAME, UNITS, load_view, trace_input
+from npu_summary import DMA_OPS, FILENAME, UNITS, NpuView, load_view, trace_input
 
 LAYER_SUFFIX = re.compile(r"^(.*?)(?:-|_l)(\d+)$")
 BLOCK_MATCH = 0.01
@@ -114,27 +114,36 @@ class Timeline:
         return self.start_us + (cycle - self.origin) * self.cycle_us
 
 
-def npu_view(trace_path):
-    """Busy intervals and start times per Gemmini unit and DMA direction, waits per reason."""
+def npu_view(trace_path: Path) -> NpuView:
+    """Busy intervals and start times per unit and DMA direction; waits by reason and by hart."""
     if Path(trace_path).name == FILENAME:
         return load_view(Path(trace_path))
     units, _, waits, dma = load_trace(trace_path)
-    view = {"busy": union([span for name, sl in units.items() if name != "CONFIG" for span, _ in sl]
-                          + [(s, e) for _, s, e, *_ in dma])}
+    lanes = {}
     for unit in UNITS:
         slices = units.get(unit, [])
-        view[unit] = {"busy": union([span for span, _ in slices]),
+        lanes[unit] = {"busy": union([span for span, _ in slices]),
                       "starts": sorted(span[0] for span, _ in slices)}
     for op in DMA_OPS:
         spans = sorted((s, e, b, n) for name, s, e, b, n, _ in dma if name == op)
-        view[op] = {"busy": union([(s, e) for s, e, _, _ in spans]),
+        lanes[op] = {"busy": union([(s, e) for s, e, _, _ in spans]),
                     "starts": [s for s, *_ in spans], "spans": spans}
-    by_reason = defaultdict(list)
-    for _, reason, span in waits:
+    by_reason, by_hart = defaultdict(list), defaultdict(list)
+    for hart, reason, span in waits:
         by_reason[reason].append(span)
-    view["waits"] = {k: union(v) for k, v in by_reason.items()}
-    view["commands"] = sorted(span[0] for name, sl in units.items() if name in UNIT_TRACKS for span, _ in sl)
-    return view
+        by_hart[str(hart)].append(span)
+    return {
+        "LOAD": lanes["LOAD"],
+        "EXECUTE": lanes["EXECUTE"],
+        "STORE": lanes["STORE"],
+        "DMA_READ": lanes["DMA_READ"],
+        "DMA_WRITE": lanes["DMA_WRITE"],
+        "busy": union([span for name, sl in units.items() if name != "CONFIG" for span, _ in sl]
+                      + [(s, e) for _, s, e, *_ in dma]),
+        "waits": {k: union(v) for k, v in by_reason.items()},
+        "waits_by_hart": {k: union(v) for k, v in by_hart.items()},
+        "commands": sorted(span[0] for name, sl in units.items() if name in UNIT_TRACKS for span, _ in sl),
+    }
 
 
 def npu_in(view, lo, hi):
@@ -300,6 +309,8 @@ def hardware_perfetto(timeline, origin_us, pid=9100):
     """A timeline's hardware lanes as Perfetto tracks (one per lane, busy intervals) plus a DMA
     bandwidth counter, at origin_us + the lanes' ROI-relative us: the summary a run keeps instead
     of the per-command Gemmini trace."""
+    from studio_timeline import coalesce, rebin
+
     lanes = timeline.get("lanes", {})
     events = [{"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "Gemmini"}}]
     for tid, (key, label) in enumerate(HARDWARE_TRACKS, start=1):
@@ -307,10 +318,12 @@ def hardware_perfetto(timeline, origin_us, pid=9100):
             continue
         events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": label}})
         events += [{"ph": "X", "pid": pid, "tid": tid, "name": label, "ts": origin_us + a, "dur": b - a}
-                   for a, b in lanes[key]]
-    width = timeline.get("dma_bin_us", DMA_BIN_US)
+                   for a, b in coalesce(lanes[key], 1.0)]
+    fine = timeline.get("dma_bin_us", DMA_BIN_US)
+    factor = max(1, round(10 / fine))
+    width = fine * factor
     events += [{"ph": "C", "pid": pid, "name": "DMA bytes per us", "ts": origin_us + i * width,
-                "args": {"bytes": size / width}} for i, size in timeline.get("dma", [])]
+                "args": {"bytes": size / width}} for i, size in rebin(timeline.get("dma", []), factor)]
     return events
 
 
@@ -335,7 +348,7 @@ def perfetto(r, stats_path, timeline, out):
     # The timeline is in us from the first step's start; the tracks above are absolute.
     origin = next((e["ts"] for e in events if e.get("tid") == 1 and e.get("ph") == "X"), 0.0)
     events += hardware_perfetto(timeline, origin - timeline["steps"][0][0] if timeline.get("steps") else origin)
-    Path(out).write_text(json.dumps(events))
+    Path(out).write_text(json.dumps(events, separators=(",", ":")))
 
 
 DMA_BIN_US = 1.0

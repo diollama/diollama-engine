@@ -44,7 +44,7 @@ class NpuSummaryTest(unittest.TestCase):
             for k, (lo, hi, events) in enumerate([
                 (10, 14, [box(9, 1), box(11, 3), box(13, 1, 1), box(12, 2, 16, "FENCE_WAIT"),
                           dma(8, "b", 2), dma(11, "e", 2), dma(13, "b"), dma(16, "e")]),
-                (30, 34, [box(30, 2), box(31, 2, 16, "FENCE_WAIT"), dma(31, "b"), dma(33, "e"), box(35, 1)]),
+                (30, 34, [box(30, 2), box(31, 2, 17, "FENCE_WAIT"), dma(31, "b"), dma(33, "e"), box(35, 1)]),
             ]):
                 shard = run / f"s{k}"
                 shard.mkdir()
@@ -57,13 +57,14 @@ class NpuSummaryTest(unittest.TestCase):
             summary = run / FILENAME
             raw = run / "trace.json"
             raw.write_text(json.dumps([LOAD, CONFIG, box(11, 3), box(13, 1, 1), box(12, 2, 16, "FENCE_WAIT"),
-                                       box(14, 2), box(15, 2, 16, "FENCE_WAIT"),
+                                       box(14, 2), box(15, 2, 17, "FENCE_WAIT"),
                                        dma(13, "b"), dma(14, "e"), dma(15, "b", 2), dma(17, "e", 2)]))
             self.assertEqual(trace_input(run), raw)
             merge_summaries(summary, [(paths[0], 0), (paths[1], -16_000_000)])
             self.assertEqual(trace_input(run), summary)
             compact, legacy = npu_view(summary), npu_view(raw)
             self.assertEqual(compact, legacy)
+            self.assertEqual(compact["waits_by_hart"], {"0": [[12, 14]], "1": [[15, 17]]})
             self.assertEqual(hardware_lanes(compact, 10, []), hardware_lanes(legacy, 10, []))
             self.assertEqual(npu_in(compact, 13, 14)["gemmini_commands"], 1)  # CONFIG only
             self.assertEqual(npu_in(compact, 13, 14)["DMA_READ"], {"us": 1, "bytes": 64, "requests": 2})

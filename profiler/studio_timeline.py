@@ -1,0 +1,162 @@
+"""Publish a small drawing overview and an exact, independently readable timeline index."""
+
+import gzip
+import json
+from collections import defaultdict
+from itertools import groupby
+from math import ceil, floor, fsum
+from uuid import uuid4
+
+from dio_events import CORE_STATES, CoreState
+
+CoreRow = tuple[float, float, CoreState]
+
+def coalesce(intervals, gap):
+    """Join intervals for drawing, not measurement. Exact threshold gaps remain separate."""
+    out = []
+    for a, b in intervals:
+        if out and a - out[-1][1] < gap:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def rebin(bins, factor):
+    return [[index, sum(size for _, size in group)]
+            for index, group in groupby(bins, lambda row: row[0] // factor)]
+
+
+def _hart_overview(rows, width):
+    """Average adjoining samples on the overview grid, preserving unmeasured gaps."""
+    out = []
+    for _, group in groupby(rows, lambda row: floor(row[0] / width)):
+        (begin, end, busy), *rest = group
+        busy *= end - begin
+        for a, b, fraction in rest:
+            if a != end:
+                out.append([begin, end, busy / (end - begin)])
+                begin, busy = a, 0
+            busy += (b - a) * fraction
+            end = b
+        out.append([begin, end, busy / (end - begin)])
+    return out
+
+
+def _core_overview(rows: list[CoreRow], width: float) -> list[CoreRow]:
+    """Draw the dominant state of each occupied grid cell without changing exact totals."""
+    cells: dict[int, tuple[float, float, dict[CoreState, float]]] = {}
+    for a, b, state in rows:
+        for index in range(floor(a / width), ceil(b / width)):
+            lo, hi = max(a, index * width), min(b, (index + 1) * width)
+            if hi <= lo:
+                continue
+            begin, _, totals = cells.get(index, (lo, hi, {}))
+            totals[state] = totals.get(state, 0) + hi - lo
+            cells[index] = begin, hi, totals
+    out: list[CoreRow] = []
+    for a, b, totals in cells.values():
+        state = max(totals, key=totals.__getitem__)
+        if out and out[-1][1:] == (a, state):
+            out[-1] = out[-1][0], b, state
+        else:
+            out.append((a, b, state))
+    return out
+
+
+def _nodes(nodes, gap):
+    out = []
+    for a, b, kind, name, busy in nodes:
+        if out and out[-1][2:4] == [kind, name] and a - out[-1][1] < gap:
+            out[-1][1] = max(out[-1][1], b)
+            out[-1][4] += busy
+        else:
+            out.append([a, b, kind, name, busy])
+    return out
+
+
+def _spans(spans, gap):
+    tracks = defaultdict(list)
+    exact = []
+    for row in spans:
+        name = row["name"]
+        # Retain the endpoints the named-span UI uses to match node and quantize tracks.
+        if name.startswith(("op.", "quant.")):
+            exact.append(row)
+        else:
+            tracks[name, row["hart"], row["depth"]].append((row["begin_us"], row["end_us"]))
+    return sorted([
+        *exact,
+        *({"name": name, "hart": hart, "depth": depth, "begin_us": a, "end_us": b}
+          for (name, hart, depth), track in tracks.items() for a, b in coalesce(track, gap)),
+    ], key=lambda row: row["begin_us"])
+
+
+def write_timeline(run, timeline):
+    """Store each interval intact in every chunk it overlaps, in source order."""
+    width = 10_000  # us
+    gap = max(0.001, timeline["end"] / 4000)
+    dma_width = timeline["dma_bin_us"]
+    factor = max(1, ceil(gap / dma_width))
+    chunks = defaultdict(dict)
+
+    def add(group, rows, bounds, name=None):
+        for row in rows:
+            a, b = bounds(row)
+            first = floor(a / width)
+            last = max(first, ceil(b / width) - 1)
+            for index in range(first, last + 1):
+                target = chunks[index]
+                if name is not None:
+                    target = target.setdefault(group, {})
+                target.setdefault(name if name is not None else group, []).append(row)
+
+    def pair(row):
+        return row[0], row[1]
+
+    lanes = {key: rows for key, rows in timeline["lanes"].items() if key not in ("harts", "cores")}
+    harts = timeline["lanes"].get("harts", {})
+    cores = timeline["lanes"].get("cores", {})
+    for name, rows in lanes.items():
+        add("lanes", rows, pair, name)
+    for name, rows in harts.items():
+        add("harts", rows, pair, name)
+    for name, rows in cores.items():
+        add("cores", rows, pair, name)
+    add("dma", timeline["dma"], lambda row: (row[0] * dma_width, (row[0] + 1) * dma_width))
+    add("nodes", timeline["nodes"], pair)
+    add("spans", timeline.get("spans", []), lambda row: (row["begin_us"], row["end_us"]))
+    for name, rows in timeline["stages"].items():
+        add("stages", rows, pair, name)
+
+    # Publish the index last; an interrupted rebuild cannot replace referenced chunks.
+    directory = run / f"timeline-detail-{uuid4().hex}"
+    directory.mkdir()
+    for index, content in chunks.items():
+        (directory / f"{index}.json.gz").write_bytes(
+            gzip.compress(json.dumps(content, separators=(",", ":")).encode(), compresslevel=1),
+        )
+    overview = {
+        **timeline,
+        "lanes": {key: coalesce(rows, gap) for key, rows in lanes.items()},
+        "lane_busy_us": {key: fsum(b - a for a, b in rows) for key, rows in lanes.items()},
+        "dma": rebin(timeline["dma"], factor),
+        "dma_bin_us": dma_width * factor,
+        "nodes": _nodes(timeline["nodes"], gap),
+        "lod": {"version": 1, "overview_gap_us": gap, "detail_dma_bin_us": dma_width,
+                "chunk_us": width, "directory": directory.name, "chunks": sorted(chunks)},
+    }
+    if harts:
+        overview["lanes"]["harts"] = {key: _hart_overview(rows, gap) for key, rows in harts.items()}
+        overview["lane_busy_us"]["harts"] = {key: fsum((b - a) * f for a, b, f in rows) for key, rows in harts.items()}
+    if cores:
+        overview["lanes"]["cores"] = {key: _core_overview(rows, gap) for key, rows in cores.items()}
+        overview["lane_busy_us"]["cores"] = {
+            key: {state: fsum(b - a for a, b, s in rows if s == state) for state in CORE_STATES}
+            for key, rows in cores.items()
+        }
+    if "spans" in timeline:
+        overview["spans"] = _spans(timeline["spans"], gap)
+    path = run / "timeline.json.tmp"
+    path.write_text(json.dumps(overview, separators=(",", ":")) + "\n")
+    path.replace(run / "timeline.json")

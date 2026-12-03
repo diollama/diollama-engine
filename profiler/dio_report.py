@@ -18,13 +18,12 @@ TOKEN_MARK = "llama.token"
 TOKEN_ID = "llama.token_id"
 
 
-def report(rows, ticks_per_second=10**12):
+def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.CoreInterval]] | None = None):
     us = 1e6 / ticks_per_second
     layer_rows = [r for r in rows if r.kind != "layer" or r.hart == 0]
     spans, steps, layers = dio_events.intervals(layer_rows)
 
-    begin = next((r.tick for r in rows if r.kind == "roi_begin"), rows[0].tick if rows else 0)
-    end = next((r.tick for r in reversed(rows) if r.kind == "roi_end"), rows[-1].tick if rows else 0)
+    begin, end = dio_events.roi_bounds(rows)
 
     marks = [r.tick for r in rows if r.kind == "mark" and r.name == TOKEN_MARK]
     gaps = [b - a for a, b in itertools.pairwise(marks)]
@@ -77,6 +76,23 @@ def report(rows, ticks_per_second=10**12):
             m["min"] = min(m["min"], r.value)
             m["max"] = max(m["max"], r.value)
 
+    active, covered = {}, {}
+    for window in dio_events.activity(rows):
+        hart = window.hart
+        active[hart] = active.get(hart, 0) + window.active_ticks
+        covered[hart] = covered.get(hart, 0) + window.end - window.begin
+
+    if cores is None:
+        cores = dio_events.core_intervals(rows, (begin, end), {})
+    state_pcts = {}
+    for hart, lane in cores.items():
+        ticks_by_state = dict.fromkeys(dio_events.CORE_STATES, 0)
+        for a, b, state in lane:
+            ticks_by_state[state] += b - a
+        measured = sum(ticks_by_state.values())
+        if measured:
+            state_pcts[hart] = {f"{state}_pct": 100 * ticks / measured for state, ticks in ticks_by_state.items()}
+
     return {
         "roi": {"begin": begin, "end": end, "us": (end - begin) * us},
         "ttft_us": (marks[0] - begin) * us if marks else None,
@@ -85,6 +101,8 @@ def report(rows, ticks_per_second=10**12):
         "steps": step_out,
         "spans": agg,
         "metrics": metrics,
+        **({"hart_busy_pct": {h: 100 * active[h] / ticks for h, ticks in covered.items()}} if covered else {}),
+        **({"core_states": state_pcts} if state_pcts else {}),
     }
 
 
@@ -144,6 +162,9 @@ def render(rep, top=10):
     out += [f"  {n}  {m['count']}  {m['sum']}  {m['min']}  {m['max']}" for n, m in sorted(rep["metrics"].items())]
     if not rep["metrics"]:
         out.append("  none")
+    if rep.get("hart_busy_pct"):
+        out += ["", "hart busy (% of sampled time):"]
+        out += [f"  hart {h}: {busy:.3f}%" for h, busy in sorted(rep["hart_busy_pct"].items())]
     return "\n".join(out)
 
 

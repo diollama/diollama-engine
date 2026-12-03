@@ -1,12 +1,20 @@
 """Studio event projection tests, independent of Docker and the guest."""
 
+import json
 import sys
 import unittest
 from pathlib import Path
+from shutil import copyfile
+from subprocess import run
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app" / "studio"))
 import dio_events
 import dio_studio
+from analyze import HART_TID_BASE
+from service.llamatimeline import read_timeline
+from studio_timeline import write_timeline
 
 FIXTURE = Path(__file__).with_name("fixtures") / "dio_studio"
 PROMPT = "Once upon a time"
@@ -78,3 +86,92 @@ class DioStudioTest(unittest.TestCase):
     def test_incomplete_roi_is_not_published_as_measured(self) -> None:
         with self.assertRaisesRegex(dio_events.FormatError, "complete llama ROI"):
             dio_studio.build(self.rows[:-1], self.simout, PROMPT)
+
+    def test_hart_activity_without_guest_spans_survives_overview_and_detail(self) -> None:
+        rows = [
+            dio_events.Row(tick, hart, kind, name, value, i)
+            for i, (tick, hart, kind, name, value) in enumerate([
+                (0, 0, "roi_begin", "dio.roi", 0),
+                (10_005, 0, "sample", "dio.sample.duration_ticks", 10),
+                (10_005, 1, "sample", "dio.sample.insts", 10),
+                (10_005, 1, "sample", "dio.sample.active_ticks", 10),
+                (10_015, 0, "sample", "dio.sample.duration_ticks", 10),
+                (10_015, 1, "sample", "dio.sample.insts", 0),
+                (10_015, 1, "sample", "dio.sample.active_ticks", 0),
+                (10_020, 0, "sample", "dio.sample.duration_ticks", 5),
+                (10_020, 1, "sample", "dio.sample.insts", 1),
+                (10_020, 1, "sample", "dio.sample.active_ticks", 5),
+                (100_000, 0, "roi_end", "dio.roi", 0),
+            ], 2)
+        ]
+        report, timeline = dio_studio.build(rows, "", "", ticks_per_second=10**6)
+        self.assertEqual(report["hart_busy_pct"], {1: 60})
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            write_timeline(home, timeline)
+            overview = read_timeline(home)["timeline"]
+            detail = read_timeline(home, "from=9998&to=10017")["timeline"]
+        self.assertEqual(overview["lanes"]["harts"], {"1": [[9995, 10005, 1], [10005, 10020, 1 / 3]]})
+        self.assertEqual(overview["lane_busy_us"]["harts"], {"1": 15})
+        self.assertEqual(detail["lanes"]["harts"], {"1": [[9998, 10005, 1], [10005, 10015, 0], [10015, 10017, 1]]})
+        self.assertEqual(detail["lane_busy_us"]["harts"], {"1": 9})
+
+    def test_guest_keeps_trace_inputs_until_all_artifacts_are_written(self) -> None:
+        repo = Path(__file__).resolve().parents[2]
+        guest = repo / "app/studio/service/guest/llama_report.py"
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            copyfile(FIXTURE / "diollama-events.tsv", home / dio_studio.EVENTS)
+            copyfile(FIXTURE / "trace.json", home / "trace.json")
+            shard = home / "seg/s0/npu-view.json"
+            shard.parent.mkdir(parents=True)
+            shard.touch()
+            blocked = home / "perfetto.json"
+            blocked.mkdir()
+            command = [sys.executable, str(guest), temp, str(repo / "profiler")]
+            failed = run(command, capture_output=True, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b"IsADirectoryError", failed.stderr)
+            self.assertTrue((home / "trace.json").exists())
+            self.assertTrue(shard.exists())
+
+            blocked.rmdir()
+            run(command, capture_output=True, check=True)
+            self.assertFalse((home / "trace.json").exists())
+            self.assertFalse(shard.exists())
+
+    def test_core_wait_overrides_run_on_issuing_hart_only_and_lod_keeps_exact_totals(self) -> None:
+        rows = [
+            dio_events.Row(tick, hart, kind, name, 0, i)
+            for i, (tick, hart, kind, name) in enumerate([
+                (100, 0, "roi_begin", "dio.roi"),
+                (100, 0, "state", "dio.state.run"),
+                (100, 2, "state", "dio.state.run"),
+                (10104, 2, "state", "dio.state.idle"),
+                (100100, 0, "roi_end", "dio.roi"),
+            ], 2)
+        ]
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            trace = home / "trace.json"
+            trace.write_text(json.dumps([
+                {"ph": "X", "tid": HART_TID_BASE + 2, "name": "FENCE_WAIT", "ts": 10101, "dur": 6},
+            ]))
+            report, timeline = dio_studio.build(rows, "", "", trace, ticks_per_second=10**6)
+            write_timeline(home, timeline)
+            overview = read_timeline(home)["timeline"]
+            detail = read_timeline(home, "from=9998&to=10008")["timeline"]
+
+        self.assertEqual(report["core_states"], {
+            "0": {"run_pct": 100, "wait_pct": 0, "idle_pct": 0},
+            "2": {"run_pct": 10.001, "wait_pct": 0.003, "idle_pct": 89.996},
+        })
+        self.assertEqual(overview["lanes"]["cores"], {
+            "0": [[0, 100000, "run"]], "2": [[0, 10000, "run"], [10000, 100000, "idle"]],
+        })
+        self.assertEqual(overview["lane_busy_us"]["cores"]["2"], {"run": 10001, "wait": 3, "idle": 89996})
+        self.assertEqual(detail["lanes"]["cores"], {
+            "0": [[9998, 10008, "run"]],
+            "2": [[9998, 10001, "run"], [10001, 10004, "wait"], [10004, 10008, "idle"]],
+        })
+        self.assertEqual(detail["lane_busy_us"]["cores"]["2"], {"run": 3, "wait": 3, "idle": 4})

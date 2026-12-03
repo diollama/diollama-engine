@@ -3,12 +3,25 @@
 import json
 from collections import defaultdict
 from pathlib import Path
+from typing import TypedDict
 
 from analyze import HART_TID_BASE, LOOP_NAMES, UNIT_TRACKS, union
 
 FILENAME = "npu-view.json"
 UNITS = ("LOAD", "EXECUTE", "STORE")
 DMA_OPS = ("DMA_READ", "DMA_WRITE")
+
+
+class NpuView(TypedDict):
+    busy: list[list[float]]
+    LOAD: dict
+    EXECUTE: dict
+    STORE: dict
+    DMA_READ: dict
+    DMA_WRITE: dict
+    waits: dict[str, list[list[float]]]
+    waits_by_hart: dict[str, list[list[float]]]
+    commands: list[float]
 
 
 def trace_input(run: Path) -> Path | None:
@@ -55,6 +68,7 @@ def reduce_trace(path: Path, window: tuple[float, float]) -> None:
     busy = {name: [] for name in UNITS}
     dma = {name: [] for name in DMA_OPS}
     waits = defaultdict(list)
+    waits_by_hart = defaultdict(list)
     for e in _events(path):
         phase = e["ph"]
         if phase == "M":
@@ -77,6 +91,7 @@ def reduce_trace(path: Path, window: tuple[float, float]) -> None:
             end = (hi_us, 0) if (ts + dur) * 1e6 > hi + 0.01 else (ts, dur)
             if e["tid"] >= HART_TID_BASE:
                 waits[e["name"]].append((ts, *end))
+                waits_by_hart[str(e["tid"] - HART_TID_BASE)].append((ts, *end))
             elif e["name"] not in LOOP_NAMES and (unit := tracks.get(e["tid"])) in starts:
                 starts[unit].append(ts)
                 if unit in busy:
@@ -84,21 +99,23 @@ def reduce_trace(path: Path, window: tuple[float, float]) -> None:
     data = {"busy": {k: _local_union(v) for k, v in busy.items()},
             "starts": {k: sorted(v) for k, v in starts.items()},
             "dma": {k: sorted(v) for k, v in dma.items()},
-            "waits": {k: _local_union(v) for k, v in waits.items()}}
+            "waits": {k: _local_union(v) for k, v in waits.items()},
+            "waits_by_hart": {k: _local_union(v) for k, v in waits_by_hart.items()}}
     path.with_name(FILENAME).write_text(json.dumps(data, separators=(",", ":")))
     path.unlink()
 
 
 def merge_summaries(out: Path, shards) -> None:
     """Stitch windowed projections; coalesce busy intervals that meet at a seam."""
-    merged = {key: defaultdict(list) for key in ("busy", "starts", "dma", "waits")}
+    interval_keys = ("busy", "waits", "waits_by_hart")
+    merged = {key: defaultdict(list) for key in (*interval_keys, "starts", "dma")}
     found = False
     for path, shift_ticks in shards:
         found = True
         shift = shift_ticks / 1e6
         data = json.loads(path.read_text())
-        for key in ("busy", "waits"):
-            for name, spans in data[key].items():
+        for key in interval_keys:
+            for name, spans in data.get(key, {}).items():
                 merged[key][name].extend([a + shift, (ts + shift) + d] for a, ts, d in spans)
         for name, starts in data["starts"].items():
             merged["starts"][name].extend(s + shift for s in starts)
@@ -106,7 +123,7 @@ def merge_summaries(out: Path, shards) -> None:
             merged["dma"][name].extend([a + shift, b + shift, size, n] for a, b, size, n in spans)
     if not found:
         return
-    for key in ("busy", "waits"):
+    for key in interval_keys:
         for name, spans in merged[key].items():
             merged[key][name] = union(spans)
     for key in ("starts", "dma"):
@@ -115,7 +132,7 @@ def merge_summaries(out: Path, shards) -> None:
     out.write_text(json.dumps(merged, separators=(",", ":")))
 
 
-def load_view(path: Path):
+def load_view(path: Path) -> NpuView:
     data = json.loads(path.read_text())
     busy, starts, dma = (data[k] for k in ("busy", "starts", "dma"))
     lanes = {name: {"busy": busy[name], "starts": starts[name]} for name in UNITS}
@@ -124,8 +141,13 @@ def load_view(path: Path):
         lanes[name] = {"busy": union([(a, b) for a, b, *_ in spans]),
                        "starts": [a for a, *_ in spans], "spans": spans}
     return {
-        **lanes,
+        "LOAD": lanes["LOAD"],
+        "EXECUTE": lanes["EXECUTE"],
+        "STORE": lanes["STORE"],
+        "DMA_READ": lanes["DMA_READ"],
+        "DMA_WRITE": lanes["DMA_WRITE"],
         "busy": union([span for lane in lanes.values() for span in lane["busy"]]),
         "commands": sorted(s for values in starts.values() for s in values),
         "waits": data["waits"],
+        "waits_by_hart": data.get("waits_by_hart", {}),
     }

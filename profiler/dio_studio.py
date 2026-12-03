@@ -6,9 +6,11 @@ from pathlib import Path
 
 import dio_events
 import dio_report
+import gguf_tokens
 from analyze import load_stats, stat
 from llama_breakdown import aggregate, hardware_lanes, hardware_perfetto, npu_in, npu_view
 from npu_summary import trace_input
+from studio_timeline import write_timeline
 
 EVENTS = "diollama-events.tsv"
 FORMAT = "diollama"
@@ -61,12 +63,17 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         raise dio_events.FormatError(problems[0])
     if not rows or rows[-1].kind != "roi_end" or sum(row.kind == "roi_begin" for row in rows) != 1:
         raise dio_events.FormatError("Expected one complete llama ROI in diollama-events.tsv.")
-    result = dio_report.report(rows, ticks_per_second)
     _, _, layers = dio_events.intervals([row for row in rows if row.kind in ("step", "layer", "roi_end")
                                         and (row.kind != "layer" or row.hart == 0)])
-    origin = result["roi"]["begin"]
+    origin, stop = dio_events.roi_bounds(rows)
     scale = 1e6 / ticks_per_second
     view = npu_view(trace) if trace is not None else None
+    waits = {
+        hart: [(round(a / scale), round(b / scale)) for a, b in spans_us]
+        for hart, spans_us in view["waits_by_hart"].items()
+    } if view is not None else {}
+    cores = dio_events.core_intervals(rows, (origin, stop), waits)
+    result = dio_report.report(rows, ticks_per_second, cores=cores)
     spans, tokens = _annotations(rows)
 
     def at(tick: int) -> float:
@@ -140,14 +147,45 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     }
     timeline = {
         **common, **hardware_lanes(view, origin * scale, cpu),
-        "end": at(result["roi"]["end"]), "steps": windows,
+        "end": (stop - origin) * scale if cores else at(stop), "steps": windows,
         "layers": [[at(w.begin), at(w.end), f"L{w.layer}"] for w in layers],
         "nodes": boxes, "stages": {"quantize": list(quantize.values())}, "spans": generic,
     }
+    harts = defaultdict(list)
+    for window in dio_events.activity(rows):
+        harts[str(window.hart)].append([
+            (window.begin - origin) * scale, (window.end - origin) * scale,
+            window.active_ticks / (window.end - window.begin),
+        ])
+    if harts:
+        timeline["lanes"]["harts"] = dict(harts)
+    if cores:
+        timeline["lanes"]["cores"] = {
+            hart: [[(a - origin) * scale, (b - origin) * scale, state] for a, b, state in lane]
+            for hart, lane in cores.items()
+        }
     return report, timeline
 
 
-def write_reports(run: Path, prefix: str) -> None:
+def add_text(report, model: Path | None, prefix: str, prompt: str) -> None:
+    """Fill legacy-shaped step tokens; decoded text never depends on a dataset path label."""
+    token_steps = [step for step in report["steps"] if step.get("token")]
+    step_tokens = [list(step["token"]) for step in token_steps]
+    if model is not None and step_tokens:
+        decoded = gguf_tokens.pieces(model, [token[0] for token in step_tokens])
+        for token, piece in zip(step_tokens, decoded, strict=True):
+            if piece is not None:
+                token[1] = piece
+    for step, token in zip(token_steps, step_tokens, strict=True):
+        step["token"] = token
+    generated = "".join(token[1] or "" for token in step_tokens)
+    if report.get("format") == FORMAT and not any(token[1] is not None for token in step_tokens):
+        printed = report.get("text", "")
+        generated = printed[len(prefix):] if prefix and printed.startswith(prefix) else ""
+    report.update(prompt=prompt, generated=generated, text=prompt + generated)
+
+
+def write_reports(run: Path, prefix: str, model: Path | None = None, prompt: str = "") -> None:
     """Write Studio's JSON files; Perfetto uses the same clock as the merged hardware trace."""
     stats, simout = (run / name for name in ("stats.txt", "simout.txt"))
     freq = stat(load_stats(stats)[0], "simFreq") if stats.is_file() else 0.0
@@ -155,6 +193,7 @@ def write_reports(run: Path, prefix: str) -> None:
     report, timeline = build(dio_events.parse(run / EVENTS),
                              simout.read_text(errors="replace") if simout.is_file() else "",
                              prefix, trace_input(run), freq)
+    add_text(report, model, prefix, prompt)
     origin = report["roi"]["begin"] * (1e6 / freq)
     events = hardware_perfetto(timeline, origin)
     pid = 9000
@@ -167,5 +206,15 @@ def write_reports(run: Path, prefix: str) -> None:
     for span in timeline["spans"]:
         events.append({"ph": "X", "pid": pid, "tid": span["hart"] + 1, "name": span["name"],
                        "ts": origin + span["begin_us"], "dur": span["end_us"] - span["begin_us"]})
-    for filename, content in (("timeline.json", timeline), ("perfetto.json", events), ("report.json", report)):
+    if cores := timeline["lanes"].get("cores"):
+        state_pid = 9200
+        events.append({"ph": "M", "name": "process_name", "pid": state_pid, "args": {"name": "Core states"}})
+        for hart, lane in cores.items():
+            tid = int(hart)
+            events.append({"ph": "M", "name": "thread_name", "pid": state_pid, "tid": tid,
+                           "args": {"name": f"hart {hart}"}})
+            events.extend({"ph": "X", "pid": state_pid, "tid": tid, "name": state, "ts": origin + a, "dur": b - a}
+                          for a, b, state in lane)
+    write_timeline(run, timeline)
+    for filename, content in (("perfetto.json", events), ("report.json", report)):
         (run / filename).write_text(json.dumps(content, separators=(",", ":")) + "\n")
