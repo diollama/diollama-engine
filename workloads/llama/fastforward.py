@@ -221,13 +221,19 @@ class Machine:
         self.uc.mem_map_ptr(0, len(self.phys), UC_PROT_ALL, ctypes.addressof(self._phys_ptr))
         self.uc.ctl_set_tlb_mode(UC_TLB_VIRTUAL)
         self._make_gemmini()
+        system = self.cpt["system"]
         self.threads = []
         for c, cpu in enumerate(self.cpus):
             xc = self.cpt[f"{cpu}.xc.0"]
             self.threads.append({"cpu": c, "status": int(xc["_status"]), "x": u64s(xc["regs.integer"]),
                                  "f": u64s(xc["regs.floating_point"]), "pc": int(xc["_pc"]),
-                                 "pid": 100 if c == 0 else None, "clear_tid": 0})
-        self.futex = []  # [addr, thread, bitmask] in wait order
+                                 "pid": 100 if c == 0 else None,
+                                 "clear_tid": int(system.get(f"childClearTid_{c}", "0"))})
+        # A suspended context only wakes if its serialized wait queue is restored too.
+        self.futex = [list(waiter) for waiter in zip(
+            *(map(int, system.get(k, "").split()) for k in ("futexAddr", "futexContext", "futexMask")),
+            strict=True,
+        )]  # [addr, thread, bitmask] in wait order
         self.cur = 0
         self.switch = False
         self.fds = {}
@@ -800,6 +806,8 @@ class Machine:
             if name == "root.globals":
                 put("curTick", tick)
             if name == "system":
+                for t in self.threads:
+                    put(f"childClearTid_{t['cpu']}", t["clear_tid"])
                 put("futexWaiters", len(self.futex))
                 put("futexAddr", " ".join(str(w[0]) for w in self.futex))
                 put("futexTgid", " ".join("100" for _ in self.futex))

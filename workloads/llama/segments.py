@@ -294,7 +294,8 @@ def run(a, runner, bench_argv):
             if atomic is not None:
                 said = outdir / "seg" / ("ck.log" if fast else "ck/simout.txt")
                 ended = atomic.poll() is not None
-                written = said.read_text(errors="replace").count("DIOLLAMA checkpoint") if said.is_file() else 0
+                written = len(re.findall(r"^DIOLLAMA checkpoint \d+ (?:written in|@ tick) ",
+                                         said.read_text(errors="replace"), re.MULTILINE)) if said.is_file() else 0
                 ready = 1 + written
                 if ended and fast and atomic.returncode != 0 and written == 0 and not dio:
                     # The fast-forward met something it does not emulate: take the checkpoints on gem5
