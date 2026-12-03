@@ -66,12 +66,12 @@ def _core_overview(rows: list[CoreRow], width: float) -> list[CoreRow]:
 
 def _nodes(nodes, gap):
     out = []
-    for a, b, kind, name, busy in nodes:
-        if out and out[-1][2:4] == [kind, name] and a - out[-1][1] < gap:
+    for a, b, kind, name, busy, *label in nodes:
+        if out and out[-1][2:4] == [kind, name] and out[-1][5:] == label and a - out[-1][1] < gap:
             out[-1][1] = max(out[-1][1], b)
             out[-1][4] += busy
         else:
-            out.append([a, b, kind, name, busy])
+            out.append([a, b, kind, name, busy, *label])
     return out
 
 
@@ -136,6 +136,7 @@ def write_timeline(run, timeline):
         (directory / f"{index}.json.gz").write_bytes(
             gzip.compress(json.dumps(content, separators=(",", ":")).encode(), compresslevel=1),
         )
+    # Parts, like steps and layers, are exact in the index and need no per-window chunk copies.
     overview = {
         **timeline,
         "lanes": {key: coalesce(rows, gap) for key, rows in lanes.items()},

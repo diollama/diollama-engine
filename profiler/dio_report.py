@@ -16,6 +16,8 @@ import dio_events
 
 TOKEN_MARK = "llama.token"
 TOKEN_ID = "llama.token_id"
+PART_PREFIX = "dio.part."
+NODE_PREFIX = "dio.node."
 
 
 def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.CoreInterval]] | None = None):
@@ -58,12 +60,17 @@ def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.Co
         )
 
     agg = {}
+    part_ticks = {}
     for s, own in zip(spans, self_ticks):
         a = agg.setdefault(s.name, {"count": 0, "total_us": 0.0, "self_us": 0.0, "harts": set()})
         a["count"] += 1
         a["total_us"] += (s.end - s.begin) * us
         a["self_us"] += own * us
         a["harts"].add(s.hart)
+        if s.hart == 0 and s.step is not None and s.name.startswith(PART_PREFIX):
+            parts = part_ticks.setdefault("prefill" if s.step == 0 else "decode", {})
+            name = s.name.removeprefix(PART_PREFIX)
+            parts[name] = parts.get(name, 0) + s.end - s.begin
     for a in agg.values():
         a["harts"] = sorted(a["harts"])
 
@@ -101,6 +108,8 @@ def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.Co
         "steps": step_out,
         "spans": agg,
         "metrics": metrics,
+        **({"part_totals_us": {phase: {name: ticks * us for name, ticks in parts.items()}
+                               for phase, parts in part_ticks.items()}} if part_ticks else {}),
         **({"hart_busy_pct": {h: 100 * active[h] / ticks for h, ticks in covered.items()}} if covered else {}),
         **({"core_states": state_pcts} if state_pcts else {}),
     }

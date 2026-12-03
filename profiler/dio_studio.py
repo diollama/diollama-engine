@@ -31,9 +31,16 @@ def _annotations(rows):
             tokens[step] = [row.value, None]
         elif row.kind == "span_begin":
             stack = stacks[row.hart]
+            parent = spans[stack[-1][0]] if stack else None
+            nested_label = (row.name.startswith(dio_report.NODE_PREFIX)
+                            and parent is not None and parent["name"].startswith("op."))
+            if nested_label:
+                parent["label"] = row.name.removeprefix(dio_report.NODE_PREFIX)
             spans[row.line] = {
                 "name": row.name, "hart": row.hart, "begin": row.tick, "depth": len(stack),
                 "step": step, "layer": layer, "quant": stack[-1][1] if stack else None,
+                "nested_label": nested_label,
+                "annotation_root": parent is None or parent["name"].startswith(dio_report.PART_PREFIX),
             }
             quant = row.line if row.name == "quant.activation" else spans[row.line]["quant"]
             stack.append((row.line, quant))
@@ -78,7 +85,7 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     def at(tick: int) -> float:
         return round((tick - origin) * scale, 3)
 
-    generic, quantize, cpu, boxes = [], {}, [], []
+    generic, quantize, cpu, boxes, parts = [], {}, [], [], []
     by_step = defaultdict(list)
     has_ops = any(s["name"].startswith("op.") for s in spans.values())
     for index, span in spans.items():
@@ -92,17 +99,24 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         elif name.startswith("quant.exsia.") and span["quant"] in quantize:
             quantize[span["quant"]][2].append([name, us, a, b])
 
-        if span["step"] is None or not (name.startswith("op.") if has_ops else depth == 0):
+        if name.startswith(dio_report.PART_PREFIX):
+            if hart == 0 and span["step"] is not None:
+                parts.append([a, b, name.removeprefix(dio_report.PART_PREFIX), span["layer"]])
             continue
-        op = name.removeprefix("op.") if has_ops else name
+        standalone = name.startswith(dio_report.NODE_PREFIX) and not span["nested_label"]
+        eligible = name.startswith("op.") if has_ops else span["annotation_root"]
+        if span["step"] is None or not (standalone or eligible):
+            continue
+        label = name.removeprefix(dio_report.NODE_PREFIX) if standalone else span.get("label")
+        op = name.removeprefix("op.")
         hardware = npu_in(view, begin * scale, end * scale) if view else {}
         node = {"node": index, "name": name, "kind": name, "op": op, "layer": span["layer"], "shape": None,
-                "us": us, "insts": 0, "cycles": 0, **hardware}
+                "us": us, "insts": 0, "cycles": 0, "label": label, **hardware}
         by_step[span["step"]].append(node)
         # Old UI has a single, non-overlapping node/CPU strip. Generic spans retain all harts and depths.
         if hart == 0 and (not boxes or a >= boxes[-1][1]):
             busy = hardware.get("npu_busy_us", 0.0)
-            boxes.append([a, b, name, name, round(busy, 3)])
+            boxes.append([a, b, name, name, round(busy, 3), *([label] if label else [])])
             if not busy and name != "quant.activation":
                 cpu.append((a, b))
 
@@ -140,14 +154,32 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     report = {
         **result, **common, "meta": {}, "steps": steps, "tables": tables,
         "table_basis": "op_spans" if has_ops else "top_level_spans",
-        "slowest": [{k: node.get(k) for k in ("node", "name", "op", "kind", "layer", "shape", "us", "npu_busy_us")}
-                    for node in slowest],
+        "slowest": [{k: node.get(k) for k in
+                     ("node", "name", "op", "kind", "layer", "shape", "us", "npu_busy_us", "label")} for node in slowest],
         "text": _printed_text(simout, prefix),
     }
+    layer_rows = [[at(w.begin), at(w.end), f"L{w.layer}"] for w in layers]
+    seen = defaultdict(set)
+    for _, _, part, layer in parts:
+        if layer is not None:
+            seen[part].add(layer)
+    repeated = {part for part, in_layers in seen.items() if len(in_layers) > 1}
+    if repeated:
+        # Where parts repeat layer after layer, those belong to their layer; a part that does not (e.g. a
+        # step's output head) lies outside every layer, so a layer ends with its last repeating part.
+        for row in parts:
+            if row[2] not in repeated:
+                row[3] = None
+        for row in layer_rows:
+            inside = [(part in repeated, b) for a, b, part, _ in parts if row[0] <= a < row[1]]
+            ends = [b for own, b in inside if own]
+            if ends and not all(own for own, _ in inside):
+                row[1] = max(ends)
     timeline = {
         **common, **hardware_lanes(view, origin * scale, cpu),
         "end": (stop - origin) * scale if cores else at(stop), "steps": windows,
-        "layers": [[at(w.begin), at(w.end), f"L{w.layer}"] for w in layers],
+        "layers": layer_rows,
+        "parts": parts,
         "nodes": boxes, "stages": {"quantize": list(quantize.values())}, "spans": generic,
     }
     harts = defaultdict(list)

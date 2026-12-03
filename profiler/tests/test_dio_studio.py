@@ -87,6 +87,62 @@ class DioStudioTest(unittest.TestCase):
         with self.assertRaisesRegex(dio_events.FormatError, "complete llama ROI"):
             dio_studio.build(self.rows[:-1], self.simout, PROMPT)
 
+    def test_structure_labels_distinguish_same_op_across_detail_seam(self) -> None:
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            events = home / dio_events.EVENTS
+            events.write_text(
+                "tick\thart\tkind\tname\tvalue\n"
+                "0\t0\troi_begin\tdio.roi\t0\n"
+                "1\t0\tstep\tdio.step\t0\n"
+                "2\t0\tlayer\tdio.layer\t5\n"
+                "2\t0\tspan_begin\tdio.part.custom_block\t0\n"
+                "9998\t0\tspan_begin\top.mul_mat\t0\n"
+                "9998\t0\tspan_begin\tdio.node.left\t0\n"
+                "10002\t0\tspan_end\tdio.node.left\t0\n"
+                "10002\t0\tspan_end\top.mul_mat\t0\n"
+                "10002\t0\tspan_begin\top.mul_mat\t0\n"
+                "10002\t0\tspan_begin\tdio.node.right\t0\n"
+                "10004\t0\tspan_end\tdio.node.right\t0\n"
+                "10004\t0\tspan_end\top.mul_mat\t0\n"
+                "10005\t0\tspan_end\tdio.part.custom_block\t0\n"
+                "20000\t0\troi_end\tdio.roi\t0\n",
+            )
+            rows = dio_events.parse(events)
+            self.assertEqual(dio_events.validate(rows), [])
+            report, timeline = dio_studio.build(rows, "", "", ticks_per_second=10**6)
+            write_timeline(home, timeline)
+            overview = read_timeline(home)["timeline"]
+            detail = read_timeline(home, "from=9999&to=10004")["timeline"]
+        self.assertEqual(overview["parts"], [[2, 10005, "custom_block", 5]])
+        self.assertEqual(detail["parts"], overview["parts"])
+        self.assertEqual([row[5] for row in overview["nodes"]], ["left", "right"])
+        self.assertEqual(detail["nodes"][0], [9999, 10002, "op.mul_mat", "op.mul_mat", 0, 9998, 10002, "left"])
+        self.assertEqual(detail["nodes"][1], [10002, 10004, "op.mul_mat", "op.mul_mat", 0, "right"])
+        self.assertEqual(report["part_totals_us"], {"prefill": {"custom_block": 10003}})
+        self.assertEqual(report["tables"]["prefill"]["op"]["mul_mat"]["count"], 2)
+
+    def test_part_after_last_layer_is_outside_layers(self) -> None:
+        rows = [
+            dio_events.Row(tick, 0, kind, name, value, i)
+            for i, (tick, kind, name, value) in enumerate([
+                (0, "roi_begin", "dio.roi", 0),
+                (1, "step", "dio.step", 0),
+                (2, "layer", "dio.layer", 0),
+                (2, "span_begin", "dio.part.attn", 0),
+                (5, "span_end", "dio.part.attn", 0),
+                (6, "layer", "dio.layer", 1),
+                (6, "span_begin", "dio.part.attn", 0),
+                (9, "span_end", "dio.part.attn", 0),
+                (10, "span_begin", "dio.part.output", 0),
+                (14, "span_end", "dio.part.output", 0),
+                (20, "roi_end", "dio.roi", 0),
+            ], 2)
+        ]
+        _, timeline = dio_studio.build(rows, "", "", ticks_per_second=10**6)
+        self.assertEqual(timeline["layers"], [[2, 6, "L0"], [6, 9, "L1"]])
+        self.assertEqual(timeline["parts"], [[2, 5, "attn", 0], [6, 9, "attn", 1], [10, 14, "output", None]])
+
     def test_hart_activity_without_guest_spans_survives_overview_and_detail(self) -> None:
         rows = [
             dio_events.Row(tick, hart, kind, name, value, i)
