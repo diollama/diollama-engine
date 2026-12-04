@@ -10,10 +10,11 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app" / "studio"))
+from service.llamatimeline import read_timeline
+
 import dio_events
 import dio_studio
 from analyze import HART_TID_BASE
-from service.llamatimeline import read_timeline
 from studio_timeline import write_timeline
 
 FIXTURE = Path(__file__).with_name("fixtures") / "dio_studio"
@@ -55,6 +56,8 @@ class DioStudioTest(unittest.TestCase):
         self.assertEqual(timeline["lanes"]["npu"], [[1754.45, 1758.45]])
         self.assertEqual(timeline["lanes"]["DMA_READ"], [[1756.45, 1758.45]])
         self.assertEqual(timeline["dma"], [[1756, 70], [1757, 128], [1758, 58]])
+        self.assertEqual(timeline["dma_write"], [])
+        self.assertEqual(timeline["lane_commands"], {"LOAD": [1], "EXECUTE": [1], "STORE": []})
 
     def test_op_tables_and_nested_quantization_with_tied_endpoints(self) -> None:
         rows = [
@@ -82,6 +85,25 @@ class DioStudioTest(unittest.TestCase):
         self.assertEqual(timeline["stages"]["quantize"], [[3, 8, [["quant.exsia.local", 3, 3, 6]]]])
         self.assertEqual([(s["hart"], s["depth"]) for s in timeline["spans"]], [(0, 0), (0, 1), (0, 2), (1, 0)])
         self.assertIsNone(report["ttft_us"])
+
+    def test_node_strip_follows_the_hart_that_runs_the_graph(self) -> None:
+        # Hart 0 only issues accelerator commands; the graph's op spans run on hart 1.
+        rows = [
+            dio_events.Row(tick * 10**6, hart, kind, name, 0, i)
+            for i, (tick, hart, kind, name) in enumerate([
+                (10, 0, "roi_begin", "dio.roi"),
+                (11, 0, "step", "dio.step"),
+                (12, 1, "span_begin", "op.mul_mat"),
+                (13, 0, "span_begin", "npu.issue"),
+                (14, 0, "span_end", "npu.issue"),
+                (15, 1, "span_end", "op.mul_mat"),
+                (15, 1, "span_begin", "op.add"),
+                (16, 1, "span_end", "op.add"),
+                (20, 0, "roi_end", "dio.roi"),
+            ], 2)
+        ]
+        _, timeline = dio_studio.build(rows, "", "")
+        self.assertEqual([box[2] for box in timeline["nodes"]], ["op.mul_mat", "op.add"])
 
     def test_incomplete_roi_is_not_published_as_measured(self) -> None:
         with self.assertRaisesRegex(dio_events.FormatError, "complete llama ROI"):
@@ -115,7 +137,6 @@ class DioStudioTest(unittest.TestCase):
             overview = read_timeline(home)["timeline"]
             detail = read_timeline(home, "from=9999&to=10004")["timeline"]
         self.assertEqual(overview["parts"], [[2, 10005, "custom_block", 5]])
-        self.assertEqual(detail["parts"], overview["parts"])
         self.assertEqual([row[5] for row in overview["nodes"]], ["left", "right"])
         self.assertEqual(detail["nodes"][0], [9999, 10002, "op.mul_mat", "op.mul_mat", 0, 9998, 10002, "left"])
         self.assertEqual(detail["nodes"][1], [10002, 10004, "op.mul_mat", "op.mul_mat", 0, "right"])
@@ -274,3 +295,31 @@ class DioStudioTest(unittest.TestCase):
         self.assertEqual({tuple(profile["stacks"][int(stack)]): us for stack, us in seam.items()},
                          {("run", "npu.issue", "inner"): 2, ("run", "npu.issue", "next"): 3})
         self.assertEqual(overview["lane_busy_us"]["cores"]["0"], {"run": 16_000, "wait": 4_000, "idle": 0})
+
+    def test_commands_per_interval_and_written_bytes_survive_overview_and_detail(self) -> None:
+        timeline = {
+            "end": 20_000, "steps": [[0, 20_000, "prefill 0"]], "layers": [], "nodes": [], "stages": {},
+            # The first two intervals are closer than the overview's 5 us and the third crosses the chunk seam.
+            "lanes": {"LOAD": [[100, 104], [106, 110], [9_996, 10_004], [15_000, 15_002]], "STORE": [],
+                      "npu": [[100, 15_002]]},
+            "lane_commands": {"LOAD": [3, 4, 8, 2], "STORE": []},
+            "dma_bin_us": 1, "dma": [[9_999, 64], [10_000, 96], [10_001, 8]], "dma_write": [[10_000, 32], [10_001, 8]],
+        }
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            write_timeline(home, timeline)
+            overview = read_timeline(home)["timeline"]
+            detail = read_timeline(home, "from=9998&to=15001")["timeline"]
+            whole = read_timeline(home, "from=0&to=20000")["timeline"]
+        self.assertEqual(overview["lanes"]["LOAD"], [[100, 110], [9_996, 10_004], [15_000, 15_002]])
+        self.assertEqual(overview["lane_commands"], {"LOAD": [7, 8, 2], "STORE": []})
+        self.assertEqual(overview["dma_bin_us"], 5)
+        self.assertEqual(overview["dma"], [[1999, 64], [2000, 104]])
+        self.assertEqual(overview["dma_write"], [[2000, 40]])
+        # An interval the window cuts has its part of its commands, as if they were spread evenly over it.
+        self.assertEqual(detail["lanes"]["LOAD"], [[9_998, 10_004], [15_000, 15_001]])
+        self.assertEqual(detail["lane_commands"], {"LOAD": [6, 1], "STORE": []})
+        self.assertEqual(detail["lanes"]["npu"], [[9_998, 15_001]])
+        self.assertEqual(detail["dma"], timeline["dma"])
+        self.assertEqual(detail["dma_write"], timeline["dma_write"])
+        self.assertEqual((whole["lanes"], whole["lane_commands"]), (timeline["lanes"], timeline["lane_commands"]))

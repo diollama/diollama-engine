@@ -1,7 +1,7 @@
 """Project DioLlama events and optional Gemmini trace into Studio's run artifacts."""
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import dio_events
@@ -88,6 +88,16 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     generic, quantize, cpu, boxes, parts = [], {}, [], [], []
     by_step = defaultdict(list)
     has_ops = any(s["name"].startswith("op.") for s in spans.values())
+
+    def node_span(span) -> bool:
+        standalone = span["name"].startswith(dio_report.NODE_PREFIX) and not span["nested_label"]
+        return span["step"] is not None and (
+            standalone or (span["name"].startswith("op.") if has_ops else span["annotation_root"]))
+
+    # The node strip follows the hart that runs the graph: hart 0 usually, another hart when the
+    # application keeps hart 0 for issuing accelerator commands.
+    node_harts = Counter(s["hart"] for s in spans.values() if node_span(s))
+    node_hart = node_harts.most_common(1)[0][0] if node_harts else 0
     for index, span in spans.items():
         name, hart, depth = span["name"], span["hart"], span["depth"]
         begin, end = span["begin"], span["end"]
@@ -103,10 +113,9 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
             if hart == 0 and span["step"] is not None:
                 parts.append([a, b, name.removeprefix(dio_report.PART_PREFIX), span["layer"]])
             continue
-        standalone = name.startswith(dio_report.NODE_PREFIX) and not span["nested_label"]
-        eligible = name.startswith("op.") if has_ops else span["annotation_root"]
-        if span["step"] is None or not (standalone or eligible):
+        if not node_span(span):
             continue
+        standalone = name.startswith(dio_report.NODE_PREFIX) and not span["nested_label"]
         label = name.removeprefix(dio_report.NODE_PREFIX) if standalone else span.get("label")
         op = name.removeprefix("op.")
         hardware = npu_in(view, begin * scale, end * scale) if view else {}
@@ -114,7 +123,7 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
                 "us": us, "insts": 0, "cycles": 0, "label": label, **hardware}
         by_step[span["step"]].append(node)
         # Old UI has a single, non-overlapping node/CPU strip. Generic spans retain all harts and depths.
-        if hart == 0 and (not boxes or a >= boxes[-1][1]):
+        if hart == node_hart and (not boxes or a >= boxes[-1][1]):
             busy = hardware.get("npu_busy_us", 0.0)
             boxes.append([a, b, name, name, round(busy, 3), *([label] if label else [])])
             if not busy and name != "quant.activation":
