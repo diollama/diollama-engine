@@ -28,6 +28,7 @@ SAMPLE_ACTIVE = "dio.sample.active_ticks"
 CoreState = Literal["run", "wait", "idle"]
 CORE_STATES: tuple[CoreState, ...] = ("run", "wait", "idle")
 STATE_NAMES: dict[str, CoreState] = {"dio.state.run": "run", "dio.state.idle": "idle"}
+TEAM_SUFFIX = ".dio.team"
 CoreInterval = tuple[int, int, CoreState]
 NAME = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*")
 UNSIGNED = re.compile(r"[0-9]+")
@@ -215,7 +216,8 @@ def roi_bounds(rows: Sequence[Row]) -> tuple[int, int]:
 def intervals(rows):
     """(spans, steps, layers): the closed spans (end order) with the step and layer current at their begin,
     and the windows of each step and layer (to the next step or layer, else the ROI end or the last row).
-    A span_end that matches nothing and a span never closed give no span (validate() names them)."""
+    Team activity spans are not logical spans. A span_end that matches nothing and a span never
+    closed give no span (validate() names them)."""
     spans, stacks = [], {}
     steps, layers = [], []
     step = layer = None
@@ -237,7 +239,8 @@ def intervals(rows):
             stack = stacks.get(r.hart)
             if stack and stack[-1][0].name == r.name:
                 b, s, l = stack.pop()
-                spans.append(Span(r.name, r.hart, b.tick, r.tick, s, l))
+                if not r.name.endswith(TEAM_SUFFIX):
+                    spans.append(Span(r.name, r.hart, b.tick, r.tick, s, l))
         elif r.kind == "step":
             close_layer(r.tick)
             close_step(r.tick)

@@ -1,6 +1,7 @@
 """Project DioLlama events and optional Gemmini trace into Studio's run artifacts."""
 
 import json
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -13,6 +14,8 @@ from npu_summary import trace_input
 from studio_timeline import write_timeline
 
 FORMAT = "diollama"
+# The protocol's quantization family (docs/diollama-sdk.md): quant.scale, quant.weights, quant.activation, ...
+QUANT_PREFIX = "quant."
 
 
 def _annotations(rows):
@@ -42,7 +45,10 @@ def _annotations(rows):
                 "nested_label": nested_label,
                 "annotation_root": parent is None or parent["name"].startswith(dio_report.PART_PREFIX),
             }
-            quant = row.line if row.name == "quant.activation" else spans[row.line]["quant"]
+            # A quant.* span outside another is one quantization call; those inside it are its stages.
+            quant = spans[row.line]["quant"]
+            if quant is None and row.name.startswith(QUANT_PREFIX):
+                quant = row.line
             stack.append((row.line, quant))
         elif row.kind == "span_end":
             begin, _ = stacks[row.hart].pop()
@@ -87,7 +93,8 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
 
     generic, quantize, cpu, boxes, parts = [], {}, [], [], []
     by_step = defaultdict(list)
-    has_ops = any(s["name"].startswith("op.") for s in spans.values())
+    logical = [s for s in spans.values() if not s["name"].endswith(dio_events.TEAM_SUFFIX)]
+    has_ops = any(s["name"].startswith("op.") for s in logical)
 
     def node_span(span) -> bool:
         standalone = span["name"].startswith(dio_report.NODE_PREFIX) and not span["nested_label"]
@@ -96,17 +103,36 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
 
     # The node strip follows the hart that runs the graph: hart 0 usually, another hart when the
     # application keeps hart 0 for issuing accelerator commands.
-    node_harts = Counter(s["hart"] for s in spans.values() if node_span(s))
+    node_harts = Counter(s["hart"] for s in logical if node_span(s))
     node_hart = node_harts.most_common(1)[0][0] if node_harts else 0
+
+    # A team copy inside the same-named span of its own hart (the thread that opened the region
+    # also works in it) repeats what that span already shows.
+    opened = defaultdict(list)
+    for s in logical:
+        opened[(s["hart"], s["name"])].append((s["begin"], s["end"]))
+    for intervals in opened.values():
+        intervals.sort()
+
+    def repeated(span) -> bool:
+        intervals = opened.get((span["hart"], span["name"].removesuffix(dio_events.TEAM_SUFFIX)), [])
+        i = bisect_right(intervals, (span["begin"], float("inf"))) - 1
+        return i >= 0 and span["end"] <= intervals[i][1]
+
     for index, span in spans.items():
         name, hart, depth = span["name"], span["hart"], span["depth"]
         begin, end = span["begin"], span["end"]
         a, b = at(begin), at(end)
         us = (end - begin) * scale
-        generic.append({"name": name, "hart": hart, "depth": depth, "begin_us": a, "end_us": b})
-        if name == "quant.activation":
-            quantize[index] = [a, b, []]
-        elif name.startswith("quant.exsia.") and span["quant"] in quantize:
+        if name.endswith(dio_events.TEAM_SUFFIX) and repeated(span):
+            continue
+        generic.append({"name": name.removesuffix(dio_events.TEAM_SUFFIX), "hart": hart,
+                        "depth": depth, "begin_us": a, "end_us": b})
+        if name.endswith(dio_events.TEAM_SUFFIX):
+            continue
+        if span["quant"] is None and name.startswith(QUANT_PREFIX):
+            quantize[index] = [a, b, [], name]
+        elif name.startswith(QUANT_PREFIX) and span["quant"] in quantize:
             quantize[span["quant"]][2].append([name, us, a, b])
 
         if name.startswith(dio_report.PART_PREFIX):
@@ -126,7 +152,7 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         if hart == node_hart and (not boxes or a >= boxes[-1][1]):
             busy = hardware.get("npu_busy_us", 0.0)
             boxes.append([a, b, name, name, round(busy, 3), *([label] if label else [])])
-            if not busy and name != "quant.activation":
+            if not busy and not name.startswith(QUANT_PREFIX):
                 cpu.append((a, b))
 
     steps, phase_steps, windows = [], defaultdict(list), []

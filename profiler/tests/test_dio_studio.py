@@ -10,11 +10,10 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app" / "studio"))
-from service.llamatimeline import read_timeline
-
 import dio_events
 import dio_studio
 from analyze import HART_TID_BASE
+from service.llamatimeline import read_timeline
 from studio_timeline import write_timeline
 
 FIXTURE = Path(__file__).with_name("fixtures") / "dio_studio"
@@ -40,7 +39,7 @@ class DioStudioTest(unittest.TestCase):
         self.assertEqual(timeline["steps"][0], [0.83, 168598.543, "prefill 0"])
         self.assertEqual(timeline["layers"][0], [1442.485, 29614.036, "L0"])
         self.assertEqual(timeline["end"], 242006.32)
-        self.assertEqual(timeline["stages"]["quantize"][0], [1753.993, 2286.686, []])
+        self.assertEqual(timeline["stages"]["quantize"][0], [1753.993, 2286.686, [], "quant.activation"])
         self.assertEqual(timeline["spans"][0],
                          {"name": "quant.activation", "hart": 0, "begin_us": 1753.993,
                           "end_us": 2286.686, "depth": 0})
@@ -82,9 +81,31 @@ class DioStudioTest(unittest.TestCase):
         self.assertEqual(set(report["tables"]["prefill"]["op"]), {"mul_mat"})
         layer = report["tables"]["prefill"]["layer"][3]
         self.assertEqual((layer["count"], layer["total_us"]), (1, 5))
-        self.assertEqual(timeline["stages"]["quantize"], [[3, 8, [["quant.exsia.local", 3, 3, 6]]]])
+        self.assertEqual(timeline["stages"]["quantize"],
+                         [[3, 8, [["quant.exsia.local", 3, 3, 6]], "quant.activation"]])
         self.assertEqual([(s["hart"], s["depth"]) for s in timeline["spans"]], [(0, 0), (0, 1), (0, 2), (1, 0)])
         self.assertIsNone(report["ttft_us"])
+
+    def test_each_outermost_quant_span_is_a_quantization_call(self) -> None:
+        rows = [
+            dio_events.Row(tick * 10**6, hart, kind, name, value, i)
+            for i, (tick, hart, kind, name, value) in enumerate([
+                (10, 0, "roi_begin", "dio.roi", 0),
+                (11, 0, "step", "dio.step", 0),
+                (12, 0, "span_begin", "op.mul_mat", 0),
+                (12, 0, "span_begin", "quant.scale", 0),
+                (14, 0, "span_end", "quant.scale", 0),
+                (15, 0, "span_begin", "quant.activation", 0),
+                (17, 0, "span_end", "quant.activation", 0),
+                (17, 0, "span_begin", "npu.dequant", 0),
+                (18, 0, "span_end", "npu.dequant", 0),
+                (18, 0, "span_end", "op.mul_mat", 0),
+                (20, 0, "roi_end", "dio.roi", 0),
+            ], 2)
+        ]
+        _, timeline = dio_studio.build(rows, "", "")
+        self.assertEqual(timeline["stages"]["quantize"],
+                         [[2, 4, [], "quant.scale"], [5, 7, [], "quant.activation"]])
 
     def test_node_strip_follows_the_hart_that_runs_the_graph(self) -> None:
         # Hart 0 only issues accelerator commands; the graph's op spans run on hart 1.
@@ -104,6 +125,61 @@ class DioStudioTest(unittest.TestCase):
         ]
         _, timeline = dio_studio.build(rows, "", "")
         self.assertEqual([box[2] for box in timeline["nodes"]], ["op.mul_mat", "op.add"])
+
+    def test_team_spans_label_core_activity_without_changing_logical_totals(self) -> None:
+        rows = [
+            dio_events.Row(tick * 1000, hart, kind, name, 0, i)
+            for i, (tick, hart, kind, name) in enumerate([
+                (0, 0, "roi_begin", "dio.roi"),
+                (1, 0, "step", "dio.step"),
+                (2, 0, "layer", "dio.layer"),
+                (2, 2, "state", "dio.state.run"),
+                (3, 1, "span_begin", "quant.activation"),
+                (4, 1, "span_begin", "quant.activation.dio.team"),
+                (4, 2, "span_begin", "quant.activation.dio.team"),
+                (7, 1, "span_end", "quant.activation.dio.team"),
+                (7, 2, "span_end", "quant.activation.dio.team"),
+                (8, 1, "span_end", "quant.activation"),
+                (10, 0, "roi_end", "dio.roi"),
+            ], 2)
+        ]
+        baseline = [r for r in rows if r.name != "quant.activation.dio.team"]
+        old_report, old_timeline = dio_studio.build(baseline, "", "", ticks_per_second=10**6)
+        report, timeline = dio_studio.build(rows, "", "", ticks_per_second=10**6)
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            write_timeline(home, timeline)
+            overview = read_timeline(home)["timeline"]
+
+        self.assertEqual(report, old_report)
+        self.assertEqual(timeline["stages"], old_timeline["stages"])
+        self.assertEqual(timeline["nodes"], old_timeline["nodes"])
+        self.assertEqual([span["name"] for span in overview["spans"] if span["hart"] == 2],
+                         ["quant.activation"])
+        profile = overview["core_profile"]
+        stack = profile["stacks"].index(["run", "quant.activation"])
+        self.assertAlmostEqual(sum(shares.get(str(stack), 0) for _, shares in profile["cores"]["2"]), 3000)
+
+    def test_team_copy_inside_the_opening_span_is_not_repeated(self) -> None:
+        team = "quant.activation" + dio_events.TEAM_SUFFIX
+        rows = [
+            dio_events.Row(tick * 10**6, hart, kind, name, 0, i)
+            for i, (tick, hart, kind, name) in enumerate([
+                (10, 0, "roi_begin", "dio.roi"),
+                (11, 0, "step", "dio.step"),
+                (12, 1, "span_begin", "quant.activation"),
+                (13, 1, "span_begin", team),
+                (13, 2, "span_begin", team),
+                (15, 2, "span_end", team),
+                (16, 1, "span_end", team),
+                (17, 1, "span_end", "quant.activation"),
+                (20, 0, "roi_end", "dio.roi"),
+            ], 2)
+        ]
+        _, timeline = dio_studio.build(rows, "", "")
+        self.assertEqual([(s["hart"], s["name"]) for s in timeline["spans"]],
+                         [(1, "quant.activation"), (2, "quant.activation")])
+        self.assertEqual(len(timeline["stages"]["quantize"]), 1)
 
     def test_incomplete_roi_is_not_published_as_measured(self) -> None:
         with self.assertRaisesRegex(dio_events.FormatError, "complete llama ROI"):
