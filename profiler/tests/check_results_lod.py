@@ -18,27 +18,32 @@ def check(baseline, compact):
     lod = overview["lod"]
     width = lod["chunk_us"]
     dma_width = old["dma_bin_us"]
-    for key in old.keys() - {"lanes", "dma", "dma_bin_us", "nodes", "spans", "stages"}:
+    for key in old.keys() - {"lanes", "lane_commands", "dma", "dma_write", "dma_bin_us", "nodes", "spans"}:
         assert old[key] == overview[key], key
 
     restored = defaultdict(list)
     for index in lod["chunks"]:
         with gzip.open(compact / lod["directory"] / f"{index}.json.gz", "rt") as handle:
             chunk = json.load(handle)
-        for group in ("lanes", "stages"):
-            for name, rows in chunk.get(group, {}).items():
-                restored[group, name].extend(row for row in rows if floor(row[0] / width) == index)
+        counted = chunk.get("lane_commands", {})
+        for name, rows in chunk.get("lanes", {}).items():
+            own = [floor(row[0] / width) == index for row in rows]
+            restored["lanes", name].extend(row for row, mine in zip(rows, own) if mine)
+            restored["lane_commands", name].extend(n for n, mine in zip(counted.get(name, []), own) if mine)
         for group, start in [
             ("spans", lambda row: row["begin_us"]),
             ("nodes", lambda row: row[0]),
             ("dma", lambda row: row[0] * dma_width),
+            ("dma_write", lambda row: row[0] * dma_width),
         ]:
             restored[group].extend(row for row in chunk.get(group, []) if floor(start(row) / width) == index)
-    for key in ("spans", "nodes", "dma"):
+    for key in ("spans", "nodes", "dma", "dma_write"):
         assert old.get(key, []) == restored[key], key
-    for group in ("lanes", "stages"):
-        for name, rows in old[group].items():
+    for group in ("lanes", "lane_commands"):
+        for name, rows in old.get(group, {}).items():
             assert restored[group, name] == rows, (group, name)
+    for name, counts in old.get("lane_commands", {}).items():
+        assert sum(counts) == sum(overview["lane_commands"][name]), name
     for name, rows in old["lanes"].items():
         assert fsum(b - a for a, b in rows) == overview["lane_busy_us"][name], name
     assert sum(size for _, size in old["dma"]) == sum(size for _, size in overview["dma"])

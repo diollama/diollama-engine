@@ -22,6 +22,16 @@ def coalesce(intervals, gap):
     return out
 
 
+def _joined_counts(rows, joined, counts):
+    """`counts`, one per interval of `rows`, summed over the intervals each of `joined` (coalesce(rows)) is made of."""
+    sums, at = [0] * len(joined), 0
+    for (a, _), count in zip(rows, counts, strict=True):
+        while joined[at][1] < a:
+            at += 1
+        sums[at] += count
+    return sums
+
+
 def rebin(bins, factor):
     return [[index, sum(size for _, size in group)]
             for index, group in groupby(bins, lambda row: row[0] // factor)]
@@ -160,8 +170,8 @@ def write_timeline(run, timeline):
     factor = max(1, ceil(gap / dma_width))
     chunks = defaultdict(dict)
 
-    def add(group, rows, bounds, name=None):
-        for row in rows:
+    def add(group, rows, bounds, name=None, values=None):
+        for row, value in zip(rows, rows if values is None else values, strict=True):
             a, b = bounds(row)
             first = floor(a / width)
             last = max(first, ceil(b / width) - 1)
@@ -169,25 +179,31 @@ def write_timeline(run, timeline):
                 target = chunks[index]
                 if name is not None:
                     target = target.setdefault(group, {})
-                target.setdefault(name if name is not None else group, []).append(row)
+                target.setdefault(name if name is not None else group, []).append(value)
 
     def pair(row):
         return row[0], row[1]
 
+    def dma_bin(row):
+        return row[0] * dma_width, (row[0] + 1) * dma_width
+
     lanes = {key: rows for key, rows in timeline["lanes"].items() if key not in ("harts", "cores")}
     harts = timeline["lanes"].get("harts", {})
     cores = timeline["lanes"].get("cores", {})
+    counts = timeline.get("lane_commands", {})
     for name, rows in lanes.items():
         add("lanes", rows, pair, name)
+    # A unit's commands per interval go where its intervals go, in their order.
+    for name, sums in counts.items():
+        add("lane_commands", lanes[name], pair, name, sums)
     for name, rows in harts.items():
         add("harts", rows, pair, name)
     for name, rows in cores.items():
         add("cores", rows, pair, name)
-    add("dma", timeline["dma"], lambda row: (row[0] * dma_width, (row[0] + 1) * dma_width))
+    add("dma", timeline["dma"], dma_bin)
+    add("dma_write", timeline.get("dma_write", []), dma_bin)
     add("nodes", timeline["nodes"], pair)
     add("spans", timeline.get("spans", []), lambda row: (row["begin_us"], row["end_us"]))
-    for name, rows in timeline["stages"].items():
-        add("stages", rows, pair, name)
 
     # Publish the index last; an interrupted rebuild cannot replace referenced chunks.
     directory = run / f"timeline-detail-{uuid4().hex}"
@@ -196,7 +212,7 @@ def write_timeline(run, timeline):
         (directory / f"{index}.json.gz").write_bytes(
             gzip.compress(json.dumps(content, separators=(",", ":")).encode(), compresslevel=1),
         )
-    # Parts, like steps and layers, are exact in the index and need no per-window chunk copies.
+    # Stages and parts, like steps and layers, are whole in the index and need no per-window chunk copies.
     overview = {
         **timeline,
         "lanes": {key: coalesce(rows, gap) for key, rows in lanes.items()},
@@ -207,6 +223,12 @@ def write_timeline(run, timeline):
         "lod": {"version": 1, "overview_gap_us": gap, "detail_dma_bin_us": dma_width,
                 "chunk_us": width, "directory": directory.name, "chunks": sorted(chunks)},
     }
+    if "dma_write" in timeline:
+        overview["dma_write"] = rebin(timeline["dma_write"], factor)
+    if counts:
+        overview["lane_commands"] = {
+            name: _joined_counts(lanes[name], overview["lanes"][name], rows) for name, rows in counts.items()
+        }
     if harts:
         overview["lanes"]["harts"] = {key: _hart_overview(rows, gap) for key, rows in harts.items()}
         overview["lane_busy_us"]["harts"] = {key: fsum((b - a) * f for a, b, f in rows) for key, rows in harts.items()}

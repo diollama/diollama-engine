@@ -113,6 +113,8 @@ class LlamaBreakdownTest(unittest.TestCase):
         self.assertEqual(t["lanes"]["npu"], [[0.12, 0.16], [0.2, 0.3]])
         self.assertNotIn([0.1, 0.4], t["lanes"]["cpu"])
         self.assertEqual(t["dma"], [[0, 256]])
+        self.assertEqual(t["dma_write"], [])
+        self.assertEqual(t["lane_commands"], {"LOAD": [], "EXECUTE": [1], "STORE": []})
 
     def test_function_stages(self):
         # A quantize_activation call from PreparationCache::prepare, through two callees, until

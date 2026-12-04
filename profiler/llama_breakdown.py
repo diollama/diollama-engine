@@ -410,27 +410,38 @@ def _layer_label(node):
 
 
 def hardware_lanes(view, origin, cpu):
-    """Shared trace projection: ROI-relative hardware intervals and DMA bandwidth bins."""
+    """Shared trace projection: ROI-relative hardware intervals, commands per interval and DMA bandwidth bins."""
     def rel(spans):
         return [[round(a - origin, 3), round(b - origin, 3)] for a, b in spans]
 
+    def bins(sizes):
+        return [[i, round(v)] for i, v in sorted(sizes.items()) if v >= 0.5]
+
+    def commands(lane):
+        # A command starts in the interval its own is joined into, so each interval has those from its start on.
+        firsts = [bisect_left(lane["starts"], a) for a, _ in lane["busy"]]
+        return [stop - first for first, stop in zip(firsts, [*firsts[1:], len(lane["starts"])])]
+
     lanes = {"cpu": union(cpu)}
-    dma = defaultdict(float)
-    if view:
-        lanes["npu"] = rel(view["busy"])
-        for name in UNITS + DMA_OPS:
-            lanes[name] = rel(view[name]["busy"])
-        lanes["waits"] = rel(union([span for spans in view["waits"].values() for span in spans]))
-        for op in DMA_OPS:
-            for s, e, size, _ in view[op]["spans"]:
-                s, e = s - origin, e - origin
-                first, last = int(s // DMA_BIN_US), int(e // DMA_BIN_US)
-                for i in range(first, last + 1):
-                    part = min(e, (i + 1) * DMA_BIN_US) - max(s, i * DMA_BIN_US)
-                    dma[i] += size * (part / (e - s) if e > s else 1.0)
+    if not view:
+        return {"lanes": lanes, "dma_bin_us": DMA_BIN_US, "dma": []}
+    lanes["npu"] = rel(view["busy"])
+    for name in UNITS + DMA_OPS:
+        lanes[name] = rel(view[name]["busy"])
+    lanes["waits"] = rel(union([span for spans in view["waits"].values() for span in spans]))
+    dma, written = defaultdict(float), defaultdict(float)
+    for op in DMA_OPS:
+        ways = (dma, written) if op == "DMA_WRITE" else (dma,)
+        for s, e, size, _ in view[op]["spans"]:
+            s, e = s - origin, e - origin
+            first, last = int(s // DMA_BIN_US), int(e // DMA_BIN_US)
+            for i in range(first, last + 1):
+                part = min(e, (i + 1) * DMA_BIN_US) - max(s, i * DMA_BIN_US)
+                for way in ways:
+                    way[i] += size * (part / (e - s) if e > s else 1.0)
     return {
-        "lanes": lanes, "dma_bin_us": DMA_BIN_US,
-        "dma": [[i, round(v)] for i, v in sorted(dma.items()) if v >= 0.5],
+        "lanes": lanes, "dma_bin_us": DMA_BIN_US, "dma": bins(dma), "dma_write": bins(written),
+        "lane_commands": {name: commands(view[name]) for name in UNITS},
     }
 
 
@@ -443,7 +454,11 @@ def timeline(r, stats_path, trace_path, ftrace_path=None):
     lanes are disjoint [start, end] intervals: cpu (nodes the NPU did no
     work in), npu (any Gemmini unit or DMA busy), each unit, each DMA
     direction and core waits. dma holds [bin, bytes] for the nonzero
-    DMA_BIN_US bins, each command's bytes spread evenly over its span. With a
+    DMA_BIN_US bins, each command's bytes spread evenly over its span, and
+    dma_write the part of those bytes the NPU wrote: the rest of a bin it
+    read. A unit's lane is the union of its commands' intervals, which does
+    not say how many they were: lane_commands holds, per unit, the commands
+    that started in each interval of its lane, in the lane's order. With a
     gem5 function trace, stages holds function_stages() per stage in the same us.
     """
     _, records = load_records(r["records_path"])
