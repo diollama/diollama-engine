@@ -32,6 +32,21 @@ def _joined_counts(rows, joined, counts):
     return sums
 
 
+def _lane_profile(rows, joined, width):
+    """The busy time of `rows` in every overview cell each interval of `joined` (coalesce(rows)) overlaps."""
+    cells = [[0.0] * (ceil(b / width) - floor(a / width)) for a, b in joined]
+    at = 0
+    for a, b in rows:
+        while joined[at][1] < a:
+            at += 1
+        first = floor(joined[at][0] / width)
+        for index in range(floor(a / width), ceil(b / width)):
+            lo, hi = max(a, index * width), min(b, (index + 1) * width)
+            if hi > lo:
+                cells[at][index - first] += hi - lo
+    return [[round(us, 3) for us in sums] for sums in cells]
+
+
 def rebin(bins, factor):
     return [[index, sum(size for _, size in group)]
             for index, group in groupby(bins, lambda row: row[0] // factor)]
@@ -212,10 +227,11 @@ def write_timeline(run, timeline):
         (directory / f"{index}.json.gz").write_bytes(
             gzip.compress(json.dumps(content, separators=(",", ":")).encode(), compresslevel=1),
         )
+    joined = {key: coalesce(rows, gap) for key, rows in lanes.items()}
     # Stages and parts, like steps and layers, are whole in the index and need no per-window chunk copies.
     overview = {
         **timeline,
-        "lanes": {key: coalesce(rows, gap) for key, rows in lanes.items()},
+        "lanes": dict(joined),
         "lane_busy_us": {key: fsum(b - a for a, b in rows) for key, rows in lanes.items()},
         "dma": rebin(timeline["dma"], factor),
         "dma_bin_us": dma_width * factor,
@@ -227,8 +243,14 @@ def write_timeline(run, timeline):
         overview["dma_write"] = rebin(timeline["dma_write"], factor)
     if counts:
         overview["lane_commands"] = {
-            name: _joined_counts(lanes[name], overview["lanes"][name], rows) for name, rows in counts.items()
+            name: _joined_counts(lanes[name], joined[name], rows) for name, rows in counts.items()
         }
+    # An interval the overview joined is not busy for all of its length: its cells say how busy it was.
+    profile = {
+        key: _lane_profile(rows, joined[key], gap) for key, rows in lanes.items() if len(joined[key]) < len(rows)
+    }
+    if profile:
+        overview["lane_profile"] = {"cell_us": gap, "lanes": profile}
     if harts:
         overview["lanes"]["harts"] = {key: _hart_overview(rows, gap) for key, rows in harts.items()}
         overview["lane_busy_us"]["harts"] = {key: fsum((b - a) * f for a, b, f in rows) for key, rows in harts.items()}
