@@ -276,7 +276,7 @@ private:
     void  expand_loop_ws(const Queued &q);
     void  expand_loop_conv(const Queued &q);
     void  do_counter(const RawCommand &cmd);
-    bool  event_active(uint8_t event) const;
+    static bool event_active(uint8_t event, bool ld, bool st, bool ex);
     Tick  event_ticks(uint8_t event) const;
     void  track_activity();
     Entry make_entry(const Queued &q);

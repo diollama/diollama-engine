@@ -268,16 +268,9 @@ Accept GemminiDevice::accept(const RawCommand &command)
  * reset/config/snapshot writes. CounterFile's take_value uses the addressed
  * slot's external bit even when capturing all slots; preserve that RTL detail.
  */
-/* Is internal counter @event counting right now (see counters_)? */
-bool GemminiDevice::event_active(uint8_t event) const
+/* Is internal counter @event counting while the load, store and execute queues are @ld, @st, @ex busy? */
+bool GemminiDevice::event_active(uint8_t event, bool ld, bool st, bool ex)
 {
-    auto busy = [&](Queue q) {
-        return std::any_of(units_.begin(), units_.end(),
-                           [&](const Unit &u) {
-                               return u.busy && u.queue == q && u.phase != Phase::Start;
-                           });
-    };
-    const bool ld = busy(Queue::Load), st = busy(Queue::Store), ex = busy(Queue::Execute);
     switch (event) {
     case 1:  return  ld && !st && !ex;
     case 2:  return !ld &&  st && !ex;
@@ -305,9 +298,18 @@ void GemminiDevice::track_activity()
     const Tick cycles = now() / timing_.clock.period - last_entry_ / timing_.clock.period;
     for (auto *stream : {&reader_, &writer_})
         stream->latency += uint32_t(cycles * stream->outstanding);
+    // One pass over the units: this runs at every entry point.
+    bool ld = false, st = false, ex = false;
+    for (const Unit &u : units_) {
+        if (!u.busy || u.phase == Phase::Start)
+            continue;
+        ld |= u.queue == Queue::Load;
+        st |= u.queue == Queue::Store;
+        ex |= u.queue == Queue::Execute;
+    }
     for (uint8_t e : {1, 2, 3, 4, 5, 6, 7, 13}) {
         Activity  &a  = activity_[e];
-        const bool on = e == 13 ? store_.config.pool_stride != 0 : event_active(e);
+        const bool on = e == 13 ? store_.config.pool_stride != 0 : event_active(e, ld, st, ex);
         if (on == a.on)
             continue;
         if (a.on)
