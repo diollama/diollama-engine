@@ -457,6 +457,9 @@ private:
     };
     Activity activity_[EVENTS];
     Tick     last_entry_ = 0;
+    /* Busy states are followed from the first counter configured to an internal event on: a
+     * counter reads the ticks since its configure, so the history before it is never read. */
+    bool     activity_followed_ = false;
 };
 
 } /* namespace diollama::npu::gemmini */

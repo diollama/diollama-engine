@@ -298,6 +298,10 @@ void GemminiDevice::track_activity()
     const Tick cycles = now() / timing_.clock.period - last_entry_ / timing_.clock.period;
     for (auto *stream : {&reader_, &writer_})
         stream->latency += uint32_t(cycles * stream->outstanding);
+    if (!activity_followed_) {
+        last_entry_ = now();
+        return;
+    }
     // One pass over the units: this runs at every entry point.
     bool ld = false, st = false, ex = false;
     for (const Unit &u : units_) {
@@ -358,6 +362,10 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
             c.snapshot = live(c, selected.external);
     }
     if (f.configure) {
+        if (!f.external && !activity_followed_) {
+            activity_followed_ = true;
+            track_activity();
+        }
         selected.event    = f.event;
         selected.external = f.external;
         selected.base     = event_ticks(f.event);
