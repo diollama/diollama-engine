@@ -1,4 +1,4 @@
-/* RISC-V-DynDNN-gemmini-include/gemmini.h declares this counter extern; the
+/* include/gemmini.h (its cycle reader) declares this counter extern; the
  * application owns its definition. */
 #include <stdint.h>
 

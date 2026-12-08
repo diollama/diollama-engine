@@ -3,18 +3,19 @@
 # (picolibc + RISC-V semihosting) for configs/soc/riscv_gemmini_se.py
 # --bare-metal.
 #
-#   make GEMMINI_TESTS=<gemmini-rocc-tests> GEMMINI_INCLUDE=<C headers> \
+#   make GEMMINI_TESTS=<gemmini-rocc-tests> [GEMMINI_INCLUDE=<C headers>] \
 #        [TESTS="mvin_mvout ..."] [OUT=build] [BAREMETAL=1]
 #
-# GEMMINI_INCLUDE is the C gemmini.h set (RISC-V-DynDNN-gemmini-include);
-# the tests include it as "include/gemmini_testutils.h".
+# GEMMINI_INCLUDE is the C gemmini.h set, by default include/ next to this
+# file (the AISA variant of gemmini-rocc-tests' include/, with its cycle
+# reader); the tests include it as "include/gemmini_testutils.h".
 # Geometry overrides use that header's int8/int32 ABI. Match them with
 # --gemmini-{dim,spad-banks,spad-bank-rows,acc-rows,dma-max-bytes} in gem5.
 # Use a separate OUT per build mode (including QUIET_TILED).
 
 DYN ?= ../../..
 GEMMINI_TESTS ?= $(DYN)/reference/gemmini-aisa-aisa-customizations/software/gemmini-rocc-tests
-GEMMINI_INCLUDE ?= $(DYN)/reference/RISC-V-DynDNN-gemmini-include
+GEMMINI_INCLUDE ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST))))/include
 BAREMETAL ?= 0
 OUT ?= build
 GEOMETRY := DIM BANK_NUM BANK_ROWS ACC_ROWS MAX_BYTES
