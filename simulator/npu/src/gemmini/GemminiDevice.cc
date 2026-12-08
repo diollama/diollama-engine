@@ -176,6 +176,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
  */
 Accept GemminiDevice::accept(const RawCommand &command)
 {
+    if (functional_active_)
+        return Accept::Stall;
     track_activity();
     const auto decoded = isa::decode_command(command, Architecture::Gemmini);
     if (decoded.status != DecodeStatus::Ok) {
@@ -234,7 +236,7 @@ Accept GemminiDevice::accept(const RawCommand &command)
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
         expand_loop_ws(q);
-        feed();
+        start_loop();
         return Accept::Accepted;
     case Funct::LoopConvConfig1:
     case Funct::LoopConvConfig2:
@@ -251,12 +253,17 @@ Accept GemminiDevice::accept(const RawCommand &command)
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
         expand_loop_conv(q);
-        feed();
+        start_loop();
         return Accept::Accepted;
     default:
         break;
     }
 
+    if (timing_.functional && rs_.empty() && generated_.empty() &&
+        !store_pending() && write_acks_.empty()) {
+        run_functional(q);
+        return Accept::Accepted;
+    }
     if (!generated_.empty() || !enqueue(q))
         return Accept::Stall;
     try_issue();
@@ -286,7 +293,7 @@ bool GemminiDevice::event_active(uint8_t event, bool ld, bool st, bool ex)
 /* Ticks internal counter @event has counted since construction. */
 Tick GemminiDevice::event_ticks(uint8_t event) const
 {
-    if (event >= EVENTS)
+    if (timing_.functional || event >= EVENTS)
         return 0;
     const Activity &a = activity_[event];
     return a.total + (a.on ? now() - a.since : 0);
@@ -295,6 +302,8 @@ Tick GemminiDevice::event_ticks(uint8_t event) const
 /* At the start of an entry point: close the busy states that held since the last one. */
 void GemminiDevice::track_activity()
 {
+    if (timing_.functional)
+        return;
     const Tick cycles = now() / timing_.clock.period - last_entry_ / timing_.clock.period;
     for (auto *stream : {&reader_, &writer_})
         stream->latency += uint32_t(cycles * stream->outstanding);
@@ -334,10 +343,10 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
         switch (c.event) {
         case 4: return reader_.bytes;
         case 5: return writer_.bytes;
-        case 6: return reader_.latency;
-        case 7: return writer_.latency;
+        case 6: return timing_.functional ? 0 : reader_.latency;
+        case 7: return timing_.functional ? 0 : writer_.latency;
         }
-        if (c.event < 1 || c.event > 3)
+        if (timing_.functional || c.event < 1 || c.event > 3)
             return 0;
         const Queue queue = c.event == 1 ? Queue::Load :
                             c.event == 2 ? Queue::Store : Queue::Execute;
@@ -382,6 +391,23 @@ bool GemminiDevice::enqueue(const Queued &q)
     if (uint32_t(used) >= capacity(e.queue))
         return false;
 
+    allocate_config(q);
+
+    e.seq = next_seq_++;
+    // Controller.scala:131,145,155,162; LoopConv:1212, LoopMatmul:808.
+    // Raw commands traverse four registered queues before RS, generated
+    // matmul commands only unrolled_cmd (conv also traverses LoopMatmul).
+    // RS alloc -> issue and controller command FIFO are also registered.
+    const unsigned ingress = !q.parent ? 4 :
+        loops_.at(q.parent).q.funct == Funct::LoopConvWs ? 2 : 1;
+    e.earliest = edge_after_cycles(ingress + 2);
+    rs_.push_back(e);
+    trace_command(q, Stage::Accepted);
+    return true;
+}
+
+void GemminiDevice::allocate_config(const Queued &q)
+{
     /* Later operand ranges see this CONFIG's strides (RTL: config regs). */
     if (q.funct == Funct::Config) {
         switch (isa::decode_config_kind(q.command.rs1)) {
@@ -414,17 +440,149 @@ bool GemminiDevice::enqueue(const Queued &q)
         }
     }
 
-    e.seq = next_seq_++;
-    // Controller.scala:131,145,155,162; LoopConv:1212, LoopMatmul:808.
-    // Raw commands traverse four registered queues before RS, generated
-    // matmul commands only unrolled_cmd (conv also traverses LoopMatmul).
-    // RS alloc -> issue and controller command FIFO are also registered.
-    const unsigned ingress = !q.parent ? 4 :
-        loops_.at(q.parent).q.funct == Funct::LoopConvWs ? 2 : 1;
-    e.earliest = edge_after_cycles(ingress + 2);
-    rs_.push_back(e);
-    trace_command(q, Stage::Accepted);
-    return true;
+}
+
+void GemminiDevice::start_loop()
+{
+    if (timing_.functional && rs_.empty() && !store_pending() &&
+        write_acks_.empty() && !loop_needs_timing())
+        run_functional();
+    else
+        feed();
+}
+
+bool GemminiDevice::loop_needs_timing() const
+{
+    // OS fusion depends on which commands are visible to EX at writeback.
+    // The RS also has no DRAM alias scoreboarding across LD and ST.
+    LoadState loads[3] = {load_[0], load_[1], load_[2]};
+    auto st = store_.config;
+    using Span = std::pair<uint64_t, uint64_t>; // inclusive byte bounds
+    std::vector<Span> reads, writes;
+    for (const auto &q : generated_) {
+        const auto &cmd = q.command;
+        switch (q.funct) {
+        case Funct::Preload: case Funct::ComputePreloaded: case Funct::ComputeAccumulate:
+            if (!exec_.weight_stationary)
+                return true;
+            continue;
+        case Funct::Config:
+            switch (isa::decode_config_kind(cmd.rs1)) {
+            case ConfigKind::Load: {
+                const auto ld = isa::decode_config_ld(cmd.rs1, cmd.rs2);
+                if (ld.state_id <= 2) {
+                    loads[ld.state_id].stride = ld.dram_stride_bytes;
+                    loads[ld.state_id].shrink = ld.shrink;
+                }
+                break;
+            }
+            case ConfigKind::Store:
+                st = isa::decode_config_st(cmd.rs1, cmd.rs2);
+                break;
+            default: return true;
+            }
+            continue;
+        default: break;
+        }
+        const bool write = q.funct == Funct::Mvout;
+        if (!write && !cmd.rs1)
+            continue; // zero writer
+        const auto m = isa::decode_matrix_operand(cmd.rs2, layout_);
+        const auto &ld = loads[q.funct == Funct::Mvin ? 0 : q.funct == Funct::Mvin2 ? 1 : 2];
+        const auto bits = m.address.is_acc && (write ? m.address.read_full : !ld.shrink) ?
+            config_.accumulator_bits : config_.input_bits;
+        const uint64_t stride = write ? st.dram_stride_bytes : ld.stride;
+        const uint64_t cols = write && st.pool_stride ? st.pocols : st.ocols;
+        const uint64_t rows = write && st.pool_stride ? st.porows : st.orows;
+        const uint64_t last_row = write && (st.pool_stride || st.pool_size) ?
+            (rows && cols ? (rows - 1) * st.pool_out_dim + cols - 1 : 0) :
+            (m.rows ? m.rows - 1 : 0);
+        const uint64_t bytes = packed_bytes(m.cols, bits);
+        uint64_t end;
+        if (!bytes || __builtin_mul_overflow(last_row, stride, &end) ||
+            __builtin_add_overflow(end, bytes - 1, &end) ||
+            __builtin_add_overflow(end, cmd.rs1, &end))
+            return true;
+        (write ? writes : reads).emplace_back(cmd.rs1, end);
+    }
+    if (reads.empty() || writes.empty())
+        return false;
+    std::sort(reads.begin(), reads.end());
+    std::sort(writes.begin(), writes.end());
+    auto r = reads.begin(), w = writes.begin();
+    while (r != reads.end() && w != writes.end()) {
+        if (r->second < w->first)
+            ++r;
+        else if (w->second < r->first)
+            ++w;
+        else
+            return true;
+    }
+    return false;
+}
+
+void GemminiDevice::run_functional(std::optional<Queued> first)
+{
+    while (first || !generated_.empty()) {
+        const Queued q = first ? *first : generated_.front();
+        if (!first)
+            generated_.pop_front();
+        first.reset();
+        active_ = &functional_unit_.emplace();
+        active_->q = q;
+        functional_active_ = true;
+        allocate_config(q);
+        trace_command(q, Stage::Accepted);
+        trace_command(q, Stage::Issued);
+        if (start_dma(q) && !cur().to_submit.empty()) {
+            submit_functional_dma();
+            return;
+        }
+        apply_command(q);
+        trace_command(q, Stage::Retired, cur().faulted);
+        retire_loop_child(q.parent);
+    }
+    functional_active_ = false;
+    active_ = nullptr;
+    unstall();
+}
+
+void GemminiDevice::submit_functional_dma()
+{
+    auto &x = cur();
+    while (!x.to_submit.empty()) {
+        const Chunk c = x.to_submit.front();
+        const auto id = submit_packet(front(), x.op, c,
+                                      x.op == MemoryOp::Write ? &x.rows[c.row] : nullptr);
+        if (!id)
+            break;
+        x.in_flight.emplace(*id, c);
+        x.to_submit.pop_front();
+    }
+}
+
+void GemminiDevice::functional_memory_responded()
+{
+    auto &x = cur();
+    while (auto response = memory_port().poll_response()) {
+        const auto it = x.in_flight.find(response->id);
+        if (it == x.in_flight.end())
+            throw std::logic_error("GemminiDevice: response for unknown request");
+        const Chunk c = it->second;
+        x.in_flight.erase(it);
+        if (x.op == MemoryOp::Read)
+            finish_read_packet(c, *response);
+        else
+            finish_write_packet(front(), c, response->id, response->status == MemoryStatus::Ok);
+    }
+    if (!x.to_submit.empty())
+        submit_functional_dma();
+    if (!x.in_flight.empty())
+        return;
+    apply_command(front());
+    trace_command(front(), Stage::Retired, x.faulted);
+    retire_loop_child(front().parent);
+    run_functional();
 }
 
 /* Move generated LOOP_WS commands into the RS, in order, while it has room. */
@@ -722,6 +880,8 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
 /* Earliest event of any slot: Start, Finish, or a DMA request held by the beat pace. */
 std::optional<Tick> GemminiDevice::next_event() const
 {
+    if (functional_active_)
+        return std::nullopt;
     std::optional<Tick> next;
     if (store_pending())
         next = store_edge_;
@@ -771,12 +931,7 @@ void GemminiDevice::process_event()
             finish_dma_if_ready();
         } else {
             const auto &[q, c] = write_acks_.at(d.id);
-            trace(MemoryEvent{0, d.id, q.command.command_id,
-                              MemoryOp::Write, c.address, c.size, true});
-            if (d.ok)
-                writer_.bytes += c.packet_bytes;
-            else
-                raise_fault(q.parent ? q.parent : q.command.command_id, "DMA write failed");
+            finish_write_packet(q, c, d.id, d.ok);
             write_acks_.erase(d.id);
             --writer_.outstanding;
             if (timing_.serial)
@@ -813,6 +968,8 @@ void GemminiDevice::process_event()
  */
 void GemminiDevice::memory_responded()
 {
+    if (functional_active_)
+        return functional_memory_responded();
     track_activity();
     while (auto response = memory_port().poll_response()) {
         const auto ack = write_acks_.find(response->id);
@@ -878,22 +1035,33 @@ void GemminiDevice::memory_responded()
                                  (wide ? 2 : 4) * timing_.clock.period, blocks,
                                  chunk.row, chunk.offset / row_bytes);
         }
-        trace(MemoryEvent{0, response->id, front().command.command_id,
-                          cur().op, chunk.address, chunk.size, true});
-
-        if (response->status != MemoryStatus::Ok) {
-            if (!cur().faulted)
-                fault("DMA request failed");
-        } else {
-            /* DMA.scala:317/618 adds 1 << TL size per D fire. A Get
-             * returns packet_bytes / beatBytes D beats; a Put one ack.
-             * MemoryPort returns those beats together in one callback. */
-            reader_.bytes += chunk.packet_bytes * beats;
-            std::copy(response->data.begin(), response->data.end(),
-                      cur().rows[chunk.row].begin() + chunk.offset);
-        }
+        finish_read_packet(chunk, *response);
         finish_dma_if_ready();
     }
+}
+
+void GemminiDevice::finish_read_packet(const Chunk &c, const MemoryResponse &response)
+{
+    trace(MemoryEvent{0, response.id, front().command.command_id,
+                      MemoryOp::Read, c.address, c.size, true});
+    if (response.status != MemoryStatus::Ok) {
+        if (!cur().faulted)
+            fault("DMA request failed");
+        return;
+    }
+    /* DMA.scala:317/618 counts each Get D beat, but only one Put ack. */
+    reader_.bytes += c.packet_bytes * (c.packet_bytes / (config_.dma_bus_bits / 8));
+    std::copy(response.data.begin(), response.data.end(),
+              cur().rows[c.row].begin() + c.offset);
+}
+
+void GemminiDevice::finish_write_packet(const Queued &q, const Chunk &c, uint64_t id, bool ok)
+{
+    trace(MemoryEvent{0, id, q.command.command_id, MemoryOp::Write, c.address, c.size, true});
+    if (ok)
+        writer_.bytes += c.packet_bytes;
+    else
+        raise_fault(q.parent ? q.parent : q.command.command_id, "DMA write failed");
 }
 
 /* ---- reservation station --------------------------------------------------- */
@@ -1118,7 +1286,11 @@ void GemminiDevice::complete(uint64_t seq)
     const uint64_t parent = it->q.parent;
     rs_.erase(it);
     unstall();
+    retire_loop_child(parent);
+}
 
+void GemminiDevice::retire_loop_child(uint64_t parent)
+{
     if (parent) {
         const auto loop = loops_.find(parent);
         if (--loop->second.left == 0) {
@@ -1146,7 +1318,19 @@ void GemminiDevice::fault(const char *reason)
 void GemminiDevice::reject(const char *reason)
 {
     fault(reason);
-    schedule_finish(0);
+    if (!functional_active_)
+        schedule_finish(0);
+}
+
+bool GemminiDevice::start_dma(const Queued &q)
+{
+    switch (q.funct) {
+    case Funct::Mvin:  start_mvin(q.command, load_[0]); return true;
+    case Funct::Mvin2: start_mvin(q.command, load_[1]); return true;
+    case Funct::Mvin3: start_mvin(q.command, load_[2]); return true;
+    case Funct::Mvout: start_mvout(q.command);         return true;
+    default:                                       return false;
+    }
 }
 
 void GemminiDevice::start_unit(Unit &unit)
@@ -1163,13 +1347,10 @@ void GemminiDevice::start_unit(Unit &unit)
     unit.cur = Current{};
     const Queued &q = unit.q;
     trace_command(q, Stage::Issued);
+    if (start_dma(q))
+        return;
 
     switch (q.funct) {
-    case Funct::Mvin:  start_mvin(q.command, load_[0]); return;
-    case Funct::Mvin2: start_mvin(q.command, load_[1]); return;
-    case Funct::Mvin3: start_mvin(q.command, load_[2]); return;
-    case Funct::Mvout: start_mvout(q.command);          return;
-
     case Funct::Config:
         if (unit.queue == Queue::Execute)
             port_free_[int(Queue::Execute)] = edge_after_cycles(timing_.config_cycles);
@@ -1333,23 +1514,28 @@ void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted) co
  * the RS until the COMPUTE that consumes it finishes (outside serial
  * mode), because a MVOUT of C depends on the PRELOAD entry.
  */
+void GemminiDevice::apply_command(const Queued &q)
+{
+    if (cur().faulted)
+        return;
+    switch (q.funct) {
+    case Funct::Mvin: case Funct::Mvin2: case Funct::Mvin3:
+        apply_mvin(); break;
+    case Funct::Config:            do_config(q.command);         break;
+    case Funct::Preload:           do_preload(q.command);        break;
+    case Funct::ComputePreloaded:  do_compute(q.command, true);  break;
+    case Funct::ComputeAccumulate: do_compute(q.command, false); break;
+    case Funct::Mvout:             break;   /* effect already applied */
+    default:                       fault("command not modeled yet"); break;
+    }
+}
+
 void GemminiDevice::finish_unit(Unit &unit)
 {
     active_ = &unit;
     const Queued   q   = unit.q;
     const uint64_t seq = unit.seq;
-
-    if (!cur().faulted) {
-        switch (q.funct) {
-        case Funct::Mvin: case Funct::Mvin2: case Funct::Mvin3:
-            apply_mvin(); break;
-        case Funct::Config:            do_config(q.command);         break;
-        case Funct::Preload:           do_preload(q.command);        break;
-        case Funct::ComputePreloaded:  do_compute(q.command, true);  break;
-        case Funct::ComputeAccumulate: do_compute(q.command, false); break;
-        default:                       break;   /* effect already applied */
-        }
-    }
+    apply_command(q);
     const bool faulted = cur().faulted;
     find(seq)->faulted = faulted;
     const Queue queue = unit.queue;
@@ -1459,8 +1645,23 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
             off += size;
         }
     }
-    dma_edge();
+    if (!functional_active_)
+        dma_edge();
     return true;
+}
+
+std::optional<uint64_t> GemminiDevice::submit_packet(const Queued &q, MemoryOp op, const Chunk &c,
+                                                     const std::vector<uint8_t> *row)
+{
+    MemoryRequest req{op, c.address, c.size, {}};
+    if (row)
+        req.data.assign(row->begin() + c.offset, row->begin() + c.offset + c.size);
+    req.command_id = q.command.command_id;
+    req.hart_id = q.command.hart_id;
+    const auto id = memory_port().try_submit(req);
+    if (id)
+        trace(MemoryEvent{0, *id, req.command_id, op, c.address, c.size, false});
+    return id;
 }
 
 /*
@@ -1476,17 +1677,13 @@ bool GemminiDevice::issue_packet()
         return false;
     const Chunk &c = x.to_submit.front();
 
-    MemoryRequest req{x.op, c.address, c.size, {}};
-    req.command_id = front().command.command_id;
-    req.hart_id = front().command.hart_id;
-    const auto id = memory_port().try_submit(req);
+    const auto id = submit_packet(front(), x.op, c);
     if (!id)
         return false;
     next_a_ = edge_after_cycles(1);
     prefer_get_ = false;
     ++reader_.outstanding;
     x.in_flight.emplace(*id, c);
-    trace(MemoryEvent{0, *id, req.command_id, x.op, c.address, c.size, false});
     const auto row = c.row;
     x.to_submit.pop_front();
     return x.to_submit.empty() || x.to_submit.front().row != row;
@@ -1547,11 +1744,7 @@ void GemminiDevice::send_store_beat()
             next_a_ = edge_after_cycles(1);
             return;
         }
-        MemoryRequest req{MemoryOp::Write, c.address, c.size,
-                          {row.data.begin() + c.offset, row.data.begin() + c.offset + c.size}};
-        req.command_id = row.q.command.command_id;
-        req.hart_id = row.q.command.hart_id;
-        const auto id = memory_port().try_submit(req);
+        const auto id = submit_packet(row.q, MemoryOp::Write, c, &row.data);
         if (!id)
             return;
         next_a_ = edge_after_cycles(1);
@@ -1560,7 +1753,6 @@ void GemminiDevice::send_store_beat()
             ++writer_.outstanding;
         write_beat_ = 0;
         write_acks_.emplace(*id, WriteAck{row.q, c});
-        trace(MemoryEvent{0, *id, req.command_id, req.op, c.address, c.size, false});
         row.packets.pop_front();
     }
     if (row.packets.empty())

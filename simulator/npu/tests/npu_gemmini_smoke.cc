@@ -762,7 +762,11 @@ enum class ConvCase { Ordinary, Pooled, Dilated, Downsample };
 
 static void convolution_matches_oracle(ConvCase mode = ConvCase::Ordinary)
 {
-    for (const bool serial : {true, false})
+    for (const auto &t : {timing(16, true), timing(16), [] {
+             auto t = timing(16);
+             t.functional = true;
+             return t;
+         }()})
         for (const uint64_t stride : {1, 2})
             for (const uint64_t flags : {0, 1, 0x200, 0x201, 0x300, 0x301}) {
                 const bool ds = mode == ConvCase::Downsample;
@@ -824,7 +828,7 @@ static void convolution_matches_oracle(ConvCase mode = ConvCase::Ordinary)
                     want = std::move(pooled);
                 }
 
-                Rig rig(16, gemmini_d16(), serial);
+                Rig rig(gemmini_d16(), t, 1 << 20, 100);
                 Recorder rec;
                 rig.device.set_trace(&rec);
                 store(rig.host, 0x10000, is, input, 1);
@@ -1649,8 +1653,10 @@ static void loop_ws_matches_oracle()
         for (uint64_t j = 0; j < N; ++j)
             want[i][j] += d[i][j];
 
-    for (const bool serial : {true, false}) {
-        Rig      rig(16, gemmini_d16(), serial);
+    for (int mode : {0, 1, 2}) {
+        auto t = timing(16, mode == 1);
+        t.functional = mode == 2;
+        Rig rig(gemmini_d16(), t, 1 << 20, 100);
         Recorder rec;
         rig.device.set_trace(&rec);
         store(rig.host, 0x10000, A_S, a, 1);
@@ -2092,8 +2098,110 @@ static void ws_stay_and_spad()
     }
 }
 
+static void functional_matches_drained_timed_commands()
+{
+    for (bool ws : {false, true}) {
+        auto t = timing(2);
+        Rig timed(gemmini_d16(), t, 1 << 16, 1000);
+        t.functional = true;
+        Rig fast(gemmini_d16(), t, 1 << 16, 1000);
+        for (Rig *r : {&timed, &fast}) {
+            auto drain = [&] { r->host.run(); };
+            store(r->host, 0x1000, 16, random_matrix(16, 16, 31, -40, 40), 1);
+            store(r->host, 0x2000, 16, random_matrix(16, 16, 32, -8, 8), 1);
+            select_event(*r, 0, 4, true);
+            select_event(*r, 1, 5, true);
+            drain();
+            r->cmd(0, FP32_ONE << 32 | 1u << 16 | uint64_t(ws) << 2, 1ull << 48 | 2);
+            drain();
+            r->cmd(0, 0x3f000000ull << 32 | 1u << 8 | 1, 16); // scale MVIN by 0.5
+            drain();
+            r->mvin(0x1000, spad(0), 16, 16);
+            drain();
+            r->mvin(0x2000, spad(16), 16, 16);
+            drain();
+            r->preload(ws ? spad(16) : GARBAGE, ws ? 16 : 0, ws ? 16 : 0, acc(0), 16, 16);
+            drain();
+            r->compute(true, spad(0), 16, 16, ws ? GARBAGE : spad(16), ws ? 0 : 16, ws ? 0 : 16);
+            drain();
+            r->config_st(16, 1, 0x3f000000u);
+            drain();
+            r->mvout(0x3000, acc(0), 16, 16);
+            drain();
+            r->cmd(0, 2ull << 56 | 2ull << 48 | 1ull << 40 | 1ull << 32 |
+                      1ull << 24 | 2u << 6 | 1u << 4 | 6, FP32_ONE << 32 | 16);
+            drain();
+            r->mvout(0x4000, acc(0), 16, 0);
+            drain();
+            r->run_clean();
+            r->mvin(0x1000, GARBAGE, 16, 1);
+            drain();
+            r->mvin(0xfff8, spad(0), 16, 1); // first packet OK, second packet DMA error
+            drain();
+            r->mvout(0x10000, acc(0), 16, 0);
+            drain();
+            counter_cmd(*r, 0);
+            counter_cmd(*r, 1u << 4);
+            drain();
+            CHECK(r->device.quiescent());
+            CHECK(r->host.faults.size() == 3);
+            CHECK(r->host.responses.size() == 4);
+        }
+        CHECK(fast.host.read_bytes(0, 1 << 16) == timed.host.read_bytes(0, 1 << 16));
+        const auto &f = fast.device.local_memory(), &s = timed.device.local_memory();
+        int64_t a[16], b[16];
+        for (uint64_t i = 0; i < f.spad_rows(); ++i) {
+            f.read_spad(i, a);
+            s.read_spad(i, b);
+            CHECK(std::equal(a, a + 16, b));
+        }
+        for (uint64_t i = 0; i < f.acc_rows(); ++i) {
+            f.read_acc(i, a);
+            s.read_acc(i, b);
+            CHECK(std::equal(a, a + 16, b));
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(fast.host.faults[i].command_id == timed.host.faults[i].command_id);
+            CHECK(fast.host.faults[i].reason == timed.host.faults[i].reason);
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            CHECK(fast.host.responses[i].command_id == timed.host.responses[i].command_id);
+            CHECK(fast.host.responses[i].value == timed.host.responses[i].value);
+        }
+    }
+}
+
+static void functional_preserves_loop_ws_dma_alias_order()
+{
+    for (bool functional : {false, true}) {
+        auto t = timing(32);
+        t.functional = functional;
+        Rig rig(gemmini_d16(), t, 1 << 16, 1000);
+        store(rig.host, 0x1000, 16, Matrix(16, {1}), 1);
+        store(rig.host, 0x1100, 16, {{2}}, 1);
+        store(rig.host, 0x2000, 16, Matrix(16, {3}), 1);
+        store(rig.host, 0x2100, 16, Matrix(16, {9}), 1);
+        rig.config_st(16);
+        rig.config_ex();
+        rig.config_ld(0, 16, 16, true);
+        rig.config_ld(1, 16, 16, true);
+        rig.run_clean();
+        rig.cmd(9, 15u << 16 | 15, 1u << 16 | 2);
+        rig.cmd(10, 0x1000, 0x2000);
+        rig.cmd(11, 0, 0x2100); // C[0] aliases B[1], not its local ACC rows
+        rig.cmd(12, 16, 16);
+        rig.cmd(13, 0, 16);
+        rig.cmd(8, 0, 4);
+        rig.run_clean();
+        CHECK(rig.host.read_bytes(0x2100, 1)[0] == 4);
+        CHECK(rig.host.read_bytes(0x2200, 1)[0] == 11);
+    }
+}
+
 int main()
 {
+    functional_matches_drained_timed_commands();
+    functional_preserves_loop_ws_dma_alias_order();
     loop_ws_resadd_matches_oracle();
     mvout_pools_converted_lanes();
     convolution_matches_oracle(ConvCase::Pooled);

@@ -101,6 +101,7 @@ struct GemminiTiming
     uint32_t ex_latency_cycles        = 0;
 
     bool     serial                 = false; /* one command at a time        */
+    bool     functional             = false; /* host drains each raw command */
 };
 
 class GemminiDevice final : public Device
@@ -124,7 +125,7 @@ private:
     void                memory_responded() override;
     bool work_pending() const override
     {
-        return !rs_.empty() || !generated_.empty() || !loops_.empty() ||
+        return functional_active_ || !rs_.empty() || !generated_.empty() || !loops_.empty() ||
                store_pending() || !write_acks_.empty();
     }
 
@@ -272,7 +273,13 @@ private:
 
     /* ---- execution ------------------------------------------------------ */
     bool  enqueue(const Queued &q);
+    void  allocate_config(const Queued &q);
     void  feed();
+    void  start_loop();
+    bool  loop_needs_timing() const;
+    void  run_functional(std::optional<Queued> first = std::nullopt);
+    void  submit_functional_dma();
+    void  functional_memory_responded();
     void  expand_loop_ws(const Queued &q);
     void  expand_loop_conv(const Queued &q);
     void  do_counter(const RawCommand &cmd);
@@ -283,11 +290,14 @@ private:
     bool  conflicts(const Entry &newer, const Entry &older) const;
     void  try_issue();
     void  complete(uint64_t seq);
+    void  retire_loop_child(uint64_t parent);
     Entry *find(uint64_t seq);
     uint32_t capacity(Queue queue) const;
 
     bool issuing(Queue queue) const;
     void start_unit(Unit &unit);
+    bool start_dma(const Queued &q);
+    void apply_command(const Queued &q);
     void mesh_edge();
     void finish_unit(Unit &unit);
     void trace_command(const Queued &q, Stage stage, bool faulted = false) const;
@@ -307,6 +317,10 @@ private:
     void dma_edge();
     void store_edge();
     bool issue_packet(); /* true when the stream has consumed the whole row */
+    std::optional<uint64_t> submit_packet(const Queued &q, MemoryOp op, const Chunk &c,
+                                          const std::vector<uint8_t> *row = nullptr);
+    void finish_read_packet(const Chunk &c, const MemoryResponse &response);
+    void finish_write_packet(const Queued &q, const Chunk &c, uint64_t id, bool ok);
     void finish_dma_if_ready();
     void reserve_local_writes(Tick first, uint32_t blocks, uint32_t row, uint32_t first_block);
 
@@ -386,6 +400,8 @@ private:
     std::deque<AccReadUse> sp_writes_; // single-ported SPAD write priority
     uint64_t covered_preload_ = 0; /* seq of PRELOAD fed by a mul_pre pass */
     Unit                   *active_ = nullptr;
+    std::optional<Unit> functional_unit_;
+    bool functional_active_ = false;
     uint64_t                next_seq_ = 1;
     std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE  */
     std::optional<uint64_t> delayed_preload_;  /* OS tag still in flight  */

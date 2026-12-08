@@ -1,10 +1,12 @@
-// Gemmini for workloads/llama/fastforward.py: simulator/npu's GemminiDevice behind a C ABI. A command runs
+// Gemmini for workloads/llama/fastforward.py: the same GemminiDevice as gem5, in functional mode
+// by default (DIOLLAMA_FFG_TIMED=1 selects timed execution). A command runs
 // to completion before ffg_issue returns; DMA addresses are guest virtual addresses translated
 // by the caller (an absent page is a DMA fault; this shim allocates nothing, while gem5's NpuBridge
 // can allocate through fixupFault, see docs/diollama-sdk.md 7.4), data moves in the caller's physical
 // memory. Every model fault is kept with its command id and hart (ffg_fault_at).
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -221,6 +223,8 @@ void *ffg_create(const int64_t *p, uint8_t *phys, uint64_t phys_size, ffg_transl
     t.ex_in_flight = p[23];
     t.ex_min_rows = p[24];
     t.ex_latency_cycles = p[25];
+    const char *timed = std::getenv("DIOLLAMA_FFG_TIMED");
+    t.functional = !timed || std::strcmp(timed, "1") != 0;
     try {
         c.validate_gemmini();
         return new Shim(phys, phys_size, tr, c, t);
