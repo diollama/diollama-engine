@@ -6,8 +6,9 @@
 
 RUNNER_ARGS are what configs/soc/riscv_gemmini_se.py takes for a whole run (--cpu atomic
 --switch-to minor, the hardware, --trace, --function-trace ...); BENCH -m MODEL RUN_ARGS is the
-bench's command line. The run is cut at the first node of a layer (an event, step * 256 + layer):
-prefill every --layers-per layers and each decode step. Then:
+bench's command line. The run is cut at the first node of a layer (an event, step * 256 + layer), into one
+piece per job of about equal estimated host cost (balanced_starts), or with --layers-per N every N prefill
+layers and at each decode step. Then:
 
 1. load: the model loaded on the atomic CPU and checkpointed (the bench's --request point),
    kept in --cache under a key of the bench, model, gem5 and system, so a later run with the
@@ -58,6 +59,7 @@ LAYER = re.compile(r"-(\d+)$")
 # Restored from a raw image (mapped copy-on-write) a Qwen2.5-0.5B I8 segment kept 303-306 MiB
 # private and shared the weight pages it read with the others (12 at once: 324 MB each).
 SEGMENT_BYTES = 380_000_000
+SEGMENT_NICE = 10
 FASTFORWARD_BYTES = 300_000_000
 
 
@@ -121,10 +123,62 @@ def default_jobs(model):
     return max(1, min(os.cpu_count() or 1, free // SEGMENT_BYTES))
 
 
-def plan(layers, steps, per):
-    """Segment start events: -1 (the usual ROI start), prefill every `per` layers, each decode step;
-    and the checkpoint event one layer before each later start."""
-    starts = [-1] + [l for l in range(per, layers, per)] + [s * 256 for s in range(1, steps)]
+def fixed_starts(layers, steps, per):
+    """Segment start events: -1 (the usual ROI start), prefill every `per` layers, each decode step."""
+    return [-1] + [l for l in range(per, layers, per)] + [s * 256 for s in range(1, steps)]
+
+
+# Host cost of simulating one layer, in decode layers (Qwen2.5-0.5B, 128 prompt tokens, Minor + Gemmini:
+# 2 prefill layers ran 830 s, a decode step of 24 layers 480 s). A prefill layer costs about this much per
+# prompt token; a segment adds its start (restore, gem5 setup) and its warm-up, the layer before it on
+# the atomic CPU; the last one runs the output and the end of the program too.
+PREFILL_LAYER_PER_TOKEN = 0.16
+SEGMENT_START = 1.0
+WARM_UP = 0.15
+TAIL = 2.0
+# The checkpoint pass's own time per layer, in the same units: a later piece can only start when the pass
+# has reached it (Unicorn: 5.5 s a prefill layer at 128 tokens, 2.1 s a decode layer beside the segments).
+PASS_PREFILL_LAYER_PER_TOKEN = 0.0021
+PASS_DECODE_LAYER = 0.1
+
+
+def balanced_starts(layers, steps, n_prompt, segments):
+    """At most `segments` start events cutting the run's layers so that one wave of jobs ends together:
+    a piece ends at the time the checkpoint pass reaches its start plus its own host cost, and the
+    latest end is the least possible (bisection on it). Later pieces are smaller, as they start later."""
+    prefill = max(1.0, PREFILL_LAYER_PER_TOKEN * n_prompt)
+    units = [(-1 if l == 0 else l, prefill, PASS_PREFILL_LAYER_PER_TOKEN * n_prompt) for l in range(layers)]
+    units += [(s * 256 + l, 1.0, PASS_DECODE_LAYER) for s in range(1, steps) for l in range(layers)]
+    units[-1] = (units[-1][0], units[-1][1] + TAIL, units[-1][2])
+    reached = [0.0]
+    for _, _, pass_cost in units:
+        reached.append(reached[-1] + pass_cost)
+
+    def cut(limit):
+        starts, end = [units[0][0]], 0.0
+        for i, (event, cost, _) in enumerate(units):
+            if i and end + cost > limit:
+                starts.append(event)
+                end = reached[i] + SEGMENT_START + WARM_UP * units[i - 1][1]
+            end += cost
+            if end > limit:
+                return None
+        return starts
+
+    def fits(limit):
+        starts = cut(limit)
+        return starts is not None and len(starts) <= segments
+
+    low = 0.0
+    high = reached[-1] + sum(cost for _, cost, _ in units) + SEGMENT_START
+    for _ in range(60):
+        mid = (low + high) / 2
+        low, high = (low, mid) if fits(mid) else (mid, high)
+    return cut(high) or [units[0][0]]
+
+
+def plan(layers, starts):
+    """The starts and the checkpoint event one layer before each later start."""
     def before(event):
         step, layer = divmod(event, 256)
         return event - 1 if layer else (step - 1) * 256 + layers - 1
@@ -137,10 +191,10 @@ def marker(event, layer=False):
     return f"{step}.{at}" if at or layer or not step else f"{step}"
 
 
-def dio_plan(layers, steps, per):
+def dio_plan(layers, starts):
     """plan() as marker tuples: the starts (events), each segment's cut (None for the first, which starts
     at the ROI begin) and the warm-up marker one layer before each later cut."""
-    starts, checkpoints = plan(layers, steps, per)
+    starts, checkpoints = plan(layers, starts)
     return starts, [None, *(marker(e) for e in starts[1:])], [marker(e, layer=True) for e in checkpoints]
 
 
@@ -165,8 +219,9 @@ class Progress:
         tmp.replace(self.path)
 
 
-def gem5(cmd, log):
-    return subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT)
+def gem5(cmd, log, nice=0):
+    return subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT,
+                            preexec_fn=(lambda: os.nice(nice)) if nice else None)
 
 
 def load_checkpoint(a, runner, outdir, load_argv, key_parts):
@@ -229,15 +284,23 @@ def run(a, runner, bench_argv):
     records = option(bench_argv, "--records", str(outdir / "diollama_records.tsv"))
     steps = int(option(run_args, "-n", "16"))
     layers = gguf_layers(model)
+    limit = default_jobs(model)
+    jobs = min(max(1, a.jobs), limit) if a.jobs else limit
+    if a.layers_per:
+        chosen = fixed_starts(layers, steps, a.layers_per)
+    else:
+        # A prompt given as text has no token count yet: about 4 characters a token.
+        n_prompt = int(option(run_args, "--n-prompt", 0)) or max(1, len(option(run_args, "-p", "")) // 4)
+        chosen = balanced_starts(layers, steps, n_prompt, jobs)
     dio = instrumented(bench)
     if dio:
         # The runner's preflight refuses an instrumented bench without it, the load included.
         runner = [*without(runner, {"--instrumentation": 1}), "--instrumentation", "on"]
-        starts, cuts, checkpoints = dio_plan(layers, steps, a.layers_per)
+        starts, cuts, checkpoints = dio_plan(layers, chosen)
         seg_records = None
         request = [*run_args, *(["--records", records] if "--records" in bench_argv else [])]
     else:
-        starts, checkpoints = plan(layers, steps, a.layers_per)
+        starts, checkpoints = plan(layers, chosen)
         seg_records = outdir / "seg" / "rec.tsv"
         request = [*run_args, "--records", str(seg_records)]
         if checkpoints:
@@ -252,8 +315,6 @@ def run(a, runner, bench_argv):
         quiet += ["--dio-sample-ns", "0", "--dio-states", "off"]
     trace_name = option(runner, "--trace", "trace.json")
     load_argv = [bench, "-m", model, "--request", REQUEST]
-    limit = default_jobs(model)
-    jobs = min(max(1, a.jobs), limit) if a.jobs else limit
     progress = Progress(outdir, len(starts))
 
     began = time.monotonic()
@@ -269,8 +330,10 @@ def run(a, runner, bench_argv):
         else:
             cut = ["--init-param", str(1 << 32 | (starts[k] + 1) << 16 | (ends[k] + 1))]
         work = outdir / "seg" / f"s{k}"
+        # Below the checkpoint pass, which every later segment waits for: with all CPUs taken by
+        # segments it otherwise got a fraction of one and released the last segments late.
         return gem5([a.gem5, "-re", f"--outdir={work}", a.runner, *runner, "--restore", str(restore),
-                     *cut, *load_argv], outdir / "seg" / f"s{k}.log")
+                     *cut, *load_argv], outdir / "seg" / f"s{k}.log", nice=SEGMENT_NICE)
 
     def gem5_pass():
         return gem5([a.gem5, "-re", f"--outdir={outdir / 'seg' / 'ck'}", a.runner, *quiet, "--restore", str(home),
@@ -528,7 +591,8 @@ def main(argv):
     p.add_argument("--outdir", required=True)
     p.add_argument("--cache", required=True)
     p.add_argument("--jobs", type=int, default=0)
-    p.add_argument("--layers-per", type=int, default=2)
+    p.add_argument("--layers-per", type=int, default=0,
+                   help="cut every N prefill layers and at each decode step (default: equal-cost cuts, one per job)")
     a, runner = p.parse_known_args(argv[:cut])
     return run(a, runner, argv[cut + 1:])
 
