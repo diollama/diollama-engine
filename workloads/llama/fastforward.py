@@ -58,6 +58,12 @@ from unicorn import (
 )
 from unicorn import riscv_const as rc
 from unicorn.unicorn_const import UC_CTL_TLB_FLUSH
+from unicorn.unicorn_py3.unicorn import uclib
+
+# What a hart switch saves (all) and restores (all but pc, where emu_start begins): one C call each way,
+# since decode switches harts at every futex wait and the per-register Python calls cost more than the run.
+SWITCH_REGS = ([rc.UC_RISCV_REG_X0 + i for i in range(1, 32)] + [rc.UC_RISCV_REG_F0 + i for i in range(32)]
+               + [rc.UC_RISCV_REG_FCSR, rc.UC_RISCV_REG_PC])
 
 PAGE = 4096
 TRANSLATE = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_uint64, ctypes.c_int)
@@ -217,6 +223,10 @@ class Machine:
             e = self.cpt[f"{pool}.free{i}"]
             self.free.append([int(e["base"]), int(e["size"])])
         self.uc = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
+        n = len(SWITCH_REGS)
+        self._reg_ids = (ctypes.c_int32 * n)(*SWITCH_REGS)
+        self._reg_vals = (ctypes.c_uint64 * n)()
+        self._reg_ptrs = (ctypes.c_void_p * n)(*(ctypes.addressof(self._reg_vals) + 8 * i for i in range(n)))
         self._phys_ptr = ctypes.c_char.from_buffer(self.phys)
         self.uc.mem_map_ptr(0, len(self.phys), UC_PROT_ALL, ctypes.addressof(self._phys_ptr))
         self.uc.ctl_set_tlb_mode(UC_TLB_VIRTUAL)
@@ -915,18 +925,22 @@ class Machine:
         return woken
 
     def save_regs(self):
-        uc = self.uc
-        return {"x": [0] + [uc.reg_read(rc.UC_RISCV_REG_X0 + i) for i in range(1, 32)],
-                "f": [uc.reg_read(rc.UC_RISCV_REG_F0 + i) for i in range(32)],
-                "pc": uc.reg_read(rc.UC_RISCV_REG_PC), "fcsr": uc.reg_read(rc.UC_RISCV_REG_FCSR)}
+        vals = self._reg_vals
+        vals[63] = 0  # fcsr may be narrower than its slot
+        err = uclib.uc_reg_read_batch(self.uc._uch, self._reg_ids, self._reg_ptrs, len(SWITCH_REGS))
+        if err:
+            raise UcError(err)
+        v = vals[:]
+        return {"x": [0] + v[:31], "f": v[31:63], "pc": v[64], "fcsr": v[63]}
 
     def load_regs(self, t):
-        uc = self.uc
-        for i in range(1, 32):
-            uc.reg_write(rc.UC_RISCV_REG_X0 + i, t["x"][i])
-        for i in range(32):
-            uc.reg_write(rc.UC_RISCV_REG_F0 + i, t["f"][i])
-        uc.reg_write(rc.UC_RISCV_REG_FCSR, t.get("fcsr", 0))
+        vals = self._reg_vals
+        vals[:31] = t["x"][1:32]
+        vals[31:63] = t["f"]
+        vals[63] = t.get("fcsr", 0)
+        err = uclib.uc_reg_write_batch(self.uc._uch, self._reg_ids, self._reg_ptrs, len(SWITCH_REGS) - 1)
+        if err:
+            raise UcError(err)
 
     def run(self, slice_us=200_000):
         uc = self.uc
@@ -1017,6 +1031,8 @@ class Machine:
             self.cur = next(i for i, t in enumerate(self.threads) if t["status"] == 0)
             self.load_regs(self.threads[self.cur])
             self.switches = 0
+            # Why a hart's turn ended: its time slice ran out, or a syscall asked for a switch.
+            self.preempts = self.yields = 0
         while not stop:
             t = self.threads[self.cur]
             self.switch = False
@@ -1028,6 +1044,10 @@ class Machine:
             t.update(self.save_regs())
             if stop:
                 break
+            if self.switch:
+                self.yields += 1
+            else:
+                self.preempts += 1
             ready = [i for i, x in enumerate(self.threads) if x["status"] == 0]
             if not ready:
                 stop["why"] = "deadlock: no runnable thread"
@@ -1040,6 +1060,7 @@ class Machine:
                 self.load_regs(self.threads[nxt])
         stop["s"] = round(time.monotonic() - t0, 3)
         stop["switches"] = self.switches
+        stop["preempts"], stop["yields"] = self.preempts, self.yields
         return stop
 
 
@@ -1072,7 +1093,8 @@ def main(argv):
         t = time.monotonic()
         n = m.checkpoints - 1
         m.export(a.cpt, f"{a.out}/cpt.{n}", tick_advance=10**12 * (n + 1), raw=a.raw, full=a.full)
-        print(f"DIOLLAMA checkpoint {n} written in {time.monotonic() - t:.1f}s (ran {stop['s']}s)", flush=True)
+        print(f"DIOLLAMA checkpoint {n} written in {time.monotonic() - t:.1f}s (ran {stop['s']}s; "
+              f"{stop['switches']} switches, {stop['preempts']} slice ends, {stop['yields']} syscall yields)", flush=True)
         if m.hit is not None:
             written.append(f"{marker_name(m.hit)}=cpt.{n}")
             m.hit = None
