@@ -729,11 +729,24 @@ std::optional<Tick> GemminiDevice::next_event() const
         next = d_returns_.front().at;
     if (feed_event_ && (!next || *feed_event_ < *next))
         next = feed_event_;
-    for (const Unit &u : units_)
-        if (u.phase == Phase::Start || u.phase == Phase::Finish || u.phase == Phase::Mesh ||
-            (u.phase == Phase::Memory && u.pace_wait))
-            if (!next || u.event < *next)
-                next = u.event;
+    earliest_unit_ = earliest_unit();
+    if (earliest_unit_ != NO_UNIT && (!next || units_[earliest_unit_].event < *next))
+        next = units_[earliest_unit_].event;
+    return next;
+}
+
+/* The unit with the earliest event, equal ticks in program order (RS seq). */
+size_t GemminiDevice::earliest_unit() const
+{
+    size_t next = NO_UNIT;
+    for (size_t i = 0; i < units_.size(); ++i) {
+        const Unit &u = units_[i];
+        const bool has_event = u.phase == Phase::Start || u.phase == Phase::Finish || u.phase == Phase::Mesh ||
+                               (u.phase == Phase::Memory && u.pace_wait);
+        if (has_event && (next == NO_UNIT || u.event < units_[next].event ||
+                          (u.event == units_[next].event && u.seq < units_[next].seq)))
+            next = i;
+    }
     return next;
 }
 
@@ -775,14 +788,10 @@ void GemminiDevice::process_event()
         store_edge();
         return;
     }
-    Unit *next = nullptr;
-    for (Unit &u : units_) {
-        const bool has_event = u.phase == Phase::Start || u.phase == Phase::Finish || u.phase == Phase::Mesh ||
-                               (u.phase == Phase::Memory && u.pace_wait);
-        if (has_event && (!next || u.event < next->event ||
-                          (u.event == next->event && u.seq < next->seq)))
-            next = &u;
-    }
+    /* Device::advance asks next_event() right before this and only sets now() in between. */
+    const size_t index = earliest_unit_ != NO_UNIT ? earliest_unit_ : earliest_unit();
+    earliest_unit_ = NO_UNIT;
+    Unit *next = &units_[index];
 
     if (next->phase == Phase::Start) {
         start_unit(*next);

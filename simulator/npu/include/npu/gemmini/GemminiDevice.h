@@ -338,6 +338,9 @@ private:
 
     std::deque<Entry>       rs_;               /* accepted, not completed */
     std::vector<Unit>       units_;            /* every slot, all queues  */
+    static constexpr size_t NO_UNIT = SIZE_MAX;
+    size_t earliest_unit() const;
+    mutable size_t          earliest_unit_ = NO_UNIT; /* next_event()'s pick */
     Tick                    port_free_[3] = {0, 0, 0}; /* EX mesh issue    */
     struct Stream {
         Unit *owner = nullptr;             /* one accepted row being packetized */
