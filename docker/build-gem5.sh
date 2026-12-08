@@ -40,7 +40,10 @@ instrument)
     ;;
 train)
     [ -f "${2:-}" ] || { echo "usage: $0 train SCRIPT" >&2; exit 2; }
-    rm -rf "$REPO/gem5/build/pgo" && mkdir -p "$REPO/gem5/build/pgo" && chmod 777 "$REPO/gem5/build/pgo"
+    # Empty the profile directory in place: a directory removed and made again on the host while Docker
+    # Desktop shares it can leave the container writing into the old one, and no profile arrives.
+    mkdir -p "$REPO/gem5/build/pgo" && chmod 777 "$REPO/gem5/build/pgo"
+    find "$REPO/gem5/build/pgo" -name '*.gcda' -delete
     docker run --rm -v "$REPO:$SRC" -v "$(cd "$(dirname "$2")" && pwd)/$(basename "$2"):/train.sh:ro" \
         ${TRAIN_DATA:+-v "$TRAIN_DATA:/data"} -e GEM5="$SRC/gem5/build/RISCV_PGOGEN/gem5.fast" -w /opt/diollama/DioLlama \
         diollama-engine:latest sh /train.sh
