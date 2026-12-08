@@ -47,6 +47,7 @@ from pathlib import Path
 
 from unicorn import (
     UC_ARCH_RISCV,
+    UC_HOOK_BLOCK,
     UC_HOOK_CODE,
     UC_HOOK_INTR,
     UC_HOOK_TLB_FILL,
@@ -294,6 +295,8 @@ class Machine:
         lib.ffg_fault_count.restype = ctypes.c_uint64
         lib.ffg_fault_at.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
                                      ctypes.POINTER(ctypes.c_uint32), ctypes.c_char_p, ctypes.c_int]
+        lib.ffs_arm.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.ffs_arm.restype = None
         self._translate = TRANSLATE(lambda va, write: self.ptable.get(va, -1))
         err = ctypes.create_string_buffer(256)
         params = (ctypes.c_int64 * len(vals))(*vals)
@@ -942,7 +945,7 @@ class Machine:
         if err:
             raise UcError(err)
 
-    def run(self, slice_us=200_000):
+    def run(self, slice_blocks=4_000_000):
         uc = self.uc
         uc.reg_write(rc.UC_RISCV_REG_MSTATUS, uc.reg_read(rc.UC_RISCV_REG_MSTATUS) | 0x6000)
         stop = {}
@@ -1039,6 +1042,11 @@ class Machine:
             uc.hook_add(UC_HOOK_TLB_FILL, self.tlb_fill)
             for addr, word in self.sites:
                 uc.hook_add(UC_HOOK_CODE, lambda *a: self._on_custom3(*a), word, addr, addr)
+            self._slice_hook = ctypes.c_size_t()
+            err = uclib.uc_hook_add(uc._uch, ctypes.byref(self._slice_hook), UC_HOOK_BLOCK,
+                                    ctypes.cast(self.lib.ffs_on_block, ctypes.c_void_p), None, 1, 0)
+            if err:
+                raise UcError(err)
         self._on_intr, self._on_custom3 = on_intr, on_custom3
         t0 = time.monotonic()
         if not getattr(self, "_started", False):
@@ -1052,7 +1060,8 @@ class Machine:
             t = self.threads[self.cur]
             self.switch = False
             try:
-                uc.emu_start(t["pc"], 0, timeout=slice_us)
+                self.lib.ffs_arm(ctypes.cast(uclib.uc_emu_stop, ctypes.c_void_p), slice_blocks)
+                uc.emu_start(t["pc"], 0)
             except UcError as e:
                 stop.update(why=f"unicorn: {e}", pc=uc.reg_read(rc.UC_RISCV_REG_PC), thread=self.cur)
                 break
