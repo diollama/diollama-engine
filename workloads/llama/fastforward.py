@@ -946,9 +946,23 @@ class Machine:
         uc = self.uc
         uc.reg_write(rc.UC_RISCV_REG_MSTATUS, uc.reg_read(rc.UC_RISCV_REG_MSTATUS) | 0x6000)
         stop = {}
+        if not hasattr(self, "_site_words"):
+            self._site_words = dict(self.sites)
+            self._hooked_next = None
+            self.missed_hooks = 0
 
         def on_intr(uc, intno, _):
             pc = uc.reg_read(rc.UC_RISCV_REG_PC)
+            if intno == 2 and pc - 4 in self._site_words:
+                # Unicorn now and then runs a hooked custom instruction without calling its code hook; the
+                # illegal-instruction exception follows, reported with the PC already past the instruction.
+                if self._hooked_next == pc:
+                    stop.update(why=f"custom instruction at {pc - 4:#x} hooked and trapped", pc=pc, thread=self.cur)
+                    uc.emu_stop()
+                    return
+                self.missed_hooks += 1
+                self._on_custom3(uc, pc - 4, 4, self._site_words[pc - 4])
+                return
             try:
                 if intno in (8, 9, 11):
                     a = [uc.reg_read(rc.UC_RISCV_REG_A0 + i) for i in range(6)]
@@ -968,6 +982,7 @@ class Machine:
                 uc.emu_stop()
 
         def on_custom3(uc, pc, size, word):
+            self._hooked_next = pc + 4
             if word & 0x7f == 0x73:
                 # Host time would make every run differ: count reads instead.
                 self.counter += 1000
@@ -1107,7 +1122,8 @@ def main(argv):
     if a.fault_log:
         Path(a.fault_log).write_text(json.dumps(m.fault_log(), indent=1) + "\n")
     print(f"DIOLLAMA fastforward {'done' if ok and not faults else 'failed'}: {stop.get('why')}; "
-          f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {sum(m.events.values())} events, {faults} Gemmini faults "
+          f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {sum(m.events.values())} events, {faults} Gemmini faults, "
+          f"{getattr(m, 'missed_hooks', 0)} missed hooks "
           f"{m.lib.ffg_last_fault(m.gemmini).decode()}", flush=True)
     if not ok:
         sys.stderr.write(m.out[2][-2000:].decode(errors="replace"))
