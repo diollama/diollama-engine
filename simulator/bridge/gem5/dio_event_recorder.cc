@@ -102,7 +102,9 @@ DioEventRecorder::DioEventRecorder(const Params &p)
     : SimObject(p), system(p.system), wiredHart(p.wired_hart),
       sdkVersion(p.sdk_version), switchStep(p.switch_step),
       switchLayer(p.switch_layer), exitStep(p.exit_step),
-      exitLayer(p.exit_layer), currentStep(p.initial_step),
+      exitLayer(p.exit_layer), unitDepth(p.unit_depth),
+      detailedUnits(p.detailed_units.begin(), p.detailed_units.end()),
+      currentStep(p.initial_step),
       recordStates(p.record_states), samplePeriod(p.sample_period),
       sampleEvent([this] {
           sample();
@@ -228,6 +230,16 @@ DioEventRecorder::startActivity(bool restoredRoi, bool allowSamples)
         schedule(sampleEvent, sampleBegin + samplePeriod);
 }
 
+std::vector<int>
+DioEventRecorder::busyHarts() const
+{
+    std::vector<int> harts;
+    for (auto *tc : system->threads)
+        if (tc->status() != ThreadContext::Halted)
+            harts.push_back(tc->contextId());
+    return harts;
+}
+
 void
 DioEventRecorder::sample()
 {
@@ -294,17 +306,30 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
 
     const auto &event_name = *names.emplace(*guest_name).first;
     const auto hart = tc->contextId();
+    const char *unit_switch = nullptr;
     // If restored inside an ROI, its prior stack is not in this shard.
     // Leave unmatched endpoints for the segment reader to reconcile.
     if (tag == RoiBegin) {
         inRoi = true;
     } else if (tag == SpanBegin) {
         spans[hart].push_back(&event_name);
+        if (inUnitLayer && hart == 0 && spans[hart].size() == unitDepth &&
+            !detailed && detailedUnits.count(unitOrdinal)) {
+            detailed = true;
+            unit_switch = "dio_unit_on";
+        }
     } else if (tag == SpanEnd) {
         auto &stack = spans[hart];
         if (!stack.empty()) {
             if (stack.back() != &event_name)
                 return badEvent(tc, "span end does not match open span");
+            if (inUnitLayer && hart == 0 && stack.size() == unitDepth) {
+                ++unitOrdinal;
+                if (detailed && !detailedUnits.count(unitOrdinal)) {
+                    detailed = false;
+                    unit_switch = "dio_unit_off";
+                }
+            }
             stack.pop_back();
         } else if (inRoi) {
             return badEvent(tc, "span end without matching begin");
@@ -331,17 +356,24 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
         snapshotCounters(tick);
     ++stats.events;
 
+    if (unit_switch) {
+        flush();
+        exitSimLoop(unit_switch);
+        return;
+    }
     if (hart != 0 || (tag != Step && tag != Layer))
         return;
     if (tag == Step)
         currentStep = value;
     const int64_t layer = tag == Step ? StepMarker : value;
+    const bool switch_marker = switchStep >= 0 && currentStep == switchStep && layer == switchLayer;
+    inUnitLayer = unitDepth && switch_marker;
+    unitOrdinal = 0;
     // If both controls name this marker, stopping takes precedence.
     if (exitStep >= 0 && currentStep == exitStep && layer == exitLayer) {
         flush();
         exitSimLoop("dio_exit");
-    } else if (switchStep >= 0 && currentStep == switchStep &&
-               layer == switchLayer) {
+    } else if (switch_marker && !unitDepth) {
         flush();
         exitSimLoop("dio_switch");
     }

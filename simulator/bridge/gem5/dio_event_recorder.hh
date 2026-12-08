@@ -30,6 +30,7 @@
 #define __BRIDGE_GEM5_DIO_EVENT_RECORDER_HH__
 
 #include <fstream>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,6 +59,8 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     void event(ThreadContext *tc, uint64_t name_va, uint64_t word) override;
     void stopActivity();
     void startActivity(bool restoredRoi, bool allowSamples);
+    // Harts whose context is not halted.
+    std::vector<int> busyHarts() const;
 
   private:
     System *const system;
@@ -67,6 +70,13 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     const int switchLayer;
     const int exitStep;
     const int exitLayer;
+    // Unit switching: inside the switch layer, only the coordinator's spans at this depth whose
+    // ordinals are listed run on the switch CPU; the rest of the layer stays on the first CPU.
+    const unsigned unitDepth;
+    const std::set<unsigned> detailedUnits;
+    bool inUnitLayer = false;
+    bool detailed = false;
+    unsigned unitOrdinal = 0;
     int64_t currentStep;
     std::ofstream out;
     std::unordered_set<std::string> names;

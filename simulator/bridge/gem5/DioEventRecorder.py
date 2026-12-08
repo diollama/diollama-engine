@@ -24,7 +24,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from m5.params import Param
+from m5.params import Param, VectorParam
 from m5.proxy import Parent
 from m5.SimObject import PyBindMethod, SimObject
 
@@ -33,7 +33,7 @@ class DioEventRecorder(SimObject):
     type = "DioEventRecorder"
     cxx_header = "bridge/gem5/dio_event_recorder.hh"
     cxx_class = "gem5::DioEventRecorder"
-    cxx_exports = [PyBindMethod("stopActivity"), PyBindMethod("startActivity")]
+    cxx_exports = [PyBindMethod("stopActivity"), PyBindMethod("startActivity"), PyBindMethod("busyHarts")]
 
     system = Param.System(Parent.any, "System whose harts emit events")
     file = Param.String("diollama-events.tsv", "DioLlama event file in simout")
@@ -43,6 +43,8 @@ class DioEventRecorder(SimObject):
     switch_layer = Param.Int(-1, "CPU switch layer (-2 for the step marker)")
     exit_step = Param.Int(-1, "Exit step (-1 disables the trigger)")
     exit_layer = Param.Int(-1, "Exit layer (-2 for the step marker)")
+    unit_depth = Param.Unsigned(0, "Coordinator span depth of a unit in the switch layer (0: switch the whole layer)")
+    detailed_units = VectorParam.Unsigned([], "Ordinals of the units of the switch layer run on the switch CPU")
     initial_step = Param.Int(-1, "Step at restore before the first step marker")
     record_states = Param.Bool(True, "Record exact per-hart ROI state transitions")
     sample_period = Param.Latency("0ns", "Time between CPU activity samples (0 disables)")

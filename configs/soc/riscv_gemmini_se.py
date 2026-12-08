@@ -62,6 +62,18 @@ def dio_marker(text: str) -> tuple[int, int]:
     return step, layer
 
 
+def dio_units(text: str) -> tuple[int, list[int]]:
+    """Parse DEPTH:N[,N-M...] into a span depth and the unit ordinals it selects."""
+    match = re.fullmatch(r"([1-9][0-9]*):([0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*)", text)
+    if match is None:
+        raise argparse.ArgumentTypeError("expected DEPTH:N[,N-M...]")
+    units = set()
+    for part in match[2].split(","):
+        lo, _, hi = part.partition("-")
+        units.update(range(int(lo), int(hi or lo) + 1))
+    return int(match[1]), sorted(units)
+
+
 def dio_preflight(binary: str, instrumentation: bool,
                   gemmini: GemminiRocc) -> int:
     """Check the ELF against actual SimObject parameters before launch."""
@@ -106,6 +118,9 @@ parser.add_argument("--dio-sample-ns", type=int, default=0,
                     help="per-hart ROI activity sample period in simulated ns (0 disables)")
 parser.add_argument("--dio-switch-at", type=dio_marker, metavar="S[.L]",
                     help="switch at this coordinator marker (instrumentation on)")
+parser.add_argument("--dio-units", type=dio_units, metavar="DEPTH:N[,N-M...]",
+                    help="in the --dio-switch-at layer, run only these coordinator spans at DEPTH "
+                         "(ordinals from 0) on the switch CPU, the rest on --cpu")
 parser.add_argument("--dio-exit-at", type=dio_marker, metavar="S[.L]",
                     help="exit at this coordinator marker (instrumentation on)")
 parser.add_argument("--clock", default="1GHz")
@@ -174,6 +189,8 @@ instrumentation = args.instrumentation == "on"
 first_marker = args.dio_switch_at or args.dio_exit_at
 if first_marker is not None and not instrumentation:
     parser.error("--dio-switch-at and --dio-exit-at require --instrumentation on")
+if args.dio_units and not (args.dio_switch_at and args.switch_to):
+    parser.error("--dio-units requires --dio-switch-at and --switch-to")
 
 system = System()
 system.clk_domain = SrcClockDomain(clock=args.clock,
@@ -189,6 +206,20 @@ switch_cpus = [cpu_class[args.switch_to](cpu_id=i, switched_out=True)
                for i in range(args.num_cores)] if args.switch_to else []
 if switch_cpus:
     system.switch_cpus = switch_cpus
+# Unit switching moves only the cores whose thread runs in the checkpoint. A halted core keeps both
+# CPUs switched out: an O3 core that never ran a thread cannot drain, an atomic one forbids timing mode.
+unit_cores = list(range(args.num_cores))
+if args.dio_units and args.restore:
+    halted, core = set(), None
+    for line in open(Path(args.restore) / "m5.cpt"):
+        if line.startswith("["):
+            match = re.fullmatch(r"\[system\.cpu(\d+)\.xc\.0\]\n", line)
+            core = int(match[1]) if match else None
+        elif core is not None and line == "_status=3\n":
+            halted.add(core)
+    unit_cores = [i for i in unit_cores if i not in halted]
+    for i in halted:
+        system.cpu[i].switched_out = True
 detailed_cpus = switch_cpus or system.cpu
 if args.rocket and (args.switch_to or args.cpu) != "minor":
     parser.error("--rocket requires --cpu minor or --switch-to minor")
@@ -241,6 +272,8 @@ if instrumentation:
         switch_layer=(args.dio_switch_at or (-1, -1))[1],
         exit_step=(args.dio_exit_at or (-1, -1))[0],
         exit_layer=(args.dio_exit_at or (-1, -1))[1],
+        unit_depth=(args.dio_units or (0, []))[0],
+        detailed_units=(args.dio_units or (0, []))[1],
         # A restored layer cut can arrive before the next step marker.
         initial_step=(first_marker[0] if args.restore and first_marker
                       and first_marker[1] >= 0 else -1),
@@ -381,6 +414,17 @@ while True:
             switched = True
             tick = boundary_tick if cause == "dio_switch" else m5.curTick()
             print(f"DIOLLAMA switched to {args.switch_to} @ tick {tick}")
+        continue
+    if cause in ("dio_unit_on", "dio_unit_off"):
+        on = cause == "dio_unit_on"
+        if set(system.dio_events.busyHarts()) - set(unit_cores):
+            print("DIO unit switch: a core halted in the checkpoint is running", file=sys.stderr)
+            sys.exit(2)
+        pairs = [(system.cpu[i], switch_cpus[i]) for i in unit_cores]
+        system.dio_events.stopActivity()
+        m5.switchCpus(system, pairs if on else [(new, old) for old, new in pairs])
+        system.dio_events.startActivity(bool(args.restore), True)
+        print(f"DIOLLAMA unit switch to {args.switch_to if on else args.cpu} @ tick {m5.curTick()}")
         continue
     if cause == "workend":
         continue
