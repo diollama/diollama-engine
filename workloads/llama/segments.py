@@ -137,7 +137,7 @@ SEGMENT_START = 1.0
 WARM_UP = 0.15
 TAIL = 2.0
 # The checkpoint pass's own time per layer, in the same units: a later piece can only start when the pass
-# has reached it (Unicorn: 5.5 s a prefill layer at 128 tokens, 2.1 s a decode layer beside the segments).
+# has reached it.
 PASS_PREFILL_LAYER_PER_TOKEN = 0.0021
 PASS_DECODE_LAYER = 0.1
 

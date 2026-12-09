@@ -8,21 +8,20 @@
 CHECKPOINT is a gem5 checkpoint of the bench: the process before its first instruction
 (riscv_gemmini_se.py --checkpoint-at-start) or after the model load; CONFIG.json is gem5's config
 of the same system (the Gemmini parameters, the process's cwd and ids). The program runs
-functionally (Unicorn, RV64GC) with simulator/npu's GemminiDevice for its RoCC commands
+functionally (libriscv, RV64GC) with simulator/npu's GemminiDevice for its RoCC commands
 (ffgemmini.cc), and each m5_checkpoint it reaches is written as DIR/cpt.<n>, a checkpoint the
 same gem5 system restores; --first ends after the first. With --raw the memory is an overlay on
 CHECKPOINT's raw image (the pages that differ, a zero page for each since freed), or with --full
 a whole sparse raw image; gem5 maps either copy-on-write. Otherwise it ends at the bench's m5_exit
 or its exit. DIOLLAMA_FF_SYSLOG=FILE writes every syscall and its result.
-DIOLLAMA_FF_ENGINE=libriscv selects the experimental CPU. DIOLLAMA_FF_INSTRUCTIONS=N
-selects an instruction quantum for cross-engine verification.
+DIOLLAMA_FF_INSTRUCTIONS=N overrides the 4,000,000-instruction hart quantum.
 
 The state follows gem5 SE so a restored run continues as if gem5 had run up to the checkpoint
 (src/sim/mem_state.cc, process.cc, syscall_emul.hh, base/free_list.hh): VMAs; RISC-V mmap grows up
 from mmapEnd, a free hint honored; brk regions; the stack grows on a fault below stackMin; a
 physical page is taken on first touch by best fit (the last of equally small free ranges) and
 zeroed and returned on unmap; each clone first takes the pages its child's initState() writes the
-executable into; clone, futex and exit as gem5 does them. Threads switch only when one blocks or
+executable into; clone, futex and exit as gem5 does them. Threads switch after an instruction quantum or when one blocks or
 yields, and cycle/time/instret reads return a counter, so runs are deterministic. Values read
 from the clock differ from gem5's: the segments time themselves.
 
@@ -126,176 +125,11 @@ EVENT_KINDS = ("version", "roi_begin", "roi_end", "span_begin", "span_end", "ste
 DIO_VERSION = 0x00010000
 
 
-def hook_sites(elf_path):
-    """Addresses of every custom-0 and custom-3 (opcode 0x0b, 0x7b) instruction and counter read in the
-    executable sections, by a linear sweep."""
-    with open(elf_path, "rb") as f:
-        data = f.read()
-    shoff, = struct.unpack_from("<Q", data, 0x28)
-    shentsize, shnum = struct.unpack_from("<HH", data, 0x3a)
-    sites = []
-    for i in range(shnum):
-        _name, _type, flags, addr, off, size = struct.unpack_from("<IIQQQQ", data, shoff + i * shentsize)
-        if not flags & 4 or not size or _type != 1:
-            continue
-        at = 0
-        while at + 2 <= size:
-            half = struct.unpack_from("<H", data, off + at)[0]
-            if half & 3 != 3:
-                at += 2
-                continue
-            if at + 4 <= size:
-                word = struct.unpack_from("<I", data, off + at)[0]
-                # custom-0 (event), custom-3 (RoCC, m5 ops), or csrrs rd, cycle/time/instret, x0 (rdcycle and kin)
-                if half & 0x7f in (0x0b, 0x7b) or (word & 0x000ff07f == 0x00002073 and (word >> 20) in (0xc00, 0xc01, 0xc02)):
-                    sites.append((addr + at, word))
-            at += 4
-    return sites
-
-
 class EngineError(Exception):
     pass
 
 
-class UnicornEngine:
-    def __init__(self, page, phys_ptr, size, sites, lib, instructions):
-        from unicorn import (
-            UC_ARCH_RISCV,
-            UC_HOOK_BLOCK,
-            UC_HOOK_CODE,
-            UC_HOOK_INTR,
-            UC_HOOK_TLB_FILL,
-            UC_MODE_RISCV64,
-            UC_PROT_ALL,
-            UC_TLB_VIRTUAL,
-            Uc,
-            UcError,
-        )
-        from unicorn import riscv_const as rc
-        from unicorn.unicorn_const import UC_CTL_TLB_FLUSH
-        from unicorn.unicorn_py3.unicorn import uclib
-
-        self.rc, self.uclib, self.UcError = rc, uclib, UcError
-        self.prot_all, self.tlb_flush = UC_PROT_ALL, UC_CTL_TLB_FLUSH
-        self.page, self.lib = page, lib
-        self.instructions = instructions
-        self.uc = uc = Uc(UC_ARCH_RISCV, UC_MODE_RISCV64)
-        # One call per direction at each hart switch. emu_start restores PC.
-        regs = ([rc.UC_RISCV_REG_X0 + i for i in range(1, 32)] + [rc.UC_RISCV_REG_F0 + i for i in range(32)]
-                + [rc.UC_RISCV_REG_FCSR, rc.UC_RISCV_REG_PC])
-        n = len(regs)
-        self._reg_ids = (ctypes.c_int32 * n)(*regs)
-        self._reg_vals = (ctypes.c_uint64 * n)()
-        self._reg_ptrs = (ctypes.c_void_p * n)(*(ctypes.addressof(self._reg_vals) + 8 * i for i in range(n)))
-        self.sites = dict(sites)
-        self._hooked_next = None
-        self.missed_hooks = 0
-        uc.mem_map_ptr(0, size, UC_PROT_ALL, phys_ptr)
-        uc.ctl_set_tlb_mode(UC_TLB_VIRTUAL)
-        uc.hook_add(UC_HOOK_INTR, self._interrupt)
-        uc.hook_add(UC_HOOK_TLB_FILL, self._tlb_fill)
-        # Exact mode installs Unicorn's global instruction-count hook. Avoid
-        # scanning every per-site hook on every instruction; dispatch these
-        # illegal opcodes from the interrupt hook instead.
-        for addr, word in sites:
-            # Counter reads are legal instructions and still need their hook.
-            if not instructions or word & 0x7f == 0x73:
-                uc.hook_add(UC_HOOK_CODE, self._custom, word, addr, addr)
-        self._slice_hook = ctypes.c_size_t()
-        err = uclib.uc_hook_add(uc._uch, ctypes.byref(self._slice_hook), UC_HOOK_BLOCK,
-                                ctypes.cast(lib.ffs_on_block, ctypes.c_void_p), None, 1, 0)
-        if err:
-            raise UcError(err)
-
-    def _tlb_fill(self, uc, addr, access, entry, _):
-        pa = self.page(addr & ~(PAGE - 1))
-        if pa is None:
-            return False
-        entry.paddr = pa
-        entry.perms = self.prot_all
-        return True
-
-    def unmap(self, start, length):
-        self.uc._Uc__ctl_w(self.tlb_flush)
-
-    def _interrupt(self, uc, intno, _):
-        pc = self.pc()
-        if intno == 2 and pc - 4 in self.sites:
-            word = self.sites[pc - 4]
-            if self.instructions and word & 0x7f != 0x73:
-                self.custom(pc - 4, word)
-                return
-            if self._hooked_next == pc:
-                self.trap(f"custom instruction at {pc - 4:#x} hooked and trapped")
-                return
-            self.missed_hooks += 1
-            self._custom(uc, pc - 4, 4, word)
-        elif intno in (8, 9, 11):
-            self.ecall()
-        else:
-            self.trap(f"trap {intno} at {pc:#x}")
-
-    def _custom(self, uc, pc, size, word):
-        self._hooked_next = pc + 4
-        self.custom(pc, word)
-
-    def prepare(self, ecall, custom, trap):
-        self.ecall, self.custom, self.trap = ecall, custom, trap
-        uc, rc = self.uc, self.rc
-        uc.reg_write(rc.UC_RISCV_REG_MSTATUS, uc.reg_read(rc.UC_RISCV_REG_MSTATUS) | 0x6000)
-
-    def run(self, pc, blocks):
-        try:
-            if self.instructions:
-                self.uc.emu_start(pc, 0, count=self.instructions)
-                return
-            self.lib.ffs_arm(ctypes.cast(self.uclib.uc_emu_stop, ctypes.c_void_p), blocks)
-            self.uc.emu_start(pc, 0)
-        except self.UcError as e:
-            raise EngineError(f"unicorn: {e}") from e
-
-    def stop(self):
-        self.uc.emu_stop()
-
-    def x(self, reg):
-        return self.uc.reg_read(self.rc.UC_RISCV_REG_X0 + reg) if reg else 0
-
-    def set_x(self, reg, value):
-        self.uc.reg_write(self.rc.UC_RISCV_REG_X0 + reg, value)
-
-    def pc(self):
-        return self.uc.reg_read(self.rc.UC_RISCV_REG_PC)
-
-    def set_pc(self, address):
-        self.uc.reg_write(self.rc.UC_RISCV_REG_PC, address)
-
-    @staticmethod
-    def checkpoint_fp(regs):
-        # Preserve the legacy Unicorn-only conversion to gem5's boxed singles.
-        return [v | 0xffffffff00000000 if 0 < v < 1 << 32 else v for v in regs]
-
-    def save_regs(self):
-        vals = self._reg_vals
-        vals[63] = 0  # fcsr may be narrower than its slot
-        err = self.uclib.uc_reg_read_batch(self.uc._uch, self._reg_ids, self._reg_ptrs, len(vals))
-        if err:
-            raise self.UcError(err)
-        v = vals[:]
-        return {"x": [0] + v[:31], "f": v[31:63], "pc": v[64], "fcsr": v[63]}
-
-    def load_regs(self, t):
-        vals = self._reg_vals
-        vals[:31] = t["x"][1:32]
-        vals[31:63] = t["f"]
-        vals[63] = t.get("fcsr", 0)
-        err = self.uclib.uc_reg_write_batch(self.uc._uch, self._reg_ids, self._reg_ptrs, len(vals) - 1)
-        if err:
-            raise self.UcError(err)
-
-
 class LibriscvEngine:
-    missed_hooks = 0
-
     def __init__(self, page, phys_ptr, instructions):
         self.instructions = instructions
         name = "libffriscv.dylib" if sys.platform == "darwin" else "libffriscv.so"
@@ -341,7 +175,7 @@ class LibriscvEngine:
         if getattr(self, "ptr", None):
             self.lib.ffr_destroy(self.ptr)
 
-    def prepare(self, ecall, custom, trap):
+    def prepare(self, ecall, custom):
         @FFR_EVENT
         def event(pc, word):
             try:
@@ -359,9 +193,9 @@ class LibriscvEngine:
     def unmap(self, start, length):
         self.lib.ffr_unmap(self.ptr, start, length)
 
-    def run(self, pc, blocks):
+    def run(self, pc):
         self.callback_error = None
-        err = self.lib.ffr_run(self.ptr, pc, self.instructions or 4_000_000, self.event,
+        err = self.lib.ffr_run(self.ptr, pc, self.instructions, self.event,
                                self.error, len(self.error))
         if self.callback_error is not None:
             raise self.callback_error
@@ -393,14 +227,9 @@ class LibriscvEngine:
         self.state[64] = t["fcsr"]
         self.lib.ffr_load(self.ptr, self.state)
 
-    @staticmethod
-    def checkpoint_fp(regs):
-        return regs
-
 
 class Machine:
     def __init__(self, cpt_dir, maps, init_param, exe, config, wired_hart=0):
-        self.sites = hook_sites(exe)
         self.wired_hart = wired_hart
         self.events = {}  # event kind -> executed count, malformed ones included
         self.markers = []  # coordinator markers in execution order: ("roi_begin",), ("step", n), ("layer", n)
@@ -455,17 +284,10 @@ class Machine:
             self.free.append([int(e["base"]), int(e["size"])])
         self._phys_ptr = ctypes.c_char.from_buffer(self.phys)
         self._make_gemmini()
-        engine = os.environ.get("DIOLLAMA_FF_ENGINE", "unicorn")
-        instructions = int(os.environ.get("DIOLLAMA_FF_INSTRUCTIONS", "0"))
-        if not 0 <= instructions < 2**64:
-            raise SystemExit("DIOLLAMA_FF_INSTRUCTIONS must be in [0, 2**64)")
-        if engine == "unicorn":
-            self.engine = UnicornEngine(self.page, ctypes.addressof(self._phys_ptr), len(self.phys),
-                                        self.sites, self.lib, instructions)
-        elif engine == "libriscv":
-            self.engine = LibriscvEngine(self.page, ctypes.addressof(self._phys_ptr), instructions)
-        else:
-            raise SystemExit(f"unknown fast-forward engine: {engine}")
+        instructions = int(os.environ.get("DIOLLAMA_FF_INSTRUCTIONS", "4000000"))
+        if not 0 < instructions < 2**64:
+            raise SystemExit("DIOLLAMA_FF_INSTRUCTIONS must be in [1, 2**64)")
+        self.engine = LibriscvEngine(self.page, ctypes.addressof(self._phys_ptr), instructions)
         system = self.cpt["system"]
         self.threads = []
         for c, cpu in enumerate(self.cpus):
@@ -531,8 +353,6 @@ class Machine:
         lib.ffg_fault_count.restype = ctypes.c_uint64
         lib.ffg_fault_at.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
                                      ctypes.POINTER(ctypes.c_uint32), ctypes.c_char_p, ctypes.c_int]
-        lib.ffs_arm.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-        lib.ffs_arm.restype = None
         self._translate = TRANSLATE(lambda va, write: self.ptable.get(va, -1))
         err = ctypes.create_string_buffer(256)
         params = (ctypes.c_int64 * len(vals))(*vals)
@@ -549,7 +369,7 @@ class Machine:
         for i in range(self.lib.ffg_fault_count(self.gemmini)):
             cmd, hart, reason = ctypes.c_uint64(), ctypes.c_uint32(), ctypes.create_string_buffer(64)
             self.lib.ffg_fault_at(self.gemmini, i, ctypes.byref(cmd), ctypes.byref(hart), reason, len(reason))
-            out.append({"engine": "unicorn", "hart": hart.value, "command_id": cmd.value,
+            out.append({"engine": "libriscv", "hart": hart.value, "command_id": cmd.value,
                         "reason": reason.value.decode()})
         return out
 
@@ -1024,7 +844,7 @@ class Machine:
                 t = self.threads[self.cpus.index(m.group(1))]
                 put("_status", t["status"])
                 put("regs.integer", regbytes([0] + t["x"][1:32], kv["regs.integer"]))
-                put("regs.floating_point", regbytes(self.engine.checkpoint_fp(t["f"][:32]), kv["regs.floating_point"]))
+                put("regs.floating_point", regbytes(t["f"][:32], kv["regs.floating_point"]))
                 put("_pc", t["pc"])
                 put("_npc", t["pc"] + 4)
             m = re.fullmatch(rf"({'|'.join(map(re.escape, self.cpus))})\.power_state", name)
@@ -1160,7 +980,7 @@ class Machine:
     def load_regs(self, t):
         self.engine.load_regs(t)
 
-    def run(self, slice_blocks=4_000_000):
+    def run(self):
         engine = self.engine
         stop = {}
 
@@ -1231,7 +1051,7 @@ class Machine:
                 stop["thread"] = self.cur
                 engine.stop()
 
-        engine.prepare(on_ecall, on_custom, on_trap)
+        engine.prepare(on_ecall, on_custom)
         t0 = time.monotonic()
         if not getattr(self, "_started", False):
             self._started = True
@@ -1244,7 +1064,7 @@ class Machine:
             t = self.threads[self.cur]
             self.switch = False
             try:
-                engine.run(t["pc"], slice_blocks)
+                engine.run(t["pc"])
             except EngineError as e:
                 stop.update(why=str(e), pc=engine.pc(), thread=self.cur)
                 break
@@ -1315,7 +1135,6 @@ def main(argv):
         Path(a.fault_log).write_text(json.dumps(m.fault_log(), indent=1) + "\n")
     print(f"DIOLLAMA fastforward {'done' if ok and not faults else 'failed'}: {stop.get('why')}; "
           f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {sum(m.events.values())} events, {faults} Gemmini faults, "
-          f"{m.engine.missed_hooks} missed hooks "
           f"{m.lib.ffg_last_fault(m.gemmini).decode()}", flush=True)
     if not ok:
         sys.stderr.write(m.out[2][-2000:].decode(errors="replace"))
