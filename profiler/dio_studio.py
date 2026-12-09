@@ -1,5 +1,6 @@
 """Project DioLlama events and optional Gemmini trace into Studio's run artifacts."""
 
+import csv
 import json
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -262,6 +263,22 @@ def write_reports(run: Path, prefix: str, model: Path | None = None, prompt: str
     add_text(report, model, prefix, prompt)
     origin = report["roi"]["begin"] * (1e6 / freq)
     events = hardware_perfetto(timeline, origin)
+    provenance = run / "diollama-intervals.tsv"
+    if (run / "sampling-status.json").is_file():
+        report["sampling"] = json.loads((run / "sampling-status.json").read_text())
+    if provenance.is_file():
+        with provenance.open() as stream:
+            windows = list(csv.DictReader(stream, delimiter="\t"))
+        total = sum(int(w["end"]) - int(w["begin"]) for w in windows)
+        detailed = sum(int(w["end"]) - int(w["begin"]) for w in windows if w["kind"] == "detailed")
+        report["sampling"] = {"mode": "layer", "estimated": detailed < total,
+                              "detailed_pct": 100 * detailed / total}
+        timeline["sampling"] = [[(int(w[k]) - report["roi"]["begin"]) * 1e6 / freq for k in ("begin", "end")]
+                                + [w["kind"], w["source"]] for w in windows]
+        events.append({"ph": "M", "name": "thread_name", "pid": 9001, "tid": 0,
+                       "args": {"name": "Layer sampling"}})
+        events.extend({"ph": "X", "pid": 9001, "tid": 0, "ts": origin + a, "dur": b - a,
+                       "name": kind, "args": {"source": source}} for a, b, kind, source in timeline["sampling"])
     pid = 9000
     names = {0: "steps", **{s["hart"] + 1: f'hart {s["hart"]}' for s in timeline["spans"]}}
     events += [{"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "DioLlama"}}]

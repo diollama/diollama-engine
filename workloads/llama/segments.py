@@ -283,9 +283,10 @@ def run(a, runner, bench_argv):
     run_args = without(bench_argv[1:], {"-m": 1, "--records": 1, "--checkpoints": 1, "--request": 1})
     records = option(bench_argv, "--records", str(outdir / "diollama_records.tsv"))
     steps = int(option(run_args, "-n", "16"))
-    layers = gguf_layers(model)
     limit = default_jobs(model)
     jobs = min(max(1, a.jobs), limit) if a.jobs else limit
+    # Full-detail cuts; layer sampling cuts at the observed SDK markers instead and falls back to these.
+    layers = gguf_layers(model)
     if a.layers_per:
         chosen = fixed_starts(layers, steps, a.layers_per)
     else:
@@ -293,6 +294,8 @@ def run(a, runner, bench_argv):
         n_prompt = int(option(run_args, "--n-prompt", 0)) or max(1, len(option(run_args, "-p", "")) // 4)
         chosen = balanced_starts(layers, steps, n_prompt, jobs)
     dio = instrumented(bench)
+    if a.sampling == "layer" and not dio:
+        raise SystemExit("Layer sampling requires an SDK-instrumented bench.")
     if dio:
         # The runner's preflight refuses an instrumented bench without it, the load included.
         runner = [*without(runner, {"--instrumentation": 1}), "--instrumentation", "on"]
@@ -320,6 +323,13 @@ def run(a, runner, bench_argv):
     began = time.monotonic()
     home, made = load_checkpoint(a, quiet, outdir, load_argv, quiet)
     progress.set(phase="atomic", load_cached=not made, load_s=round(time.monotonic() - began))
+
+    if a.sampling == "layer":
+        from layer_run import sampled_run
+        config = gem5_config(a, quiet, outdir, home, load_argv)
+        code = sampled_run(a, runner, load_argv, home, config, jobs, progress, began)
+        if code is not None:
+            return code
 
     def segment(k):
         restore = home if k == 0 else outdir / "seg" / "cpt" / f"cpt.{k - 1}"
@@ -591,6 +601,7 @@ def main(argv):
     p.add_argument("--outdir", required=True)
     p.add_argument("--cache", required=True)
     p.add_argument("--jobs", type=int, default=0)
+    p.add_argument("--sampling", choices=("full", "layer"), default="full")
     p.add_argument("--layers-per", type=int, default=0,
                    help="cut every N prefill layers and at each decode step (default: equal-cost cuts, one per job)")
     a, runner = p.parse_known_args(argv[:cut])

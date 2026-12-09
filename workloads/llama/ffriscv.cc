@@ -22,6 +22,7 @@ struct Engine {
     Machine m{options()};
     Translate translate;
     bool stop = false;
+    uint64_t retired = 0;
     uint64_t exec_page = UINT64_MAX;
     const uint8_t *exec_data = nullptr;
 
@@ -135,6 +136,11 @@ void ffr_stop(Engine *e)
     e->stop = true;
 }
 
+uint64_t ffr_retired(Engine *e)
+{
+    return e->retired;
+}
+
 // No decode penalties or block-level overshoot in the retired-instruction quantum.
 int ffr_run(Engine *e, uint64_t pc, uint64_t budget, Event event, char *error, size_t n)
 {
@@ -143,7 +149,8 @@ int ffr_run(Engine *e, uint64_t pc, uint64_t budget, Event event, char *error, s
     r.pc = pc;
     e->stop = false;
     try {
-        for (uint64_t i = 0; !e->stop && i < budget; ++i) {
+        uint64_t i = 0;
+        for (; !e->stop && i < budget; ++i) {
             const auto insn = e->instruction(r.pc);
             const uint32_t w = insn.whole, op = w & 0x7f;
             const bool ecall = w == 0x73;
@@ -160,6 +167,7 @@ int ffr_run(Engine *e, uint64_t pc, uint64_t budget, Event event, char *error, s
                 r.pc += insn.length();
             }
         }
+        e->retired = i;
         return 0;
     } catch (const riscv::MachineException &ex) {
         std::snprintf(error, n, "%s (data=%#llx)", ex.what(),

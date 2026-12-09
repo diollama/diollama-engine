@@ -110,10 +110,23 @@ def merge_summaries(out: Path, shards) -> None:
     interval_keys = ("busy", "waits", "waits_by_hart")
     merged = {key: defaultdict(list) for key in (*interval_keys, "starts", "dma")}
     found = False
-    for path, shift_ticks in shards:
+    for path, shift_ticks, *model in shards:
         found = True
         shift = shift_ticks / 1e6
         data = json.loads(path.read_text())
+        if model and model[1] != 1:
+            origin, scale = model[0] / 1e6, model[1]
+            def at(t):
+                return origin + (t - origin) * scale
+            for key in interval_keys:
+                for spans in data[key].values():
+                    for item in spans:
+                        item[:] = [at(item[0]), at(item[1]), item[2] * scale]
+            for values in data["starts"].values():
+                values[:] = [at(t) for t in values]
+            for spans in data["dma"].values():
+                for item in spans:
+                    item[:2] = [at(t) for t in item[:2]]
         for key in interval_keys:
             for name, spans in data.get(key, {}).items():
                 merged[key][name].extend([a + shift, (ts + shift) + d] for a, ts, d in spans)

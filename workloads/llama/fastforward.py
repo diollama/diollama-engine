@@ -229,6 +229,7 @@ class LibriscvEngine:
 
 
 class Machine:
+    count_retired = False
     def __init__(self, cpt_dir, maps, init_param, exe, config, wired_hart=0):
         self.wired_hart = wired_hart
         self.events = {}  # event kind -> executed count, malformed ones included
@@ -290,6 +291,10 @@ class Machine:
         self.engine = LibriscvEngine(self.page, ctypes.addressof(self._phys_ptr), instructions)
         system = self.cpt["system"]
         self.threads = []
+        if self.count_retired:
+            self.engine.lib.ffr_retired.argtypes = [ctypes.c_void_p]
+            self.engine.lib.ffr_retired.restype = ctypes.c_uint64
+            self.retired = [0] * len(self.cpus)
         for c, cpu in enumerate(self.cpus):
             xc = self.cpt[f"{cpu}.xc.0"]
             misc = self.cpt[f"{cpu}.isa"]["miscRegFile"].split()
@@ -1065,6 +1070,8 @@ class Machine:
             self.switch = False
             try:
                 engine.run(t["pc"])
+                if self.count_retired:
+                    self.retired[self.cur] += engine.lib.ffr_retired(engine.ptr)
             except EngineError as e:
                 stop.update(why=str(e), pc=engine.pc(), thread=self.cur)
                 break
