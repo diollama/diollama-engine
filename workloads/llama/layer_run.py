@@ -9,7 +9,8 @@ from pathlib import Path
 
 from layer_merge import Unreconciled, measured_bounds, reconstruct
 from layer_series import candidates, refine
-from segments import SEGMENT_NICE, gem5, option, stat, stats_blocks
+from segments import (SEG_ENERGY, SEGMENT_NICE, append_exit_closing, edges, gem5, option, shard_energy, stat,
+                      stats_blocks, write_seg_energy)
 import npu_summary
 
 
@@ -18,7 +19,7 @@ def sampled_run(a, runner, argv, home, config, jobs, progress, began):
     seg = out / "seg"
     snapshots = seg / "layers"
     snapshots.mkdir()
-    rows, running, ticks = [], {}, {}
+    rows, running, ticks, energy = [], {}, {}, {}
     trace = option(runner, "--trace", "trace.json")
     stream = snapshots / "windows.jsonl"
     stream.touch()
@@ -44,8 +45,14 @@ def sampled_run(a, runner, argv, home, config, jobs, progress, began):
             work = seg / key
             if any(stat(b, "gemmini.modelFaults") for b in stats_blocks(work / "stats.txt")):
                 raise RuntimeError(f"detailed window {key}: Gemmini model fault")
+            # Before anything slices the donor: its dio_exit closing rows belong to its event file.
+            append_exit_closing(work)
             lo, hi = measured_bounds(work, w)
             ticks[key] = hi - lo
+            switched, exited = edges(work)
+            begin = lo if switched is None else switched
+            energy[key] = shard_energy(work, key, begin, begin, hi if exited is None else exited,
+                                       w["cut"] is None, w["end"] is None)
             if (work / trace).is_file():
                 npu_summary.reduce_trace(work / trace, (lo, hi))
             if w["warm"] is not None:
@@ -102,6 +109,8 @@ def sampled_run(a, runner, argv, home, config, jobs, progress, began):
             time.sleep(0.2)
         progress.set(phase="merge")
         reconstruct(out, rows, ticks)
+        # The donors' own stats intervals; diollama-intervals.tsv maps them to the reconstructed windows.
+        write_seg_energy(out / SEG_ENERGY, [energy[w["key"]] for w in rows if w["key"] in energy])
     except Unreconciled as problem:
         fallback = str(problem)
     finally:

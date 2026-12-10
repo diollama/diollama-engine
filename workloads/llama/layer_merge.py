@@ -51,7 +51,7 @@ def measured_bounds(work, w):
 def reconstruct(out, windows, ticks):
     seg = out / "seg"
     by_key = {w["key"]: w for w in windows}
-    sources = []
+    sources, missing = [], []
     intervals = []
     cursor = None
     cumulative = [0] * len(windows[0]["instructions"])
@@ -114,8 +114,10 @@ def reconstruct(out, windows, ticks):
             summary = seg / source / npu_summary.FILENAME
             if summary.is_file():
                 sources.append((summary, begin - lo, lo, duration / (hi - lo)))
+            else:
+                missing.append((begin / 1e6, end / 1e6))
             cursor = end
-    npu_summary.merge_summaries(out / npu_summary.FILENAME, sources)
+    npu_summary.merge_summaries(out / npu_summary.FILENAME, sources, missing=missing)
     with (out / "diollama-intervals.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
         writer.writerow(("begin", "end", "step", "layer", "kind", "source"))

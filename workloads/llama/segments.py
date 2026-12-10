@@ -36,6 +36,7 @@ progress.json in --outdir says how far it is. The exit code is the first failed 
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -50,11 +51,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "profiler"))
+import dio_events
 import npu_summary
 
 REQUEST = "/tmp/diollama-llama-request"
 TRACE_ARGS = {"--trace": 1, "--function-trace": 0, "--function-trace-scope": 1, "--trace-dma-requests": 0}
 LAYER = re.compile(r"-(\d+)$")
+# Per-shard stats totals beside the merged run: a QA oracle for the event-file counters, never a source.
+SEG_ENERGY = "seg-energy.tsv"
+SEG_ENERGY_FIELDS = ("shard", "begin_tick", "end_tick", "begin_kind", "end_kind", "macs", "dram_pj",
+                     "drain_macs", "drain_dram_pj", "roi_baseline_macs", "roi_baseline_dram_pj")
+RANK_ENERGY = re.compile(r"(?:^|\.)mem_ctrl\.dram\.rank(\d+)\.totalEnergy$")
+COUNTER_MACS = "dio.counter.gemmini_macs"
+COUNTER_RANK = re.compile(r"dio\.counter\.dram_rank(\d+)_energy_pj$")
 # What one segment holds of its own: gem5, the KV cache, activations and the pages it writes.
 # Restored from a raw image (mapped copy-on-write) a Qwen2.5-0.5B I8 segment kept 303-306 MiB
 # private and shared the weight pages it read with the others (12 at once: 324 MB each).
@@ -458,6 +467,124 @@ def edges(work):
     return int(switched.group(1)) if switched else None, int(exited.group(1)) if exited else None
 
 
+def rank_energy(block):
+    """{rank: pJ} of one stats block's DRAM ranks (empty when the block has no energy lines)."""
+    energy = {}
+    for key, value in block.items():
+        if m := RANK_ENERGY.search(key):
+            energy[int(m.group(1))] = energy.get(int(m.group(1)), 0.0) + value
+    return energy
+
+
+def dio_exit_tick(work):
+    """The tick a shard exited at its --dio-exit-at marker, None when it ended otherwise."""
+    said = work / "simout.txt"
+    m = re.search(r"Exiting @ tick (\d+) because dio exit", said.read_text(errors="replace")) if said.is_file() else None
+    return int(m.group(1)) if m else None
+
+
+def append_exit_closing(work):
+    """Close a shard that ended at a dio_exit marker (docs/diollama-sdk.md section 5, close rows): the exit's
+    final stats dump settles DRAM energy after the marker's snapshot, so a dio.counter.close_<kind> row (value =
+    the marker's tick) and closing rows at that tick (the last detail flag, each rank's settled energy, floored)
+    go into the shard's event file right after its rows up to that tick. Nothing when the shard did not end at a
+    dio_exit, has no DRAM energy in its final stats block, or already carries these rows. Returns whether it wrote."""
+    exit_at = dio_exit_tick(work)
+    path = dio_events.event_path(work)
+    if exit_at is None or not path.is_file() or not (work / "stats.txt").is_file():
+        return False
+    blocks = stats_blocks(work / "stats.txt")
+    energy = rank_energy(blocks[-1]) if blocks else {}
+    if not energy:
+        return False
+    rows = dio_events.parse(path)
+    mark = next((r for r in reversed(rows) if r.hart == 0 and r.kind in ("step", "layer") and r.tick <= exit_at), None)
+    if mark is None:
+        return False
+    close = f"{dio_events.CLOSE_PREFIX}{mark.kind}"
+    if any(r.kind == "counter" and r.name == close and r.value == mark.tick for r in rows):
+        return False
+    flag = next((r for r in reversed(rows) if r.kind == "counter" and r.name == dio_events.DETAILED), None)
+    hart = flag.hart if flag else 0
+    closing = [dio_events.Row(mark.tick, hart, "counter", close, mark.tick, 0)]
+    if flag:
+        closing.append(flag._replace(tick=mark.tick))
+    closing += [dio_events.Row(mark.tick, hart, "counter", f"dio.counter.dram_rank{r}_energy_pj", int(pj), 0)
+                for r, pj in sorted(energy.items())]
+    at = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].tick <= mark.tick), -1) + 1
+    rows[at:at] = closing
+    if path.suffix == ".gz":
+        plain = path.with_suffix("")
+        dio_events.write(plain, rows)
+        path.write_bytes(gzip.compress(plain.read_bytes()))
+        plain.unlink()
+    else:
+        dio_events.write(path, rows)
+    return True
+
+
+def _snapshot(rows, start):
+    """(macs, dram pJ over ranks) of the counter rows right after rows[start], each None if not there."""
+    macs, ranks = None, {}
+    for r in rows[start + 1:]:
+        if r.kind != "counter" or r.name in (dio_events.EPOCH, dio_events.EPOCH_CPU):
+            break
+        if r.name == COUNTER_MACS and macs is None:
+            macs = r.value
+        elif (m := COUNTER_RANK.fullmatch(r.name)) and int(m.group(1)) not in ranks:
+            ranks[int(m.group(1))] = r.value
+    return macs, sum(ranks.values()) if ranks else None
+
+
+def shard_energy(work, shard, at, begin, end, first, last):
+    """One seg-energy.tsv row: a shard's stats interval [begin, end] (in the merged run's ticks, or the shard's own),
+    its kinds, and Gemmini MACs and DRAM energy over the blocks its timed CPU ran (finalTick > at). A shard opened
+    by a handoff from an atomic CPU has the drain (its post-switch snapshot, counted from the reset) taken out;
+    the first shard carries its RoiBegin snapshot as the baseline. A value its files do not hold is None."""
+    blocks = [b for b in stats_blocks(work / "stats.txt") if stat(b, "finalTick") > at] \
+        if (work / "stats.txt").is_file() else []
+    counted = [b for b in blocks if any(k.endswith("gemmini.macs") for k in b)]
+    macs = sum(stat(b, "gemmini.macs") for b in counted) if counted else None
+    energies = [rank_energy(b) for b in blocks]
+    dram = sum(sum(e.values()) for e in energies) if any(energies) else None
+    path = dio_events.event_path(work)
+    rows = dio_events.parse(path) if path.is_file() else []
+    drain_macs = drain_dram = base_macs = base_dram = None
+    if first:
+        begin_at = next((i for i, r in enumerate(rows) if r.kind == "roi_begin"), None)
+        if begin_at is not None:
+            base_macs, base_dram = _snapshot(rows, begin_at)
+    else:
+        switch = next((i for i, r in enumerate(rows) if r.kind == "counter" and r.name == dio_events.EPOCH_CPU), None)
+        flag = next((r for r in reversed(rows[:switch]) if r.kind == "counter" and r.name == dio_events.DETAILED),
+                    None) if switch is not None else None
+        if flag is not None and flag.value == 0:
+            drain_macs, drain_dram = _snapshot(rows, switch)
+            if macs is not None and drain_macs is not None:
+                macs -= drain_macs
+            if dram is not None and drain_dram is not None:
+                dram -= drain_dram
+    if not last:
+        end_kind = "marker"
+    else:
+        roi_end = next((r.tick for r in reversed(rows) if r.kind == "roi_end"), None)
+        settled = max((stat(b, "finalTick") for b in blocks), default=0)
+        end_kind = "roi" if roi_end is not None and settled <= roi_end else "exit"
+    return {"shard": shard, "begin_tick": int(begin), "end_tick": int(end), "begin_kind": "roi" if first else "cut",
+            "end_kind": end_kind, "macs": macs, "dram_pj": dram, "drain_macs": drain_macs,
+            "drain_dram_pj": drain_dram, "roi_baseline_macs": base_macs, "roi_baseline_dram_pj": base_dram}
+
+
+def write_seg_energy(path, rows):
+    def text(v):
+        if v is None:
+            return ""
+        return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+    with open(path, "w") as out:
+        out.write("\t".join(SEG_ENERGY_FIELDS) + "\n")
+        out.writelines("\t".join(text(row[f]) for f in SEG_ENERGY_FIELDS) + "\n" for row in rows)
+
+
 def launch_order(starts):
     # The final shard runs through program exit; prefill shards cost roughly twice a decode shard.
     # Keep checkpoint order within each priority, and let the launcher skip not-ready shards.
@@ -527,9 +654,21 @@ def merge(outdir, ran, starts, ends, seg_records, records):
             if f[0] in "SE" and i in cycles:
                 marks.setdefault(int(f[1]), {})[f[0]] = cycles[i]
 
-    summaries = [(seg / f"s{k}" / npu_summary.FILENAME, windows[k][2]) for k in ran]
-    npu_summary.merge_summaries(outdir / npu_summary.FILENAME,
-                                [(path, shift) for path, shift in summaries if path.is_file()])
+    # Every expected shard: one without a summary (failed, never ran, or no trace) is a missing range in
+    # merged time; a shard that never ran has no time of its own and sits at its seam.
+    summaries, missing, cursor = [], [], (windows[ran[0]][0] + windows[ran[0]][2]) / 1e6
+    for k in range(len(starts)):
+        if k in windows:
+            lo, hi, shift = windows[k]
+            path = seg / f"s{k}" / npu_summary.FILENAME
+            if path.is_file():
+                summaries.append((path, shift))
+            else:
+                missing.append(((lo + shift) / 1e6, (hi + shift) / 1e6))
+            cursor = (hi + shift) / 1e6
+        else:
+            missing.append((cursor, cursor))
+    npu_summary.merge_summaries(outdir / npu_summary.FILENAME, summaries, missing=missing)
 
     name = next((n for n in ("ftrace.system.switch_cpus", "ftrace.system.switch_cpus0")
                  if (seg / f"s{last}" / n).is_file()), None)
@@ -546,10 +685,11 @@ def merge(outdir, ran, starts, ends, seg_records, records):
                         if (m := line.match(text.rstrip("\n"))) and lo <= int(m.group(1)) <= hi:
                             out.write(f"\n{int(m.group(1)) + int(shift)}: {m.group(2)}")
 
-    import dio_events
-
-    by_step, faults, shards = {}, 0.0, []
+    by_step, faults, shards, energy = {}, 0.0, [], []
     for k in ran:
+        append_exit_closing(seg / f"s{k}")
+        lo, hi, shift = windows[k]
+        energy.append(shard_energy(seg / f"s{k}", k, lo, lo + shift, hi + shift, k == 0, k == len(starts) - 1))
         blocks = stats_blocks(seg / f"s{k}" / "stats.txt")
         faults += sum(stat(b, "gemmini.modelFaults") for b in blocks)
         a, b = edges(seg / f"s{k}")
@@ -562,6 +702,7 @@ def merge(outdir, ran, starts, ends, seg_records, records):
         for b in (b for b in blocks if stat(b, "finalTick") > at):
             by_step[step] = by_step.get(step, 0.0) + stat(b, "gemmini.commands")
             step += 1
+    write_seg_energy(outdir / SEG_ENERGY, energy)
     if shards and len(shards) == len(ran):
         events = dio_events.merge(shards)
         dio_events.write(outdir / dio_events.EVENTS, events)
