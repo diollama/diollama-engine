@@ -77,14 +77,29 @@ public:
     uint32_t input_bits() const noexcept { return input_bits_; }
     uint32_t accumulator_bits() const noexcept { return acc_bits_; }
 
+    /*
+     * Row accesses since construction, one per read_* / write_* call with
+     * @count set (an accumulating ACC write is one read and one write).
+     * Observation only: the model never reads them. @count = false keeps
+     * model-only accesses (no hardware counterpart) out of the totals.
+     */
+    struct Accesses
+    {
+        uint64_t spad_reads  = 0;
+        uint64_t spad_writes = 0;
+        uint64_t acc_reads   = 0;
+        uint64_t acc_writes  = 0;
+    };
+    const Accesses &accesses() const noexcept { return accesses_; }
+
     /* Read all dim() elements of SPAD @row into @out. */
-    void read_spad(uint64_t row, int64_t *out) const;
+    void read_spad(uint64_t row, int64_t *out, bool count = true) const;
 
     /* Write columns [0, @count) of SPAD @row; other columns keep their value. */
     void write_spad(uint64_t row, const int64_t *values, uint32_t count);
 
     /* Read all dim() elements of ACC @row into @out. */
-    void read_acc(uint64_t row, int64_t *out) const;
+    void read_acc(uint64_t row, int64_t *out, bool count = true) const;
 
     /*
      * Write columns [0, @count) of ACC @row. With @accumulate, each value is
@@ -106,6 +121,7 @@ private:
     AccumulatePolicy     policy_;
     std::vector<uint8_t> spad_;   /* spad_rows_ * spad_row_bytes_ bytes */
     std::vector<int64_t> acc_;    /* acc_rows_ * dim_ values            */
+    mutable Accesses     accesses_;
 };
 
 } /* namespace diollama::npu */

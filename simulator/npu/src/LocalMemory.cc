@@ -125,9 +125,10 @@ void LocalMemory::check_count(uint32_t count) const
         throw std::out_of_range("LocalMemory column count exceeds DIM");
 }
 
-void LocalMemory::read_spad(uint64_t row, int64_t *out) const
+void LocalMemory::read_spad(uint64_t row, int64_t *out, bool count) const
 {
     check_row(row, spad_rows_);
+    accesses_.spad_reads += count;
     unpack_elements(&spad_[row * spad_row_bytes_], out, dim_, input_bits_);
 }
 
@@ -140,11 +141,13 @@ void LocalMemory::write_spad(uint64_t row, const int64_t *values, uint32_t count
             throw std::logic_error("SPAD value exceeds input width");
 
     pack_elements(&spad_[row * spad_row_bytes_], values, count, input_bits_);
+    ++accesses_.spad_writes;
 }
 
-void LocalMemory::read_acc(uint64_t row, int64_t *out) const
+void LocalMemory::read_acc(uint64_t row, int64_t *out, bool count) const
 {
     check_row(row, acc_rows_);
+    accesses_.acc_reads += count;
     std::copy_n(&acc_[row * dim_], dim_, out);
 }
 
@@ -153,6 +156,8 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
 {
     check_row(row, acc_rows_);
     check_count(count);
+    accesses_.acc_reads += accumulate;
+    ++accesses_.acc_writes;
 
     int64_t *stored = &acc_[row * dim_];
     for (uint32_t i = 0; i < count; ++i) {

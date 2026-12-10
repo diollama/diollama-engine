@@ -11,7 +11,10 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdarg>
 #include <cstdio>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace diollama::npu
@@ -26,6 +29,31 @@ constexpr int HART_TID = 16;
 const char *const TRACK_NAMES[] = {"CONFIG", "LOAD", "EXECUTE", "STORE", "DMA"};
 
 int tid(Unit unit) { return int(unit) + 1; }
+
+/* Append printf-style text to @out; any length fits. */
+[[gnu::format(printf, 2, 3)]] void append(std::string &out, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    va_list copy;
+    va_copy(copy, args);
+    const int n = std::vsnprintf(nullptr, 0, format, copy);
+    va_end(copy);
+    if (n > 0) {
+        const std::size_t at = out.size();
+        out.resize(at + std::size_t(n) + 1);
+        std::vsnprintf(&out[at], std::size_t(n) + 1, format, args);
+        out.resize(at + std::size_t(n));
+    }
+    va_end(args);
+}
+
+/* ","name":value for a nonzero count. */
+void count_arg(std::string &out, const char *name, uint64_t value, bool always = false)
+{
+    if (value || always)
+        append(out, ",\"%s\":%" PRIu64, name, value);
+}
 
 } /* anonymous namespace */
 
@@ -51,6 +79,8 @@ ChromeTraceWriter::ChromeTraceWriter(std::ostream &out, double ticks_per_us, boo
                       t, TRACK_NAMES[t - 1]);
         emit(line);
     }
+    /* Readers: count args were recorded, so an absent count is zero. */
+    emit("{\"ph\":\"M\",\"pid\":1,\"name\":\"diollama_counts\",\"args\":{\"version\":1}}");
 }
 
 ChromeTraceWriter::~ChromeTraceWriter()
@@ -96,7 +126,8 @@ void ChromeTraceWriter::command(const CommandEvent &e)
 {
     switch (e.stage) {
     case Stage::Accepted:
-        accepted_[e.command_id] = e.tick;
+        live_[e.command_id] = {e.command_id, e.parent_id, e.hart_id, e.name,
+                               e.tick, e.post_tick, "pending", false};
         return;
     case Stage::Issued:
         issued_[e.command_id] = e.tick;
@@ -106,26 +137,90 @@ void ChromeTraceWriter::command(const CommandEvent &e)
     }
 
     const auto issued   = issued_.find(e.command_id);
-    const auto accepted = accepted_.find(e.command_id);
+    const auto accepted = live_.find(e.command_id);
     const Tick start    = issued != issued_.end() ? issued->second : e.tick;
-    const Tick queued   = accepted != accepted_.end() ? accepted->second : start;
+    const Tick queued   = accepted != live_.end() ? accepted->second.accepted : start;
 
-    char line[320];
-    std::snprintf(line, sizeof line,
-                  "{\"ph\":\"X\",\"pid\":1,\"tid\":%d,\"name\":\"%s\","
-                  "\"ts\":%.6f,\"dur\":%.6f,\"args\":{\"command_id\":%" PRIu64
-                  ",\"hart\":%" PRIu32 ",\"queue_wait_us\":%.6f,\"faulted\":%s"
-                  ",\"parent_id\":%" PRIu64 "}}",
-                  tid(e.unit), e.name, us(start), us(e.tick - start),
-                  e.command_id, e.hart_id, us(start - queued),
-                  e.faulted ? "true" : "false", e.parent_id);
-    emit(line);
+    std::string line;
+    append(line,
+           "{\"ph\":\"X\",\"pid\":1,\"tid\":%d,\"name\":\"%s\","
+           "\"ts\":%.6f,\"dur\":%.6f,\"args\":{\"command_id\":%" PRIu64
+           ",\"hart\":%" PRIu32 ",\"queue_wait_us\":%.6f,\"faulted\":%s"
+           ",\"parent_id\":%" PRIu64,
+           tid(e.unit), e.name, us(start), us(e.tick - start),
+           e.command_id, e.hart_id, us(start - queued),
+           e.faulted ? "true" : "false", e.parent_id);
+    if (e.post_tick)
+        append(line, ",\"posted\":%.6f", us(e.post_tick));
+    /* Loops carry their totals (zeros included); a generated command
+     * carries nothing, its work is in its loop's totals. */
+    const bool loop = e.has_loop || e.conv;
+    if (loop || e.parent_id == 0) {
+        count_arg(line, "macs", e.macs, loop);
+        count_arg(line, "spad_reads", e.spad_reads, loop);
+        count_arg(line, "spad_writes", e.spad_writes, loop);
+        count_arg(line, "acc_reads", e.acc_reads, loop);
+        count_arg(line, "acc_writes", e.acc_writes, loop);
+    }
+    if (e.conv)
+        line += ",\"conv\":1";
+    if (e.has_loop) {
+        append(line,
+               ",\"i\":%" PRIu32 ",\"j\":%" PRIu32 ",\"k\":%" PRIu32
+               ",\"pad_i\":%" PRIu32 ",\"pad_j\":%" PRIu32 ",\"pad_k\":%" PRIu32
+               ",\"c\":%" PRIu64 ",\"c_stride\":%" PRIu64 ",\"full_c\":%d"
+               ",\"resadd\":%d",
+               e.i, e.j, e.k, e.pad_i, e.pad_j, e.pad_k, e.c_base, e.c_stride,
+               int(e.full_c), int(e.resadd));
+        if (e.df)
+            append(line, ",\"df\":\"%s\"", e.df);
+    }
+    line += "}}";
+    emit(line.c_str());
 
     if (issued != issued_.end())
         issued_.erase(issued);
-    if (accepted != accepted_.end())
-        accepted_.erase(accepted);
+    if (accepted != live_.end())
+        live_.erase(accepted);
+}
 
+void ChromeTraceWriter::unfinished_event(const char *at, const UnfinishedCommand &c)
+{
+    std::string line;
+    append(line,
+           "{\"ph\":\"i\",\"s\":\"g\",\"pid\":1,\"name\":\"diollama_unfinished\","
+           "\"ts\":%.6f,\"args\":{\"command_id\":%" PRIu64 ",\"parent_id\":%" PRIu64
+           ",\"name\":\"%s\",\"hart\":%" PRIu32 ",\"reason\":\"%s\"",
+           us(c.accepted), c.command_id, c.parent_id, c.name, c.hart_id, c.reason);
+    if (c.posted)
+        append(line, ",\"posted\":%.6f", us(c.posted));
+    if (c.queued)
+        line += ",\"queued\":true";
+    if (at)
+        append(line, ",\"at\":\"%s\"", at);
+    line += "}}";
+    emit(line.c_str());
+}
+
+void ChromeTraceWriter::mark_unfinished(Tick, const char *at,
+                                        const std::vector<UnfinishedCommand> &others)
+{
+    std::vector<const UnfinishedCommand *> pending;
+    pending.reserve(live_.size());
+    for (const auto &[id, c] : live_)
+        pending.push_back(&c);
+    std::sort(pending.begin(), pending.end(), [](const auto *a, const auto *b) {
+        return a->accepted != b->accepted ? a->accepted < b->accepted
+                                          : a->command_id < b->command_id;
+    });
+    std::unordered_set<uint64_t> written;
+    for (const auto *c : pending) {
+        unfinished_event(at, *c);
+        written.insert(c->command_id);
+    }
+    for (const auto &c : others)
+        if (written.insert(c.command_id).second)
+            unfinished_event(at, c);
 }
 
 void ChromeTraceWriter::hart_wait(uint32_t hart, const char *name, Tick start, Tick end)

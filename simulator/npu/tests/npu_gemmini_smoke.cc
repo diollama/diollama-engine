@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <set>
@@ -24,8 +25,12 @@
 using namespace diollama::npu;
 using namespace diollama::npu::gemmini;
 
+static const char *current_case = nullptr;   /* named case running, if any */
+
 [[noreturn]] static void fail(int line, const char *expr)
 {
+    if (current_case)
+        std::cout << "CASE " << current_case << " FAIL\n" << std::flush;
     std::cerr << "FAIL line " << line << ": " << expr << "\n";
     std::exit(1);
 }
@@ -2198,8 +2203,683 @@ static void functional_preserves_loop_ws_dma_alias_order()
     }
 }
 
-int main()
+/* ---- work counts: MACs, SPAD/ACC rows, LOOP_WS geometry, cuts ------------- */
+
+static const char *trace_path = nullptr;   /* argv[1]: where loop_bounds_stable's trace goes */
+
+/* Recorder plus a Chrome trace of the same events. */
+struct Traced
 {
+    Recorder           rec;
+    std::ostringstream json;
+    ChromeTraceWriter  writer{json, 1000.0};
+    TraceFanout        fanout;
+
+    explicit Traced(Rig &rig)
+    {
+        fanout.add(&rec);
+        fanout.add(&writer);
+        rig.device.set_trace(&fanout);
+    }
+    std::string finish()
+    {
+        writer.finish();
+        return json.str();
+    }
+};
+
+static const CommandEvent &retired(const Recorder &rec, uint64_t id)
+{
+    for (const auto &e : rec.commands)
+        if (e.command_id == id && e.stage == Stage::Retired)
+            return e;
+    fail(__LINE__, "command never retired");
+}
+
+static Tick event_tick(const Recorder &rec, uint64_t id, Stage stage)
+{
+    for (const auto &e : rec.commands)
+        if (e.command_id == id && e.stage == stage)
+            return e.tick;
+    fail(__LINE__, "command event missing");
+}
+
+/* Every Retired event's counts add up to the device totals, and a
+ * generated command reports nothing (its loop does). */
+static void check_conserved(const Recorder &rec, const GemminiDevice &device)
+{
+    uint64_t macs = 0, sr = 0, sw = 0, ar = 0, aw = 0;
+    for (const auto &e : rec.commands) {
+        if (e.stage != Stage::Retired)
+            continue;
+        if (e.parent_id)
+            CHECK(!e.macs && !e.spad_reads && !e.spad_writes && !e.acc_reads && !e.acc_writes);
+        macs += e.macs;
+        sr += e.spad_reads;
+        sw += e.spad_writes;
+        ar += e.acc_reads;
+        aw += e.acc_writes;
+    }
+    const auto &a = device.local_memory().accesses();
+    CHECK(macs == device.macs_total());
+    CHECK(sr == a.spad_reads && sw == a.spad_writes);
+    CHECK(ar == a.acc_reads && aw == a.acc_writes);
+}
+
+/* The JSON line of the X slice of @id, or "" if there is none. */
+static std::string slice(const std::string &json, uint64_t id)
+{
+    const std::string key = "\"command_id\":" + std::to_string(id) + ",";
+    std::istringstream in(json);
+    for (std::string line; std::getline(in, line);)
+        if (line.find("\"ph\":\"X\"") != std::string::npos && line.find(key) != std::string::npos)
+            return line;
+    return "";
+}
+
+/* Lines of diollama_unfinished events naming @id as command_id. */
+static std::vector<std::string> unfinished(const std::string &json, uint64_t id)
+{
+    const std::string key = "\"command_id\":" + std::to_string(id) + ",";
+    std::vector<std::string> out;
+    std::istringstream in(json);
+    for (std::string line; std::getline(in, line);)
+        if (line.find("diollama_unfinished") != std::string::npos && line.find(key) != std::string::npos)
+            out.push_back(line);
+    return out;
+}
+
+static bool has(const std::string &line, const std::string &what)
+{
+    return line.find(what) != std::string::npos;
+}
+
+struct LoopWs
+{
+    uint64_t i = 1, j = 1, k = 1, pad_i = 0, pad_j = 0, pad_k = 0;
+    uint64_t a = 0x10000, b = 0x20000, d = 0, c = 0x40000;
+    uint64_t a_stride = 64, b_stride = 32, d_stride = 0, c_stride = 32;
+    uint64_t rs1 = 0, rs2 = 0;
+};
+
+/* The five LOOP_WS_CONFIG commands and the LOOP_WS; returns its id. */
+static uint64_t loop_ws(Rig &r, const LoopWs &l)
+{
+    r.cmd(9, l.pad_k << 32 | l.pad_j << 16 | l.pad_i, l.k << 32 | l.j << 16 | l.i);
+    r.cmd(10, l.a, l.b);
+    r.cmd(11, l.d, l.c);
+    r.cmd(12, l.a_stride, l.b_stride);
+    r.cmd(13, l.d_stride, l.c_stride);
+    r.cmd(8, l.rs1, l.rs2);
+    return r.next_id - 1;
+}
+
+/* I=3, J=2, K=4 tiles with every pad set: 43 x 57 by 57 x 29. */
+constexpr uint64_t PAD_M = 3 * 16 - 5, PAD_N = 2 * 16 - 3, PAD_K = 4 * 16 - 7;
+
+static uint64_t padded_loop(Rig &r)
+{
+    store(r.host, 0x10000, 64, random_matrix(PAD_M, PAD_K, 201, -3, 3), 1);
+    store(r.host, 0x20000, 32, random_matrix(PAD_K, PAD_N, 202, -3, 3), 1);
+    r.config_ex();
+    r.config_st(32);
+    r.config_ld(0, 64, 16);
+    r.config_ld(1, 32, 16);
+    LoopWs l;
+    l.i = 3, l.j = 2, l.k = 4, l.pad_i = 5, l.pad_j = 3, l.pad_k = 7;
+    return loop_ws(r, l);
+}
+
+/* The LOOP_WS slice carries the useful MACs (pads excluded) and its geometry. */
+static void case_loopws_macs()
+{
+    Rig r;
+    Traced t(r);
+    const uint64_t id = padded_loop(r);
+    r.run_clean();
+    const std::string json = t.finish();
+    CHECK(retired(t.rec, id).macs == PAD_M * PAD_N * PAD_K);
+    CHECK(r.device.macs_total() == PAD_M * PAD_N * PAD_K);
+    const std::string s = slice(json, id);
+    CHECK(has(s, "\"macs\":" + std::to_string(PAD_M * PAD_N * PAD_K) + ","));
+    CHECK(has(s, "\"i\":3,\"j\":2,\"k\":4,\"pad_i\":5,\"pad_j\":3,\"pad_k\":7,"));
+    CHECK(has(s, "\"c\":262144,\"c_stride\":32,\"full_c\":0,\"resadd\":0,\"df\":\"ws\""));
+    CHECK(has(json, "\"name\":\"diollama_counts\",\"args\":{\"version\":1}"));
+}
+
+/* A plain MVIN writes R SPAD rows and reads none (the staging read of the
+ * pixel repeater is a model artifact). */
+static void case_mvin_rows()
+{
+    Rig r;
+    Traced t(r);
+    store(r.host, 0x1000, 16, random_matrix(5, 16, 211, -9, 9), 1);
+    r.config_ld(0, 16);
+    r.mvin(0x1000, spad(3), 16, 5);
+    const uint64_t id = r.next_id - 1;
+    r.run_clean();
+    const std::string s = slice(t.finish(), id);
+    CHECK(retired(t.rec, id).spad_writes == 5);
+    CHECK(retired(t.rec, id).spad_reads == 0);
+    CHECK(r.device.local_memory().accesses().spad_reads == 0);
+    CHECK(has(s, "\"spad_writes\":5") && !has(s, "spad_reads") && !has(s, "macs"));
+}
+
+/* An accumulating MVIN of R rows into ACC reads and writes R ACC rows. */
+static void case_acc_accumulate()
+{
+    Rig r;
+    Recorder rec;
+    r.device.set_trace(&rec);
+    store(r.host, 0x1000, 64, random_matrix(6, 16, 212, -99, 99), 4);
+    r.config_ld(0, 64);
+    r.mvin(0x1000, acc(8, true), 16, 6);
+    const uint64_t id = r.next_id - 1;
+    r.run_clean();
+    CHECK(retired(rec, id).acc_reads == 6 && retired(rec, id).acc_writes == 6);
+    check_conserved(rec, r.device);
+}
+
+/* A MVOUT of R ACC rows reads R ACC rows, writes none. */
+static void case_mvout_rows()
+{
+    Rig r;
+    Recorder rec;
+    r.device.set_trace(&rec);
+    store(r.host, 0x1000, 64, random_matrix(7, 16, 213, -99, 99), 4);
+    r.config_ld(0, 64);
+    r.config_st(16);
+    r.mvin(0x1000, acc(0), 16, 7);
+    r.mvout(0x3000, acc(0), 16, 7);
+    const uint64_t id = r.next_id - 1;
+    r.run_clean();
+    const auto &e = retired(rec, id);
+    CHECK(e.acc_reads == 7 && e.acc_writes == 0 && e.spad_reads == 0 && e.spad_writes == 0);
+    check_conserved(rec, r.device);
+}
+
+/* Standalone commands and a loop together, in every timing mode: the
+ * slices add up to the device totals. */
+static void case_totals_conserved()
+{
+    for (int mode : {0, 1, 2}) {
+        auto tm = timing(16, mode == 1);
+        tm.functional = mode == 2;
+        Rig r(gemmini_d16(), tm, 1 << 20, 100);
+        Recorder rec;
+        r.device.set_trace(&rec);
+        store(r.host, 0x1000, 16, random_matrix(16, 16, 214, -5, 5), 1);
+        store(r.host, 0x2000, 16, random_matrix(16, 16, 215, -5, 5), 1);
+        r.config_ex();
+        r.config_ld(0, 16);
+        r.config_st(16);
+        r.mvin(0x1000, spad(0), 16, 16);
+        r.mvin(0x2000, spad(16), 16, 16);
+        r.preload(spad(16), 16, 16, acc(0), 16, 16);
+        r.compute(true, spad(0), 16, 16);
+        r.mvout(0x3000, acc(0), 16, 16);
+        r.run_clean();
+        padded_loop(r);
+        r.run_clean();
+        CHECK(r.device.macs_total() == 16 * 16 * 16 + PAD_M * PAD_N * PAD_K);
+        check_conserved(rec, r.device);
+    }
+}
+
+/* Two back-to-back LOOP_WS: the second's bounds are configured while the
+ * first is still running; each slice keeps the bounds it was expanded with. */
+static void case_loop_bounds_stable()
+{
+    Rig r;
+    Traced t(r);
+    store(r.host, 0x10000, 64, random_matrix(48, 64, 216, -3, 3), 1);
+    store(r.host, 0x20000, 32, random_matrix(64, 32, 217, -3, 3), 1);
+    r.config_ex();
+    r.config_st(32);
+    r.config_ld(0, 64, 16);
+    r.config_ld(1, 32, 16);
+    LoopWs first;
+    first.i = 3, first.j = 2, first.k = 1, first.pad_i = 2;
+    LoopWs second;
+    second.i = 1, second.j = 1, second.k = 2, second.pad_k = 4, second.c = 0x50000;
+    const uint64_t a = loop_ws(r, first);
+    const uint64_t b = loop_ws(r, second);
+    r.run_clean();
+    const std::string json = t.finish();
+    if (trace_path) {
+        std::ofstream out(trace_path);
+        out << json;
+        CHECK(out.good());
+    }
+    const auto &ea = retired(t.rec, a), &eb = retired(t.rec, b);
+    CHECK(ea.i == 3 && ea.j == 2 && ea.k == 1 && ea.pad_i == 2 && ea.pad_k == 0 && ea.c_base == 0x40000);
+    CHECK(eb.i == 1 && eb.j == 1 && eb.k == 2 && eb.pad_i == 0 && eb.pad_k == 4 && eb.c_base == 0x50000);
+    CHECK(ea.macs == (48 - 2) * 32 * 16 && eb.macs == 16 * 16 * (32 - 4));
+    CHECK(event_tick(t.rec, b, Stage::Accepted) < event_tick(t.rec, a, Stage::Retired));
+    CHECK(has(slice(json, a), "\"i\":3,\"j\":2,\"k\":1,\"pad_i\":2,"));
+    CHECK(has(slice(json, b), "\"i\":1,\"j\":1,\"k\":2,\"pad_i\":0,\"pad_j\":0,\"pad_k\":4,"));
+    check_conserved(t.rec, r.device);
+}
+
+/* A small LOOP_CONV_WS: its slice carries its children's MACs and rows
+ * and "conv":1; the children carry nothing. */
+static void case_conv_loop_totals()
+{
+    constexpr uint64_t batches = 1, in_dim = 5, och = 21, kernel = 3, inch = 19, stride = 1, pad = 1;
+    constexpr uint64_t od = (in_dim + 2 * pad - kernel) / stride + 1, trailing = od * stride + kernel - 1 - pad - in_dim;
+    constexpr uint64_t is = 23, ws = 25, os = 27;
+    Rig r(gemmini_d16(), timing(16), 1 << 20, 100);
+    Traced t(r);
+    store(r.host, 0x10000, is, random_matrix(batches * in_dim * in_dim, inch, 221, -1, 1), 1);
+    store(r.host, 0x20000, ws, random_matrix(kernel * kernel * inch, och, 222, -1, 1), 1);
+    store(r.host, 0x30000, och * 4, random_matrix(1, och, 223, -5, 5), 4);
+    r.config_st(os);
+    r.config_ex(stride);
+    r.cmd(16, och << 48 | inch << 32 | in_dim << 16 | batches, pad << 48 | stride << 32 | od << 16 | od);
+    r.cmd(17, kernel << 48 | 1ull << 32 | 1ull << 16, batches << 48 | od << 32 | od << 16 | och);
+    r.cmd(18, kernel << 48 | kernel << 32 | inch << 16 | pad, trailing << 48 | pad << 32 | trailing << 16);
+    r.cmd(19, od << 48 | 1, is << 48 | ws << 32 | os << 16 | od);
+    r.cmd(20, 0x20000, 0x40000);
+    r.cmd(21, 0x30000, 0x10000);
+    r.cmd(15, 0, 1);
+    const uint64_t id = r.next_id - 1;
+    r.run_clean();
+    const std::string s = slice(t.finish(), id);
+    const auto &e = retired(t.rec, id);
+    CHECK(e.conv && !e.has_loop);
+    CHECK(e.macs > 0 && e.macs == r.device.macs_total());
+    CHECK(e.spad_reads > 0 && e.spad_writes > 0 && e.acc_writes > 0 && e.acc_reads > 0);
+    CHECK(has(s, "\"macs\":" + std::to_string(e.macs) + ",") && has(s, "\"conv\":1"));
+    CHECK(!has(s, "\"i\":"));
+    std::size_t children = 0;
+    for (const auto &c : t.rec.commands)
+        children += c.stage == Stage::Retired && c.parent_id == id;
+    CHECK(children > 0);
+    check_conserved(t.rec, r.device);
+}
+
+/* Residual addition through LOOP_WS: "resadd":1, rows counted, no MACs. */
+static void case_resadd_loop()
+{
+    constexpr unsigned rows = 19, cols = 67;
+    Rig r;
+    Traced t(r);
+    store(r.host, 0x1000, cols, random_matrix(rows, cols, 224, -127, 127), 1);
+    store(r.host, 0x2000, cols, random_matrix(rows, cols, 225, -127, 127), 1);
+    r.config_st(cols, 0, 0x3f000000u);
+    r.config_ex();
+    r.cmd(0, 0x40000000ull << 32 | 16u << 16 | 1u << 8 | 5, cols);
+    r.cmd(0, 0xbf800000ull << 32 | 16u << 16 | 1u << 8 | 13, cols);
+    r.cmd(9, 13u << 16 | 13, 5u << 16 | 2);
+    r.cmd(10, 0x1000, 0x2000);
+    r.cmd(11, 0, 0x3000);
+    r.cmd(12, cols, cols);
+    r.cmd(13, 0, cols);
+    r.cmd(8, 0, 4);
+    const uint64_t id = r.next_id - 1;
+    r.run_clean();
+    const std::string s = slice(t.finish(), id);
+    const auto &e = retired(t.rec, id);
+    CHECK(e.has_loop && e.resadd && e.macs == 0 && !e.df);
+    CHECK(e.acc_writes > 0 && e.acc_reads > 0);
+    CHECK(has(s, "\"resadd\":1") && has(s, "\"macs\":0,"));
+    check_conserved(t.rec, r.device);
+}
+
+/* OS COMPUTE: rows(A) x cols(A) x cols(B) of its own operands. The padded
+ * chain's real 2x3 by 3x3 products are 18 MACs each (not the 4-column
+ * output tag's 24); the bias-only COMPUTE with a GARBAGE B does none. */
+static void case_os_compute()
+{
+    for (bool serial : {false, true})
+        for (int mode = 0; mode < 3; ++mode)
+            for (bool to_acc : {false, true}) {
+                const bool ta = mode != 0, tb = mode == 2;
+                const Matrix a = {{3, -5, 2}, {-9, 1, 4}};
+                const Matrix b = {{1, 76, -87}, {0, -51, 43}, {-2, 25, -62}};
+                const Matrix d = {{2, 1, -5, 5}, {4, -3, 1, -3}, {-7, 3, -1, 9}};
+                const Matrix ap = ta ? transpose(a) : a, bp = tb ? transpose(b) : b;
+                Rig r(16, gemmini_d16(), serial);
+                Recorder rec;
+                r.device.set_trace(&rec);
+                r.config_ld(0, 16);
+                for (const auto &[row, m] : std::map<int, Matrix>{{0, ap}, {16, bp}, {32, d}}) {
+                    store(r.host, 0x1000 + row * 16, 16, m, 1);
+                    r.mvin(0x1000 + row * 16, spad(row), m[0].size(), m.size());
+                }
+                r.cmd(0, FP32_ONE << 32 | 1u << 16 | unsigned(tb) << 9 | unsigned(ta) << 8 | 1u << 3,
+                      1ull << 48 | 1);
+                r.cmd(0, 1u << 16 | 1u << 7, 1ull << 48);
+                std::vector<std::pair<uint64_t, uint64_t>> want;   /* COMPUTE id, MACs */
+                r.preload(spad(32), 4, 3, GARBAGE, 4, 3);
+                r.compute(true, spad(0), 3, 2, spad(16), 3, 3);
+                want.push_back({r.next_id - 1, 18});
+                r.preload(GARBAGE, 0, 0, to_acc ? acc(64) : spad(64), 4, 3);
+                r.compute(false, spad(0), 3, 2, spad(16), 3, 3);
+                want.push_back({r.next_id - 1, 18});
+                if (to_acc) {
+                    r.preload(spad(32), 4, 3, acc(64, true), 4, 3);
+                    r.compute(true, spad(0), 3, 2, GARBAGE, 3, 3);
+                    want.push_back({r.next_id - 1, 0});
+                }
+                r.run_clean();
+                for (const auto &[id, macs] : want)
+                    CHECK(retired(rec, id).macs == macs);
+                CHECK(r.device.macs_total() == 36);
+                check_conserved(rec, r.device);
+            }
+}
+
+/* WS COMPUTE: N is the PRELOADed weight tile's width (2), not the wider
+ * output tag's (4). */
+static void case_ws_compute_macs()
+{
+    for (bool serial : {false, true}) {
+        Rig r(16, gemmini_d16(), serial);
+        Recorder rec;
+        r.device.set_trace(&rec);
+        store(r.host, 0x1000, 16, random_matrix(5, 3, 231, -9, 9), 1);
+        store(r.host, 0x2000, 16, random_matrix(3, 2, 232, -9, 9), 1);
+        r.config_ex();
+        r.config_ld(0, 16);
+        r.mvin(0x1000, spad(0), 3, 5);
+        r.mvin(0x2000, spad(16), 2, 3);
+        r.preload(spad(16), 2, 3, acc(0), 4, 5);
+        const uint64_t pre = r.next_id - 1;
+        r.compute(true, spad(0), 3, 5);
+        const uint64_t comp = r.next_id - 1;
+        r.run_clean();
+        CHECK(retired(rec, comp).macs == 5 * 3 * 2);
+        CHECK(retired(rec, pre).macs == 0);
+        CHECK(r.device.macs_total() == 30);
+        check_conserved(rec, r.device);
+    }
+}
+
+/* The same padded LOOP_WS through the timed and the functional path. */
+static void case_functional_vs_timed()
+{
+    CommandEvent loops[2];
+    for (bool functional : {false, true}) {
+        auto tm = timing(16);
+        tm.functional = functional;
+        Rig r(gemmini_d16(), tm, 1 << 20, 100);
+        Recorder rec;
+        r.device.set_trace(&rec);
+        const uint64_t id = padded_loop(r);
+        r.run_clean();
+        const auto &e = retired(rec, id);
+        const auto &a = r.device.local_memory().accesses();
+        CHECK(e.macs == r.device.macs_total() && e.macs == PAD_M * PAD_N * PAD_K);
+        CHECK(e.spad_reads == a.spad_reads && e.spad_writes == a.spad_writes);
+        CHECK(e.acc_reads == a.acc_reads && e.acc_writes == a.acc_writes);
+        check_conserved(rec, r.device);
+        loops[functional] = e;
+    }
+    CHECK(loops[0].macs == loops[1].macs && loops[0].spad_reads == loops[1].spad_reads &&
+          loops[0].spad_writes == loops[1].spad_writes && loops[0].acc_reads == loops[1].acc_reads &&
+          loops[0].acc_writes == loops[1].acc_writes);
+    CHECK(loops[0].df && loops[1].df && std::string(loops[0].df) == loops[1].df);
+}
+
+/* Writer level: a LOOP_WS still queued in the frontend at a cut. */
+static void case_queued_at_cut()
+{
+    std::ostringstream json;
+    ChromeTraceWriter w(json, 1000.0);
+    UnfinishedCommand q;
+    q.command_id = 77;
+    q.hart_id    = 1;
+    q.name       = "LOOP_WS";
+    q.accepted   = 3000;
+    q.posted     = 3000;
+    q.reason     = "queued";
+    q.queued     = true;
+    w.mark_unfinished(5000, nullptr, {q});
+    w.finish();
+    const auto events = unfinished(json.str(), 77);
+    CHECK(events.size() == 1);
+    CHECK(count(json.str(), "diollama_unfinished") == 1);
+    CHECK(has(events[0], "\"queued\":true") && has(events[0], "\"ts\":3.000000"));
+    CHECK(has(events[0], "\"posted\":3.000000") && has(events[0], "\"name\":\"LOOP_WS\""));
+}
+
+/* An ACC tile, a MVOUT of @rows of it; returns the MVOUT id. */
+static uint64_t acc_store(Rig &r, uint16_t rows)
+{
+    store(r.host, 0x1000, 64, random_matrix(16, 16, 241, -99, 99), 4);
+    r.config_ld(0, 64);
+    r.config_st(16);
+    r.mvin(0x1000, acc(0), 16, 16);
+    r.mvout(0x3000, acc(0), 16, rows);
+    return r.next_id - 1;
+}
+
+/* A one-row MVOUT retires while its row is still in the store pipeline
+ * (ACC read and scale): a cut then reports it with reason store_buffered. */
+static void case_store_buffered_at_cut()
+{
+    Tick retire = 0;
+    {
+        Rig r;
+        Recorder rec;
+        r.device.set_trace(&rec);
+        const uint64_t id = acc_store(r, 1);
+        r.run_clean();
+        retire = event_tick(rec, id, Stage::Retired);
+    }
+    Rig r;
+    Traced t(r);
+    const uint64_t id = acc_store(r, 1);
+    r.host.run(retire);
+    retired(t.rec, id);
+    for (const auto &m : t.rec.memory_events)
+        CHECK(!(m.command_id == id && m.op == MemoryOp::Write));
+    t.writer.mark_unfinished(retire, nullptr, r.device.unfinished_stores());
+    const auto events = unfinished(t.finish(), id);
+    CHECK(events.size() == 1);
+    CHECK(has(events[0], "\"reason\":\"store_buffered\"") && has(events[0], "\"name\":\"MVOUT\""));
+}
+
+/* A LOOP_WS accepted before an ROI-end cut and retired after it: the
+ * unfinished event, tagged roi_end, precedes its slice. */
+static void case_pending_at_roi_end()
+{
+    Tick accept = 0, retire = 0;
+    {
+        Rig r;
+        Recorder rec;
+        r.device.set_trace(&rec);
+        const uint64_t id = padded_loop(r);
+        r.run_clean();
+        accept = event_tick(rec, id, Stage::Accepted);
+        retire = event_tick(rec, id, Stage::Retired);
+    }
+    CHECK(accept < retire);
+    Rig r;
+    Traced t(r);
+    const uint64_t id = padded_loop(r);
+    const Tick cut = (accept + retire) / 2;
+    r.host.run(cut);
+    t.writer.mark_unfinished(cut, "roi_end", r.device.unfinished_stores());
+    r.run_clean();
+    const std::string json = t.finish();
+    const auto events = unfinished(json, id);
+    CHECK(events.size() == 1 && has(events[0], "\"at\":\"roi_end\""));
+    const std::string s = slice(json, id);
+    CHECK(!s.empty() && json.find(events[0]) < json.find(s));
+}
+
+/* A retired MVOUT whose writes are not acknowledged yet. */
+static void case_dma_outstanding_at_cut()
+{
+    constexpr Tick LATENCY = 1000000;
+    Tick cut = 0, first_ack = 0;
+    {
+        Rig r(16, gemmini_d16(), false, 1 << 20, LATENCY);
+        Recorder rec;
+        r.device.set_trace(&rec);
+        const uint64_t id = acc_store(r, 16);
+        r.run_clean();
+        cut = event_tick(rec, id, Stage::Retired);
+        first_ack = ~Tick{0};
+        for (const auto &m : rec.memory_events)
+            if (m.command_id == id && m.op == MemoryOp::Write)
+                (m.done ? first_ack = std::min(first_ack, m.tick) : cut = std::max(cut, m.tick));
+    }
+    CHECK(cut < first_ack);
+    Rig r(16, gemmini_d16(), false, 1 << 20, LATENCY);
+    Traced t(r);
+    const uint64_t id = acc_store(r, 16);
+    r.host.run(cut);
+    retired(t.rec, id);
+    t.writer.mark_unfinished(cut, nullptr, r.device.unfinished_stores());
+    const auto events = unfinished(t.finish(), id);
+    CHECK(events.size() == 1 && has(events[0], "\"reason\":\"dma_outstanding\""));
+}
+
+/* A LOOP_WS cut after a child COMPUTE ran but before the loop retired:
+ * one unfinished event at its accept time and no LOOP_WS slice. */
+static void case_unfinished_at_cut()
+{
+    Tick cut = 0, accept = 0;
+    {
+        Rig r;
+        Recorder rec;
+        r.device.set_trace(&rec);
+        const uint64_t id = padded_loop(r);
+        r.run_clean();
+        for (const auto &e : rec.commands)
+            if (e.parent_id == id && e.stage == Stage::Retired && !cut &&
+                std::string(e.name).rfind("COMPUTE", 0) == 0)
+                cut = e.tick;
+        accept = event_tick(rec, id, Stage::Accepted);
+        CHECK(cut > 0 && cut < event_tick(rec, id, Stage::Retired));
+    }
+    Rig r;
+    Traced t(r);
+    const uint64_t id = padded_loop(r);
+    r.host.run(cut);
+    t.writer.mark_unfinished(cut, nullptr, r.device.unfinished_stores());
+    const std::string json = t.finish();
+    const auto events = unfinished(json, id);
+    char ts[64];
+    std::snprintf(ts, sizeof ts, "\"ts\":%.6f,", double(accept) / 1000.0);
+    CHECK(events.size() == 1 && has(events[0], ts) && has(events[0], "\"reason\":\"pending\""));
+    CHECK(slice(json, id).empty());
+}
+
+/* Two consecutive WS PRELOADs with transposed A: the second's rs1 is the
+ * A operand of a product with the held weights, counted on that PRELOAD. */
+static void case_preload_product_macs()
+{
+    for (bool serial : {false, true}) {
+        Rig r(16, gemmini_d16(), serial);
+        Recorder rec;
+        r.device.set_trace(&rec);
+        store(r.host, 0x1000, 16, random_matrix(4, 3, 251, -9, 9), 1);   /* W: 4 x 3 */
+        store(r.host, 0x2000, 16, random_matrix(4, 4, 252, -9, 9), 1);   /* A: 4 x 4 */
+        store(r.host, 0x3000, 16, random_matrix(5, 4, 253, -9, 9), 1);   /* X: 5 x 4 */
+        r.config_ld(0, 16);
+        r.mvin(0x1000, spad(0), 3, 4);
+        r.mvin(0x2000, spad(16), 4, 4);
+        r.mvin(0x3000, spad(32), 4, 5);
+        r.config_ex(1, 1, true);
+        r.preload(spad(0), 3, 4, acc(0), 3, 4);
+        r.compute(true, spad(16), 4, 4);
+        r.preload(GARBAGE, 0, 0, acc(16), 3, 5);
+        r.preload(spad(32), 4, 5, acc(32), 3, 5);
+        const uint64_t second = r.next_id - 1;
+        r.compute(true, spad(16), 4, 4);
+        r.run_clean();
+        const uint64_t rows = 5, k = 4, n = 3;             /* X (5 x 4) by W (4 x 3) */
+        CHECK(retired(rec, second).macs == rows * k * n);
+        CHECK(retired(rec, second).macs != 0);
+        check_conserved(rec, r.device);
+    }
+}
+
+/* A PRELOAD retires only with its COMPUTE, after its unit was freed: its
+ * SPAD reads count once, in its RS entry (standalone) or its loop. */
+static void case_late_preload_rows()
+{
+    {
+        Rig r;
+        Recorder rec;
+        r.device.set_trace(&rec);
+        store(r.host, 0x1000, 16, random_matrix(16, 16, 261, -5, 5), 1);
+        r.config_ex();
+        r.config_ld(0, 16);
+        r.mvin(0x1000, spad(0), 16, 16);
+        r.mvin(0x1000, spad(16), 16, 12);
+        r.preload(spad(16), 16, 12, acc(0), 16, 16);
+        const uint64_t pre = r.next_id - 1;
+        r.compute(true, spad(0), 12, 16);
+        const uint64_t comp = r.next_id - 1;
+        r.run_clean();
+        CHECK(event_tick(rec, pre, Stage::Retired) >= event_tick(rec, comp, Stage::Retired));
+        CHECK(retired(rec, pre).spad_reads == 12);
+        CHECK(retired(rec, comp).spad_reads == 16);
+        check_conserved(rec, r.device);
+    }
+    Rig r;
+    Recorder rec;
+    r.device.set_trace(&rec);
+    store(r.host, 0x10000, 64, random_matrix(16, 16, 262, -5, 5), 1);
+    store(r.host, 0x20000, 32, random_matrix(16, 16, 263, -5, 5), 1);
+    r.config_ex();
+    r.config_st(32);
+    r.config_ld(0, 64, 16);
+    r.config_ld(1, 32, 16);
+    const uint64_t id = loop_ws(r, LoopWs{});
+    r.run_clean();
+    Tick pre = 0, comp = 0;
+    for (const auto &e : rec.commands)
+        if (e.parent_id == id && e.stage == Stage::Retired && e.unit == Unit::Execute)
+            (std::string(e.name) == "PRELOAD" ? pre : comp) = e.tick;
+    CHECK(pre > 0 && pre >= comp);
+    CHECK(retired(rec, id).spad_reads == 16 + 16);   /* B by PRELOAD, A by COMPUTE */
+    check_conserved(rec, r.device);
+}
+
+/* Dual dataflow: CONFIG_EX to WS has run, CONFIG_EX to OS is still
+ * queued when a LOOP_WS expands. Its COMPUTEs wait for that CONFIG and
+ * execute under OS, so the slice says os, not the WS of expansion time. */
+static void case_loop_df_pending_config()
+{
+    auto cfg = gemmini_d16();
+    cfg.dataflow = Dataflow::Both;
+    Rig r(16, cfg);
+    Traced t(r);
+    store(r.host, 0x10000, 64, random_matrix(16, 16, 271, -5, 5), 1);
+    store(r.host, 0x20000, 32, random_matrix(16, 16, 272, -5, 5), 1);
+    r.config_ex();                                            /* WS */
+    r.config_st(32);
+    r.config_ld(0, 64, 16);
+    r.config_ld(1, 32, 16);
+    r.run_clean();
+    r.cmd(0, FP32_ONE << 32 | 1u << 16, 1ull << 48);         /* OS, queued */
+    const uint64_t config = r.next_id - 1;
+    const uint64_t id = loop_ws(r, LoopWs{});
+    r.host.run();
+    const std::string s = slice(t.finish(), id);
+    CHECK(event_tick(t.rec, id, Stage::Accepted) < event_tick(t.rec, config, Stage::Retired));
+    CHECK(retired(t.rec, id).df && std::string(retired(t.rec, id).df) == "os");
+    CHECK(has(s, "\"df\":\"os\""));
+}
+
+static void run_case(const char *name, void (*body)())
+{
+    current_case = name;
+    body();
+    current_case = nullptr;
+    std::cout << "CASE " << name << " PASS\n";
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1)
+        trace_path = argv[1];
     functional_matches_drained_timed_commands();
     functional_preserves_loop_ws_dma_alias_order();
     loop_ws_resadd_matches_oracle();
@@ -2251,6 +2931,25 @@ int main()
     mesh_vs_spad_write_port();
     compute_adds_partial_bias();
     trace_lifecycle_and_dma();
+    run_case("loopws_macs", case_loopws_macs);
+    run_case("mvin_rows", case_mvin_rows);
+    run_case("acc_accumulate", case_acc_accumulate);
+    run_case("mvout_rows", case_mvout_rows);
+    run_case("totals_conserved", case_totals_conserved);
+    run_case("loop_bounds_stable", case_loop_bounds_stable);
+    run_case("conv_loop_totals", case_conv_loop_totals);
+    run_case("resadd_loop", case_resadd_loop);
+    run_case("os_compute", case_os_compute);
+    run_case("ws_compute_macs", case_ws_compute_macs);
+    run_case("functional_vs_timed", case_functional_vs_timed);
+    run_case("queued_at_cut", case_queued_at_cut);
+    run_case("store_buffered_at_cut", case_store_buffered_at_cut);
+    run_case("pending_at_roi_end", case_pending_at_roi_end);
+    run_case("dma_outstanding_at_cut", case_dma_outstanding_at_cut);
+    run_case("unfinished_at_cut", case_unfinished_at_cut);
+    run_case("preload_product_macs", case_preload_product_macs);
+    run_case("late_preload_rows", case_late_preload_rows);
+    run_case("loop_df_pending_config", case_loop_df_pending_config);
     std::cout << "NPU_GEMMINI_PASS\n";
     return 0;
 }

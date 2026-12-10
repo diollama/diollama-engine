@@ -14,6 +14,9 @@ namespace diollama::npu {
         uint64_t rs1 = 0;
         uint64_t rs2 = 0;
 
+        // Tick the host frontend accepted the post (0: unknown). Trace only.
+        uint64_t post_tick = 0;
+
         uint8_t opcode() const noexcept {
             return instruction & 0x7f;
         }

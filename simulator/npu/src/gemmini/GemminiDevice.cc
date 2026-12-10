@@ -401,6 +401,7 @@ bool GemminiDevice::enqueue(const Queued &q)
     const unsigned ingress = !q.parent ? 4 :
         loops_.at(q.parent).q.funct == Funct::LoopConvWs ? 2 : 1;
     e.earliest = edge_after_cycles(ingress + 2);
+    e.q.accepted = now();
     rs_.push_back(e);
     trace_command(q, Stage::Accepted);
     return true;
@@ -530,17 +531,19 @@ void GemminiDevice::run_functional(std::optional<Queued> first)
         first.reset();
         active_ = &functional_unit_.emplace();
         active_->q = q;
+        active_->q.accepted = now();
         functional_active_ = true;
         allocate_config(q);
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
+        const Work before = work_now();
         if (start_dma(q) && !cur().to_submit.empty()) {
+            functional_work_ = work_now() - before;
             submit_functional_dma();
             return;
         }
         apply_command(q);
-        trace_command(q, Stage::Retired, cur().faulted);
-        retire_loop_child(q.parent);
+        retire_functional(q, work_now() - before);
     }
     functional_active_ = false;
     active_ = nullptr;
@@ -579,10 +582,22 @@ void GemminiDevice::functional_memory_responded()
         submit_functional_dma();
     if (!x.in_flight.empty())
         return;
+    const Work before = work_now();
     apply_command(front());
-    trace_command(front(), Stage::Retired, x.faulted);
-    retire_loop_child(front().parent);
+    Work work = functional_work_;
+    work += work_now() - before;
+    functional_work_ = {};
+    retire_functional(front(), work);
     run_functional();
+}
+
+/* Functional path: no RS entry; the work goes straight to the Retired
+ * event, or into the loop of a generated command. */
+void GemminiDevice::retire_functional(const Queued &q, const Work &work)
+{
+    credit(q, nullptr, work);
+    trace_command(q, Stage::Retired, cur().faulted, q.parent ? Work{} : work);
+    retire_loop_child(q.parent);
 }
 
 /* Move generated LOOP_WS commands into the RS, in order, while it has room. */
@@ -689,7 +704,7 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
     if ((f.a_transpose && f.b_transpose) ||
         (f.activation > 1 && f.activation != IGELU)) {
         raise_fault(loop_id, "LOOP_WS dual transpose/normalization unsupported");
-        trace_command(q, Stage::Retired, true);
+        trace_loop({q, 0, loop_}, true);
         return;
     }
 
@@ -699,7 +714,7 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
     if (!I || !J || (!f.is_resadd && (!K || pad_k >= dim)) || pad_i >= dim || pad_j >= dim ||
         (f.is_resadd && I * J * dim > mem_.acc_rows() / 2)) {
         raise_fault(loop_id, "LOOP_WS invalid bounds");
-        trace_command(q, Stage::Retired, true);
+        trace_loop({q, 0, loop_}, true);
         return;
     }
     if (f.activation == IGELU)
@@ -715,7 +730,7 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
          (a_start + half == b_end && (I + J) * K * dim > half) ||
          I * J * dim > mem_.acc_rows() / 2)) {
         raise_fault(loop_id, "LOOP_WS tile exceeds local memory");
-        trace_command(q, Stage::Retired, true);
+        trace_loop({q, 0, loop_}, true);
         return;
     }
     const uint64_t b_start = b_end - K * J * dim;
@@ -872,9 +887,9 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
 
     const uint64_t count = generated_.size() - before;
     if (count == 0)
-        trace_command(q, Stage::Retired);
+        trace_loop({q, 0, loop_});
     else
-        loops_[loop_id] = {q, count};
+        loops_[loop_id] = {q, count, loop_};
 }
 
 /* Earliest event of any slot: Start, Finish, or a DMA request held by the beat pace. */
@@ -1282,7 +1297,7 @@ void GemminiDevice::complete(uint64_t seq)
                                  [&](const Entry &e) { return e.seq == seq; });
     if (it == rs_.end())
         throw std::logic_error("GemminiDevice: unknown RS entry");
-    trace_command(it->q, Stage::Retired, it->faulted);
+    trace_command(it->q, Stage::Retired, it->faulted, it->work);
     const uint64_t parent = it->q.parent;
     rs_.erase(it);
     unstall();
@@ -1294,10 +1309,51 @@ void GemminiDevice::retire_loop_child(uint64_t parent)
     if (parent) {
         const auto loop = loops_.find(parent);
         if (--loop->second.left == 0) {
-            trace_command(loop->second.q, Stage::Retired);
+            trace_loop(loop->second);
             loops_.erase(loop);
         }
     }
+}
+
+/* Device totals now: work done between two calls is their difference. */
+GemminiDevice::Work GemminiDevice::work_now() const noexcept
+{
+    const auto &a = mem_.accesses();
+    return {macs_, a.spad_reads, a.spad_writes, a.acc_reads, a.acc_writes};
+}
+
+/* Credit an effect's work exactly once: a generated command's into its
+ * loop, a standalone command's into its RS entry (timed) if it has one. */
+void GemminiDevice::credit(const Queued &q, Entry *entry, const Work &work)
+{
+    if (q.parent)
+        loops_.at(q.parent).work += work;
+    else if (entry)
+        entry->work += work;
+}
+
+std::vector<UnfinishedCommand> GemminiDevice::unfinished_stores() const
+{
+    std::vector<UnfinishedCommand> out;
+    auto add = [&](const Queued &q, const char *reason) {
+        for (const auto &u : out)
+            if (u.command_id == q.command.command_id)
+                return;
+        out.push_back({q.command.command_id, q.parent, q.command.hart_id,
+                       trace_id(q.funct).name, q.accepted, q.command.post_tick, reason, false});
+    };
+    for (const auto *rows : {&store_norm_, &store_scale_, &store_pipe_})
+        for (const StoreRow &row : *rows)
+            if (!row.packets.empty())
+                add(row.q, "store_buffered");
+    if (writer_row_ && !writer_row_->packets.empty())
+        add(writer_row_->q, "store_buffered");
+    for (const auto &[id, ack] : write_acks_)
+        add(ack.q, "dma_outstanding");
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) {
+        return a.accepted != b.accepted ? a.accepted < b.accepted : a.command_id < b.command_id;
+    });
+    return out;
 }
 
 /* ---- command lifecycle ----------------------------------------------------- */
@@ -1347,8 +1403,11 @@ void GemminiDevice::start_unit(Unit &unit)
     unit.cur = Current{};
     const Queued &q = unit.q;
     trace_command(q, Stage::Issued);
-    if (start_dma(q))
+    const Work before = work_now();
+    if (start_dma(q)) {
+        credit(q, find(unit.seq), work_now() - before);   /* MVOUT reads its rows now */
         return;
+    }
 
     switch (q.funct) {
     case Funct::Config:
@@ -1502,11 +1561,52 @@ void GemminiDevice::mesh_edge()
     }
 }
 
-void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted) const
+void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted,
+                                  const Work &work) const
 {
     const TraceId id = trace_id(q.funct);
-    trace(CommandEvent{0, q.command.command_id, q.command.hart_id, id.name,
-                       id.unit, stage, faulted, q.parent});
+    CommandEvent e{0, q.command.command_id, q.command.hart_id, id.name,
+                   id.unit, stage, faulted, q.parent, q.command.post_tick};
+    e.macs        = work.macs;
+    e.spad_reads  = work.spad_reads;
+    e.spad_writes = work.spad_writes;
+    e.acc_reads   = work.acc_reads;
+    e.acc_writes  = work.acc_writes;
+    trace(e);
+}
+
+/* Retired loop command: its children's totals and, for LOOP_WS, the
+ * geometry it was expanded with. */
+void GemminiDevice::trace_loop(const RunningLoop &loop, bool faulted) const
+{
+    const TraceId id = trace_id(loop.q.funct);
+    CommandEvent e{0, loop.q.command.command_id, loop.q.command.hart_id, id.name,
+                   id.unit, Stage::Retired, faulted, loop.q.parent,
+                   loop.q.command.post_tick};
+    e.macs        = loop.work.macs;
+    e.spad_reads  = loop.work.spad_reads;
+    e.spad_writes = loop.work.spad_writes;
+    e.acc_reads   = loop.work.acc_reads;
+    e.acc_writes  = loop.work.acc_writes;
+    e.conv        = loop.q.funct == Funct::LoopConvWs;
+    if (loop.q.funct == Funct::LoopWs) {
+        const auto f = isa::decode_loop_ws(loop.q.command.rs1, loop.q.command.rs2);
+        const auto &b = loop.cfg.bounds;
+        e.has_loop = true;
+        e.i = b.i;
+        e.j = b.j;
+        e.k = b.k;
+        e.pad_i = b.pad_i;
+        e.pad_j = b.pad_j;
+        e.pad_k = b.pad_k;
+        e.c_base   = loop.cfg.c;
+        e.c_stride = loop.cfg.c_stride;
+        e.full_c   = f.full_c;
+        e.resadd   = f.is_resadd;
+        e.df = loop.dataflows == 1 ? "ws" : loop.dataflows == 2 ? "os" :
+               loop.dataflows == 3 ? "mixed" : nullptr;
+    }
+    trace(e);
 }
 
 /*
@@ -1528,6 +1628,9 @@ void GemminiDevice::apply_command(const Queued &q)
     case Funct::Mvout:             break;   /* effect already applied */
     default:                       fault("command not modeled yet"); break;
     }
+    /* The dataflow in effect at execution, not at allocation. */
+    if (q.parent && (q.funct == Funct::ComputePreloaded || q.funct == Funct::ComputeAccumulate))
+        loops_.at(q.parent).dataflows |= exec_.weight_stationary ? 1 : 2;
 }
 
 void GemminiDevice::finish_unit(Unit &unit)
@@ -1535,9 +1638,11 @@ void GemminiDevice::finish_unit(Unit &unit)
     active_ = &unit;
     const Queued   q   = unit.q;
     const uint64_t seq = unit.seq;
+    const Work before = work_now();
     apply_command(q);
     const bool faulted = cur().faulted;
     find(seq)->faulted = faulted;
+    credit(q, find(seq), work_now() - before);   /* the RS entry outlives this unit */
     const Queue queue = unit.queue;
     unit       = Unit{};
     unit.queue = queue;
@@ -2014,7 +2119,7 @@ void GemminiDevice::apply_mvin()
                 for (uint32_t p = cur().pixel_repeats; p-- > 0;) {
                     if (p > row - floor)
                         continue;
-                    mem_.read_spad(row - p, packed.data());
+                    mem_.read_spad(row - p, packed.data(), false);   /* staging, not a port read */
                     std::copy_n(src, count, packed.data() + p * count);
                     mem_.write_spad(row - p, packed.data(), dim);
                 }
@@ -2319,6 +2424,9 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
             Tile a;
             if (!read_tile(d, true, exec_.a_stride, a))
                 return;
+            /* rows(A) x cols(A) x cols(B): A is rs1 read transposed. */
+            if (!d.address.garbage && !held_.empty())
+                macs_ += uint64_t(d.rows) * d.cols * held_cols_;
             write_tile(*preload_, mesh_product(a, held_, Tile(next.size(), 0)), config_.dim, 0);
         } else {
             write_tile(*preload_, Tile(next.size(), 0), config_.dim, 0);
@@ -2326,8 +2434,10 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
     }
     if (!ws) {
         if (!fused_preload_) {
-            if (flush_flip_)
+            if (flush_flip_) {
                 held_.swap(incoming_);
+                std::swap(held_cols_, incoming_cols_);
+            }
             if (os_delayed_)
                 write_tile(*os_delayed_, incoming_, config_.dim, flush_flip_ ? exec_.shift : 0);
             os_delayed_ = preload_;
@@ -2336,6 +2446,7 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
         flush_flip_ = !c.address.garbage;
     }
     incoming_ = std::move(next);
+    incoming_cols_ = d.address.garbage ? 0 : d.cols;   /* logical B columns */
     preload_ = c;
 }
 
@@ -2403,11 +2514,24 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
         std::fill(av.begin(), av.end(), 0);
     else if (a.address.garbage && a.rows && a.cols)
         av.clear();  /* dataA has no accumulate_zeros mux (EX:832-838) */
-    if (!tag && !ws && exec_.b_transpose)
+    const bool zero_b = !tag && !ws && exec_.b_transpose;
+    if (zero_b)
         std::fill(bv.begin(), bv.end(), 0);
+    /* Useful MACs: rows(A) x K x N, K = cols(A), N = the B operand's
+     * columns (WS: the weight tile its PRELOAD loaded; OS: rs2). None
+     * when an input is garbage or zero-filled; padding never counts. */
+    const bool zero_a = !tag && (ws ? exec_.a_transpose : !exec_.a_transpose);
 
-    if (flip)
+    if (flip) {
         held_.swap(incoming_);
+        std::swap(held_cols_, incoming_cols_);
+    }
+    if (!a.address.garbage && !zero_a) {
+        if (!ws && !b.address.garbage && !zero_b)
+            macs_ += uint64_t(a.rows) * a.cols * b.cols;
+        else if (ws && tag && !held_.empty())
+            macs_ += uint64_t(a.rows) * a.cols * held_cols_;
+    }
     if (os_delayed_) {
         write_tile(*os_delayed_, incoming_, config_.dim, flip ? exec_.shift : 0);
         os_delayed_.reset();
@@ -2415,6 +2539,7 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
     /* No D read in a standalone multiply. A following preload replaces
      * this bank; don't expose stale weights on an unpaired flip. */
     incoming_.clear();
+    incoming_cols_ = 0;
     const uint32_t dim = config_.dim;
     const Entry *next = tag ? overlapping_preload(*tag) : nullptr;
     if (ws) {
@@ -2430,6 +2555,7 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
             write_tile(*tag, mesh_product(av, held_, bv), rows, 0);
     } else {
         held_ = mesh_product(av, bv, held_);
+        held_cols_ = 0;                    /* an OS sum, not a weight tile */
         /* Garbage tag: no flush; keep the unshifted result for STAY.
          * A real tag drains with a propagate flip before its RS retires. */
         if (next) {
@@ -2437,6 +2563,7 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
             os_delayed_ = tag;
         } else if (tag && !tag->address.garbage) {
             held_.swap(incoming_);
+            held_cols_ = 0;
             write_tile(*tag, incoming_, dim, exec_.shift);
             incoming_.clear();
         }

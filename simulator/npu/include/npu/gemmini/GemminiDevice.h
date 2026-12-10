@@ -117,6 +117,15 @@ public:
     uint64_t ignored_activation_commands() const noexcept { return ignored_activation_commands_; }
     uint64_t ignored_dataflow_requests() const noexcept { return ignored_dataflow_requests_; }
 
+    /* Useful MACs of every product computed so far (COMPUTE and the
+     * consecutive-WS-PRELOAD product). Observation only. */
+    uint64_t macs_total() const noexcept { return macs_; }
+
+    /* Retired stores whose data has not all reached memory: rows still
+     * buffered before submission (store_buffered) or write requests not
+     * yet acknowledged (dma_outstanding). One entry per command. */
+    std::vector<UnfinishedCommand> unfinished_stores() const;
+
 private:
     /* ---- Device hooks ------------------------------------------------- */
     Accept              accept(const RawCommand &command) override;
@@ -211,6 +220,30 @@ private:
         RawCommand command;
         isa::Funct funct;
         uint64_t   parent = 0;             /* LOOP_WS that generated it    */
+        Tick       accepted = 0;           /* trace only                   */
+    };
+
+    /* Work a command's effect did (trace only, never read by the model).
+     * No member initializers, so it can be a default argument here;
+     * always value-initialize it ({}). */
+    struct Work
+    {
+        uint64_t macs, spad_reads, spad_writes, acc_reads, acc_writes;
+
+        Work &operator+=(const Work &o) noexcept
+        {
+            macs += o.macs;
+            spad_reads += o.spad_reads;
+            spad_writes += o.spad_writes;
+            acc_reads += o.acc_reads;
+            acc_writes += o.acc_writes;
+            return *this;
+        }
+        Work operator-(const Work &o) const noexcept
+        {
+            return {macs - o.macs, spad_reads - o.spad_reads, spad_writes - o.spad_writes,
+                    acc_reads - o.acc_reads, acc_writes - o.acc_writes};
+        }
     };
 
     /* LOOP_WS_CONFIG_* registers (RTL LoopMatmul loop_being_configured). */
@@ -224,8 +257,11 @@ private:
 
     struct RunningLoop
     {
-        Queued   q;
-        uint64_t left = 0;                 /* generated, not completed     */
+        Queued     q;
+        uint64_t   left = 0;               /* generated, not completed     */
+        LoopConfig cfg{};                  /* LOOP_WS registers at expansion */
+        Work       work{};                 /* its children's effects       */
+        uint8_t    dataflows = 0;          /* COMPUTEs ran: 1 WS, 2 OS     */
     };
 
     /* ---- reservation station -------------------------------------------- */
@@ -255,6 +291,7 @@ private:
         bool     issued     = false;
         bool     faulted    = false;
         Tick     earliest   = 0;           /* uncontended controller arrival */
+        Work     work{};                   /* credited at effect time      */
     };
 
     /* One controller: runs one issued command at a time. */
@@ -300,7 +337,12 @@ private:
     void apply_command(const Queued &q);
     void mesh_edge();
     void finish_unit(Unit &unit);
-    void trace_command(const Queued &q, Stage stage, bool faulted = false) const;
+    void trace_command(const Queued &q, Stage stage, bool faulted = false,
+                       const Work &work = {}) const;
+    void trace_loop(const RunningLoop &loop, bool faulted = false) const;
+    Work work_now() const noexcept;
+    void credit(const Queued &q, Entry *entry, const Work &work);
+    void retire_functional(const Queued &q, const Work &work);
     void schedule_finish(uint64_t cycles);
 
     /* The unit whose command is being started, finished or fed by DMA. */
@@ -348,6 +390,10 @@ private:
     bool                     fused_preload_ = false;
     Tile                     held_, incoming_;    /* active / propagating PE banks;
                                                      empty = no defined contents */
+    uint32_t                 held_cols_ = 0, incoming_cols_ = 0; /* WS weight tile
+                                                     columns (0: none), MAC count only */
+    uint64_t                 macs_ = 0;
+    Work                     functional_work_{};  /* functional command in DMA */
     bool                     flush_flip_ = false;
 
     std::deque<Entry>       rs_;               /* accepted, not completed */

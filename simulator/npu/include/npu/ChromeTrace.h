@@ -18,8 +18,12 @@
  *                                                 fence held by the device
  *
  * Slice args carry command_id, hart, the queue wait (Accepted -> Issued)
- * and whether the command faulted. Ticks are converted to microseconds,
- * the unit of the format, with @ticks_per_us.
+ * and whether the command faulted; "posted" when the post tick is known;
+ * nonzero work counts (macs, *_rows) of standalone commands; loop totals
+ * on LOOP_WS (plus its geometry) and LOOP_CONV_WS slices. A leading
+ * diollama_counts metadata event says count args were recorded, so an
+ * absent count means zero. Ticks are converted to microseconds, the unit
+ * of the format, with @ticks_per_us.
  */
 #pragma once
 
@@ -27,6 +31,7 @@
 #include <cstdint>
 #include <ostream>
 #include <unordered_map>
+#include <vector>
 
 #include "npu/Trace.h"
 
@@ -47,6 +52,17 @@ public:
 
     /* A host thread @hart waited on the device from @start to @end. */
     void hart_wait(uint32_t hart, const char *name, Tick start, Tick end);
+
+    /*
+     * The run is cut at @now (simulation does not advance): write one
+     * diollama_unfinished instant event per command accepted but not
+     * retired, and per entry of @others (commands still queued in the
+     * frontend; from the device, retired stores with buffered packets or
+     * outstanding write requests). @at (static string or nullptr) tags
+     * the cut, e.g. "roi_end". A command is reported once.
+     */
+    void mark_unfinished(Tick now, const char *at,
+                         const std::vector<UnfinishedCommand> &others = {});
 
     /* Close the JSON array; later events are dropped. Called by the dtor. */
     void finish();
@@ -75,7 +91,10 @@ private:
     bool          closed_ = false;
     uint64_t      dma_id_ = 0;
 
-    std::unordered_map<uint64_t, Tick> accepted_;   /* command_id -> tick */
+    void unfinished_event(const char *at, const UnfinishedCommand &c);
+
+    /* Accepted, not retired: command_id -> what a cut reports. */
+    std::unordered_map<uint64_t, UnfinishedCommand> live_;
     std::unordered_map<uint64_t, Tick> issued_;
     std::unordered_map<uint32_t, bool> hart_named_;
 
