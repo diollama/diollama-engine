@@ -484,18 +484,24 @@ def dio_exit_tick(work):
     return int(m.group(1)) if m else None
 
 
+def counters_off(work: Path) -> bool:
+    """Read the recorder's effective setting; old shards without it keep the default."""
+    config = work / "config.ini"
+    return config.is_file() and "record_counters=false" in config.read_text().splitlines()
+
+
 def append_exit_closing(work):
     """Close a shard that ended at a dio_exit marker (docs/diollama-sdk.md section 5, close rows): the exit's
     final stats dump settles DRAM energy after the marker's snapshot, so a dio.counter.close_<kind> row (value =
     the marker's tick) and closing rows at that tick (the last detail flag, each rank's settled energy, floored)
     go into the shard's event file right after its rows up to that tick, after the runner's own close group (a full
-    snapshot taken before the dump). Nothing when the shard did not end at a dio_exit, has no DRAM energy in its
-    final stats block, or already carries a settled group of that marker: a close row followed only by the detail
-    flag and the rank energies, the shape written here (never decided by values, which may equal the snapshot's).
+    snapshot taken before the dump). Nothing when the shard did not end at a dio_exit, has counters off, has no
+    DRAM energy in its final stats block, or already carries a settled group of that marker: a close row followed
+    only by the detail flag and the rank energies (never decided by values, which may equal the snapshot's).
     Returns whether it wrote."""
     exit_at = dio_exit_tick(work)
     path = dio_events.event_path(work)
-    if exit_at is None or not path.is_file() or not (work / "stats.txt").is_file():
+    if exit_at is None or not path.is_file() or not (work / "stats.txt").is_file() or counters_off(work):
         return False
     blocks = stats_blocks(work / "stats.txt")
     energy = rank_energy(blocks[-1]) if blocks else {}
@@ -712,6 +718,9 @@ def merge(outdir, ran, starts, ends, seg_records, records):
     write_seg_energy(outdir / SEG_ENERGY, energy)
     if shards and len(shards) == len(ran):
         events = dio_events.merge(shards)
+        if all(counters_off(path.parent) for path, _, _ in shards):
+            # The shared profiler merger adds a seam epoch even to counter-free inputs.
+            events = [row for row in events if row.kind != "counter"]
         dio_events.write(outdir / dio_events.EVENTS, events)
         if seg_records is None:
             # The steps' merged ticks in cycles, as the records give them (markers retire on clock edges).

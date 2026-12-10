@@ -100,6 +100,7 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     bool inRoi = false;
 
     // Snapshotted stats (paths relative to the system) and their row names.
+    const bool recordCounters;
     const std::vector<std::string> counterStats;
     const std::vector<std::string> counterNames;
     // The wired hart's CPU is timed; written as dio.counter.detailed with every snapshot.
