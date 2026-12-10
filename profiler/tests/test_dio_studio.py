@@ -1,6 +1,7 @@
 """Studio event projection tests, independent of Docker and the guest."""
 
 import hashlib
+import itertools
 import json
 import sys
 import unittest
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app" / "studio"))
 import dio_events
 import dio_studio
+import llama_breakdown
 from analyze import HART_TID_BASE
 from service.llamatimeline import read_timeline
 from studio_timeline import write_timeline
@@ -633,21 +635,25 @@ class StructureTest(unittest.TestCase):
                  {"ph": "X", "name": "compute", "tid": 2, "ts": 7, "dur": 4}]
         report, _ = self.build(rows, trace)
         parts = {row["part"]: row["split"] for row in report["structure_parts"]["prefill"]}
-        self.assertEqual(parts["gap"], {"npu_busy_us": 4, "host_ops_us": 0, "between_ops_us": 6})
-        self.assertEqual(parts["serial"], {"npu_busy_us": 0, "host_ops_us": 10, "between_ops_us": 0})
-        self.assertEqual(parts["parallel"], {"npu_busy_us": 0, "host_ops_us": 5, "between_ops_us": 5})
+        self.assertEqual(parts["gap"], {"npu_busy_us": 4, "host_ops_us": 0, "host_npu_ops_us": 0, "other_ops_us": 0,
+                                        "between_ops_us": 6})
+        self.assertEqual(parts["serial"], {"npu_busy_us": 0, "host_ops_us": 10, "host_npu_ops_us": 0,
+                                           "other_ops_us": 10, "between_ops_us": 0})
+        self.assertEqual(parts["parallel"], {"npu_busy_us": 0, "host_ops_us": 5, "host_npu_ops_us": 0,
+                                             "other_ops_us": 5, "between_ops_us": 5})
 
         rows_off = [row for row in rows if not row.name.startswith("op.")]
         split = self.build(rows_off, trace)[0]["structure_parts"]["prefill"][0]["split"]
-        self.assertEqual(split, {"npu_busy_us": 4, "reasons": {"host_ops_us": "no-op-spans",
-                                                              "between_ops_us": "no-op-spans"}})
+        self.assertEqual(split, {"npu_busy_us": 4, "reasons": dict.fromkeys(
+            ("host_ops_us", "host_npu_ops_us", "other_ops_us", "between_ops_us"), "no-op-spans")})
 
     def test_ops_off_layout_keeps_busy_without_host_buckets(self) -> None:
         _, _, report = self.layout(ops=False)
         self.assertEqual(report["table_basis"], "top_level_spans")
         split = report["totals_e2e"]["split"]
         self.assertEqual(split["npu_busy_us"], 2 * (1 + 2) * (1 + 1 + 2))  # 2 stages x layers' 1 + 2 x scales
-        self.assertEqual(split["reasons"], {"host_ops_us": "no-op-spans", "between_ops_us": "no-op-spans"})
+        self.assertEqual(split["reasons"], dict.fromkeys(
+            ("host_ops_us", "host_npu_ops_us", "other_ops_us", "between_ops_us"), "no-op-spans"))
         self.assertNotIn("host_ops_us", split)
 
     def test_time_before_step0_is_e2e_only(self) -> None:
@@ -657,10 +663,12 @@ class StructureTest(unittest.TestCase):
                  {"ph": "X", "name": "compute", "tid": 2, "ts": 2, "dur": 4}]
         report, _ = self.build(rows, trace)
         self.assertEqual(report["totals_e2e"]["us"], 20)
-        self.assertEqual(report["totals_e2e"]["split"], {"npu_busy_us": 4, "host_ops_us": 4, "between_ops_us": 12})
+        self.assertEqual(report["totals_e2e"]["split"], {"npu_busy_us": 4, "host_ops_us": 4, "host_npu_ops_us": 0,
+                                                         "other_ops_us": 4, "between_ops_us": 12})
         self.assertEqual(report["totals"]["prefill"]["npu_busy_us"], 0)
         self.assertEqual(report["totals"]["prefill"]["split"],
-                         {"npu_busy_us": 0, "host_ops_us": 4, "between_ops_us": 6})
+                         {"npu_busy_us": 0, "host_ops_us": 4, "host_npu_ops_us": 0, "other_ops_us": 4,
+                          "between_ops_us": 6})
 
     def core_rows(self, *, states=True):
         rows = ordered([(0, 0, "roi_begin", "dio.roi"), (1, 0, "step", "dio.step"), (20, 0, "roi_end", "dio.roi")],
@@ -786,3 +794,432 @@ class StructureTest(unittest.TestCase):
         report, _ = self.build(rows)
         self.assertEqual([(r["layer"], r["part"]) for r in report["structure"]["prefill"]], [(0, None)])
         self.assertEqual(report["structure_parts"], {})
+
+
+DIM = 16
+HARDWARE = {"npu": {"geometry": {"dim": DIM, "input_bits": 8, "accumulator_bits": 32}}}
+TRACKS = [{"ph": "M", "name": "thread_name", "tid": 2, "args": {"name": "EXECUTE"}},
+          {"ph": "M", "name": "thread_name", "tid": 3, "args": {"name": "CONFIG"}},
+          {"ph": "M", "pid": 1, "name": "diollama_counts", "args": {"version": 1}}]
+COMMAND_IDS = itertools.count(1)
+C = "dio.counter."
+
+
+def loop(ts, posted, *, hart=0, busy=1, blocks=(1, 1, 1), pads=(0, 0, 0), c=0, stride=0, macs=0, rows=(0, 0, 0, 0),
+         resadd=0, df: str | None = "ws", read=0, write=0):
+    """One LOOP_WS slice as the NPU trace writes it, with one generated child (its busy time) and its DMA."""
+    cid = next(COMMAND_IDS)
+    args = {"command_id": cid, "hart": hart, "parent_id": 0, "faulted": False, "macs": macs,
+            **dict(zip(("spad_reads", "spad_writes", "acc_reads", "acc_writes"), rows)),
+            **dict(zip(("i", "j", "k"), blocks)), **dict(zip(("pad_i", "pad_j", "pad_k"), pads)),
+            "c": c, "c_stride": stride, "full_c": 0, "resadd": resadd}
+    if posted is not None:
+        args["posted"] = posted
+    if df:
+        args["df"] = df
+    out = [{"ph": "X", "name": "LOOP_WS", "tid": 2, "ts": ts, "dur": busy, "args": args},
+           {"ph": "X", "name": "COMPUTE", "tid": 2, "ts": ts, "dur": busy,
+            "args": {"command_id": 10**6 + cid, "parent_id": cid}}]
+    for name, size in (("DMA_READ", read), ("DMA_WRITE", write)):
+        if size:
+            out += [{"ph": "b", "name": name, "id": f"{name}{cid}", "ts": ts, "args": {"bytes": size, "command_id": cid}},
+                    {"ph": "e", "name": name, "id": f"{name}{cid}", "ts": ts + busy}]
+    return out
+
+
+def gemm(m, n, k, split, *, at, hart=0, every=1.0, base=0x10000, **kwargs):
+    """The LOOP_WS slices of one WS matmul tiled as ggml-gemmini's tiling.cpp lays them out (k innermost; C is set
+    on a k chain's last tile), posted and started every `every` us from `at`; MACs are each tile's own."""
+    blocks = [-(-x // DIM) for x in (m, n, k)]
+    tile = [-(-b // s) for b, s in zip(blocks, split)]
+    count = [-(-b // t) for b, t in zip(blocks, tile)]
+    out, t = [], at
+    for index in itertools.product(*map(range, count)):
+        last = [index[d] == count[d] - 1 for d in range(3)]
+        sizes = [blocks[d] - tile[d] * (count[d] - 1) if last[d] else tile[d] for d in range(3)]
+        pads = [blocks[d] * DIM - (m, n, k)[d] if last[d] else 0 for d in range(3)]
+        extent = [sizes[d] * DIM - pads[d] for d in range(3)]
+        c = base + index[0] * tile[0] * DIM * n + index[1] * tile[1] * DIM if last[2] else 0
+        out += loop(t, t, hart=hart, blocks=sizes, pads=pads, c=c, stride=n, macs=extent[0] * extent[1] * extent[2],
+                    **kwargs)
+        t += every
+    return out
+
+
+def op(a, b, name, node=None, hart=0, inner=()):
+    """An op span (with a nested node label) around inner (tick, hart, kind, name) rows."""
+    rows = [(a, hart, "span_begin", "op." + name)] + ([(a, hart, "span_begin", "dio.node." + node)] if node else [])
+    rows += list(inner)
+    rows += ([(b, hart, "span_end", "dio.node." + node)] if node else []) + [(b, hart, "span_end", "op." + name)]
+    return rows
+
+
+def roi(end, *layers):
+    """roi_begin and step 0 at 0, hart-0 layer markers at the given ticks, roi_end at `end`."""
+    return [(0, 0, "roi_begin", "dio.roi"), (0, 0, "step", "dio.step"),
+            *((t, 0, "layer", "dio.layer", n) for n, t in enumerate(layers)), (end, 0, "roi_end", "dio.roi")]
+
+
+def snap(tick, detailed, macs):
+    return [(tick, 0, "counter", C + "detailed", detailed), (tick, 0, "counter", C + "gemmini_macs", macs)]
+
+
+SHAPE = "48x96x64|ws"
+SHAPE_MACS = 48 * 96 * 64
+
+
+class KernelTest(unittest.TestCase):
+    """Report schema 2: NPU kernels by full GEMM call shape (todo 10)."""
+
+    def build(self, rows, trace=(), view=None, hardware=HARDWARE):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "trace.json"
+            path.write_text(json.dumps([*TRACKS, *trace]))
+            if view is not None:
+                path = view(path)
+            return dio_studio.build(rows, "", "", path, TPS, hardware)[0]
+
+    @staticmethod
+    def rows(report, phase="prefill", **keys):
+        return [r for r in report["kernels"].get(phase, []) if all(r.get(k) == v for k, v in keys.items())]
+
+    def one_gemm(self, **kwargs):
+        rows = ordered(roi(60, 0, 50), spans((1, 45, "dio.part.attn"), (51, 55, "dio.part.attn")),
+                       op(2, 40, "mul_mat", "q_proj", inner=spans((5, 20, "npu.submit"))))
+        return self.build(rows, gemm(48, 96, 64, (2, 3, 2), at=5, **kwargs))
+
+    def test_one_gemm_is_rebuilt_from_its_tiles(self) -> None:
+        report = self.one_gemm(read=64)
+        row, = report["kernels"]["prefill"]
+        self.assertEqual((row["layer"], row["part"], row["node"], row["op"]), (0, "attn", "q_proj", "mul_mat"))
+        self.assertEqual((row["shape"], row["rebuilt"], row["calls"], row["loop_ws"]), (SHAPE, True, 1, 12))
+        self.assertEqual((row["macs"], row["npu_busy_us"], row["DMA_READ_bytes"]), (SHAPE_MACS, 12, 12 * 64))
+        call, = report["kernel_calls"]["prefill"]
+        self.assertEqual((call["shape"], call["step"], call["complete"], call["reason"], call["macs"], call["busy_us"]),
+                         (SHAPE, 0, True, None, SHAPE_MACS, 12))
+        self.assertEqual(report["kernels_unattributed"], {"e2e": {"tiles": 0}, "prefill": {"tiles": 0, "ranges": []}})
+        self.assertEqual(report["trace_coverage"]["e2e"], True)
+        self.assertNotIn("kernel_reason", report["totals_e2e"])
+        # Range totals of MACs come from counters only; node rows carry what their commands did.
+        self.assertNotIn("macs", report["totals_e2e"])
+        self.assertEqual(self.find(report["structure"]["prefill"], op="mul_mat")["macs"], SHAPE_MACS)
+
+    def test_records_without_c_are_not_rebuilt(self) -> None:
+        trace = gemm(48, 96, 64, (2, 3, 2), at=5)
+        for e in trace:
+            if e["name"] == "LOOP_WS":
+                e["args"]["c"] = 0
+        rows = ordered(roi(60, 0), op(2, 40, "mul_mat", "q_proj", inner=spans((5, 20, "npu.submit"))))
+        row, = self.build(rows, trace)["kernels"]["prefill"]
+        self.assertEqual((row["shape"], row["rebuilt"], row["calls"]), ("tiles:2x2x2|ws", False, 1))
+        no_dim = self.build(rows, gemm(48, 96, 64, (2, 3, 2), at=5), hardware=None)
+        self.assertEqual(no_dim["kernels"]["prefill"][0]["rebuilt"], False)
+
+    @staticmethod
+    def find(rows, **keys):
+        found = [row for row in rows if all(row.get(k) == v for k, v in keys.items())]
+        assert len(found) == 1, (keys, found)
+        return found[0]
+
+    def test_same_shape_under_two_nodes_and_two_layers(self) -> None:
+        rows = ordered(roi(60, 0, 30), spans((1, 25, "dio.part.attn"), (31, 55, "dio.part.attn")),
+                       op(2, 10, "mul_mat", "q_proj", inner=spans((3, 8, "npu.submit"))),
+                       op(10, 20, "mul_mat", "k_proj", inner=spans((11, 18, "npu.submit"))),
+                       op(32, 45, "mul_mat", "q_proj", inner=spans((33, 40, "npu.submit"))))
+        trace = [*gemm(16, 16, 16, (1, 1, 1), at=4), *gemm(16, 16, 16, (1, 1, 1), at=12),
+                 *loop(34, 34, blocks=(1, 1, 1), c=0x100, stride=16, macs=777)]
+        report = self.build(rows, trace)
+        layer0 = self.rows(report, layer=0, shape="16x16x16|ws")
+        self.assertEqual(sorted((r["node"], r["calls"]) for r in layer0), [("k_proj", 1), ("q_proj", 1)])
+        self.assertEqual(sum(r["calls"] for r in layer0), 2)
+        # The same label and shape in layer 1 carries layer 1's own MACs.
+        self.assertEqual(self.find(report["kernels"]["prefill"], layer=1, node="q_proj")["macs"], 777)
+        self.assertEqual(self.find(report["kernels"]["prefill"], layer=0, node="q_proj")["macs"], 16**3)
+
+    def issuer(self, *workers):
+        """Worker harts submit (op > npu.submit); hart 0 issues each tile inside its own npu.issue (no op)."""
+        rows = [*roi(60, 0)]
+        for hart, (a, b, submits) in workers:
+            rows += op(a, b, "mul_mat", f"w{hart}", hart, spans(*((x, y, "npu.submit", hart) for x, y in submits)))
+        return rows
+
+    def test_dedicated_issuer_tiles_belong_to_the_worker_submission(self) -> None:
+        rows = ordered(self.issuer((1, (2, 40, [(5, 15), (20, 30)]))), spans((6, 7, "npu.issue"), (21, 22, "npu.issue")))
+        report = self.build(rows, [*gemm(16, 16, 16, (1, 1, 1), at=6), *gemm(16, 16, 16, (1, 1, 1), at=21)])
+        row, = report["kernels"]["prefill"]
+        self.assertEqual((row["node"], row["layer"], row["calls"], row["shape"]), ("w1", 0, 2, "16x16x16|ws"))
+        self.assertEqual(report["kernels_unattributed"]["prefill"]["tiles"], 0)
+
+    def test_issuer_tile_during_two_submissions_is_unattributed(self) -> None:
+        trace = gemm(16, 32, 16, (1, 2, 1), at=11, every=9)  # tiles posted at 11 and 20
+        issue = spans((11, 12, "npu.issue"), (20, 21, "npu.issue"))
+        both = ordered(self.issuer((1, (2, 50, [(10, 40)])), (2, (2, 50, [(15, 25)]))), issue)
+        report = self.build(both, trace)
+        self.assertEqual(report["kernels_unattributed"]["prefill"]["tiles"], 1)
+        row, = report["kernels"]["prefill"]
+        self.assertEqual((row["node"], row["incomplete"], row["kernel_reason"], row["shape"]),
+                         ("w1", True, "ambiguous-tile", None))
+        self.assertNotIn("calls", row)
+        self.assertEqual([c["complete"] for c in report["kernel_calls"]["prefill"]], [False])
+        self.assertEqual(report["totals"]["prefill"]["kernel_reason"], "incomplete-call")
+        one = self.build(ordered(self.issuer((1, (2, 50, [(10, 40)]))), issue), trace)
+        row, = one["kernels"]["prefill"]
+        self.assertEqual((row["node"], row["calls"], row["shape"]), ("w1", 1, "16x32x16|ws"))
+        self.assertEqual(one["kernels_unattributed"]["prefill"]["tiles"], 0)
+
+    def test_posting_hart_context_wins(self) -> None:
+        rows = ordered(roi(60, 0), spans((5, 15, "dio.node.custom"), (6, 8, "npu.issue")),
+                       op(2, 20, "x", hart=1, inner=spans((5, 10, "npu.dequant", 1))))
+        report = self.build(rows, gemm(16, 16, 16, (1, 1, 1), at=7))
+        row, = report["kernels"]["prefill"]
+        self.assertEqual((row["node"], row["op"], row["calls"]), ("custom", None, 1))
+
+    def test_tile_belongs_to_the_submission_open_at_its_post_time(self) -> None:
+        rows = ordered(roi(60, 0), op(2, 12, "a", inner=spans((4, 11, "npu.submit"))),
+                       op(12, 20, "b", inner=spans((13, 19, "npu.submit"))))
+        report = self.build(rows, loop(14, 10, c=0x100, stride=16, macs=16**3))
+        row, = report["kernels"]["prefill"]
+        self.assertEqual((row["op"], row["calls"]), ("a", 1))
+        # The command's MACs and rows go to the op that posted it, never to the one running when it started.
+        structure = report["structure"]["prefill"]
+        self.assertEqual((self.find(structure, op="a")["macs"], self.find(structure, op="b")["macs"]), (16**3, 0))
+
+    def test_ops_off_direct_issue_matches_ops_on(self) -> None:
+        trace = gemm(48, 96, 64, (2, 3, 2), at=5)
+        off = self.build(ordered(roi(60, 0, 50), spans((1, 45, "dio.part.attn"), (51, 55, "dio.part.attn"),
+                                                      (5, 20, "npu.issue"))), trace)
+        on = self.one_gemm()
+        row, = off["kernels"]["prefill"]
+        ref, = on["kernels"]["prefill"]
+        self.assertEqual((row["node"], row["op"], row["layer"], row["part"]), (None, None, 0, "attn"))
+        self.assertEqual({k: row[k] for k in ("shape", "calls", "macs")}, {k: ref[k] for k in ("shape", "calls", "macs")})
+        self.assertEqual(off["kernels_unattributed"]["prefill"]["tiles"], 0)
+
+    def test_ops_off_delayed_dispatch_is_still_attributed(self) -> None:
+        rows = ordered(roi(60, 0), spans((9, 11, "npu.issue"), (12, 16, "npu.dequant", 1)))
+        report = self.build(rows, loop(14, 10, c=0x100, stride=16, macs=1))
+        self.assertEqual(report["kernels"]["prefill"][0]["calls"], 1)
+        self.assertEqual(report["kernels_unattributed"]["prefill"]["tiles"], 0)
+
+    def test_ops_off_tile_overlapping_another_harts_npu_span_is_unattributed(self) -> None:
+        rows = ordered(roi(60, 0, 30), spans((1, 20, "dio.part.attn"), (31, 40, "dio.part.attn"),
+                                              (5, 8, "npu.issue"), (5, 10, "npu.dequant", 1)))
+        report = self.build(rows, loop(6, 6, c=0x100, stride=16))
+        self.assertEqual(report["kernels"], {})
+        self.assertEqual(report["kernels_unattributed"]["prefill"],
+                         {"tiles": 1, "ranges": [{"layer": 0, "part": "attn", "step": 0, "tiles": 1}]})
+        parts = {r["layer"]: r for r in report["structure_parts"]["prefill"]}
+        self.assertEqual(parts[0]["kernel_reason"], "unattributed-kernels")
+        self.assertNotIn("kernel_reason", parts[1])
+
+    def test_ops_off_dedicated_issuer_leaves_tiles_unattributed(self) -> None:
+        rows = ordered(roi(60, 0), spans((5, 30, "npu.submit", 1), (9, 11, "npu.issue")))
+        report = self.build(rows, gemm(16, 16, 16, (1, 1, 1), at=10))
+        self.assertEqual(report["kernels"], {})
+        self.assertEqual(report["kernels_unattributed"]["prefill"]["tiles"], 1)
+
+    def test_tile_outside_every_submission_is_unattributed(self) -> None:
+        rows = ordered(roi(60, 0), op(2, 10, "mul_mat", inner=spans((3, 8, "npu.submit"))))
+        report = self.build(rows, [*gemm(16, 16, 16, (1, 1, 1), at=4), *loop(20, 20, c=0x100, stride=16)])
+        self.assertEqual(report["kernels"]["prefill"][0]["calls"], 1)
+        self.assertEqual(report["kernels_unattributed"]["prefill"]["tiles"], 1)
+        self.assertEqual(report["totals_e2e"]["kernel_reason"], "unattributed-kernels")
+
+    def test_ops_on_issuer_without_context_or_other_submission_is_unattributed(self) -> None:
+        # Hart 0 posts inside its own op-less npu.issue while the worker's op holds no npu.* span: no evidence.
+        rows = ordered(roi(60, 0), op(2, 40, "mul_mat", "w1", 1, spans((20, 30, "npu.submit", 1))),
+                       spans((5, 7, "npu.issue")))
+        report = self.build(rows, gemm(16, 16, 16, (1, 1, 1), at=6))
+        self.assertEqual((report["kernels"], report["kernel_calls"]), ({}, {}))
+        self.assertEqual(report["kernels_unattributed"]["prefill"]["tiles"], 1)
+        self.assertEqual(report["totals_e2e"]["kernel_reason"], "unattributed-kernels")
+
+    def test_call_before_step_0_keeps_the_e2e_kernel_totals_unavailable(self) -> None:
+        rows = ordered([(0, 0, "roi_begin", "dio.roi"), (20, 0, "step", "dio.step"), (60, 0, "roi_end", "dio.roi")],
+                       op(2, 10, "mul_mat", "pre", inner=spans((3, 9, "npu.submit"))))
+        report = self.build(rows, gemm(16, 16, 16, (1, 1, 1), at=4))
+        self.assertEqual(report["kernels"], {})
+        self.assertEqual(report["kernels_unattributed"],
+                         {"e2e": {"tiles": 1}, "prefill": {"tiles": 0, "ranges": []}})
+        self.assertEqual(report["totals_e2e"]["kernel_reason"], "unattributed-kernels")
+        self.assertNotIn("kernel_reason", report["totals"]["prefill"])
+
+    def test_standalone_node_owns_its_call(self) -> None:
+        rows = ordered(roi(60, 0), spans((0, 10, "dio.node.custom"), (2, 5, "npu.issue")))
+        row, = self.build(rows, gemm(16, 16, 16, (1, 1, 1), at=3))["kernels"]["prefill"]
+        self.assertEqual((row["node"], row["op"], row["calls"]), ("custom", None, 1))
+
+    def test_call_counts_in_the_layer_where_its_submission_begins(self) -> None:
+        rows = ordered(roi(60, 0, 20), op(5, 25, "mul_mat", "q_proj", inner=spans((21, 24, "npu.submit"))))
+        row, = self.build(rows, gemm(16, 16, 16, (1, 1, 1), at=22))["kernels"]["prefill"]
+        self.assertEqual((row["layer"], row["calls"]), (1, 1))
+
+    def test_residual_addition_is_no_gemm_call_but_counts_for_its_node(self) -> None:
+        gemm_loop = loop(5, 4, busy=2, blocks=(3, 6, 4), c=0x10000, stride=96, macs=SHAPE_MACS, read=4096,
+                         rows=(10, 0, 0, 10))
+        resadd = loop(5, 5, busy=4, blocks=(3, 6, 1), c=0x20000, stride=96, resadd=1, df=None, read=8192,
+                      rows=(5, 0, 5, 0))
+        rows = ordered(roi(60, 0), op(2, 20, "mul_mat", "q_proj", inner=spans((3, 15, "npu.submit"))))
+        report = self.build(rows, [*gemm_loop, *resadd])
+        row, = report["kernels"]["prefill"]
+        self.assertEqual((row["shape"], row["calls"], row["loop_ws"]), (SHAPE, 1, 1))
+        self.assertEqual((row["macs"], row["DMA_READ_bytes"], row["npu_busy_us"]), (SHAPE_MACS, 4096, 2))
+        self.assertEqual(len(report["kernel_calls"]["prefill"]), 1)
+        node = self.find(report["structure"]["prefill"], op="mul_mat")
+        self.assertEqual((node["SPAD_READ_rows"], node["ACC_READ_rows"], node["ACC_WRITE_rows"]), (15, 5, 10))
+
+    def test_busy_is_the_union_of_a_calls_loops_and_of_a_shapes_calls(self) -> None:
+        one = loop(5, 4, busy=5, c=0x100, stride=32) + loop(7, 4.5, busy=5, c=0x110, stride=32)
+        rows = ordered(roi(60, 0), op(2, 20, "mul_mat", "q", inner=spans((3, 15, "npu.submit"))))
+        row, = self.build(rows, one)["kernels"]["prefill"]
+        self.assertEqual((row["shape"], row["npu_busy_us"]), ("16x32x16|ws", 7))
+        # Two calls of one shape on two nodes, each busy 5 us, overlapping 3 us.
+        rows = ordered(roi(60, 0), op(2, 20, "mul_mat", "a", inner=spans((3, 15, "npu.submit"))),
+                       op(2, 20, "mul_mat", "b", 1, spans((3, 15, "npu.submit", 1))))
+        trace = [*loop(5, 3, busy=5, c=0x100, stride=16, macs=10), *loop(7, 4, hart=1, busy=5, c=0x200, stride=16,
+                                                                        macs=10)]
+        report = self.build(rows, trace)
+        self.assertEqual(sorted(r["npu_busy_us"] for r in report["kernels"]["prefill"]), [5, 5])
+        for shapes in (report["kernel_shape_busy"]["e2e"],
+                       self.find(report["kernel_shape_busy"]["prefill"], range="phase")["shapes"],
+                       self.find(report["kernel_shape_busy"]["prefill"], range="layer", layer=0)["shapes"]):
+            entry = self.find(shapes, shape="16x16x16|ws")
+            self.assertEqual((entry["calls"], entry["busy_us"], entry["macs"]), (2, 7, 20))
+
+    def test_unretired_final_tile_makes_its_call_and_owning_range_incomplete(self) -> None:
+        rows = ordered(roi(60, 0, 20), op(2, 4, "mul_mat", "other", inner=spans((2, 4, "npu.submit"))),
+                       op(5, 15, "mul_mat", "q", inner=spans((5, 15, "npu.submit"))))
+        unfinished = {"ph": "i", "name": "diollama_unfinished", "ts": 22, "args": {
+            "command_id": 999, "parent_id": 0, "name": "LOOP_WS", "hart": 0, "reason": "queued", "posted": 14,
+            "queued": True}}
+        report = self.build(rows, [*gemm(16, 16, 16, (1, 1, 1), at=3), *loop(6, 6, c=0, stride=16, macs=5),
+                                   unfinished])
+        calls = {c["node"]: c for c in report["kernel_calls"]["prefill"]}
+        self.assertEqual((calls["q"]["complete"], calls["q"]["reason"], calls["q"]["shape"]), (False, "unfinished", None))
+        self.assertNotIn("macs", calls["q"])
+        self.assertEqual((calls["other"]["complete"], calls["other"]["shape"]), (True, "16x16x16|ws"))
+        layers = {r["layer"]: r for r in report["structure_layers"]["prefill"]}
+        self.assertEqual(layers[0]["kernel_reason"], "incomplete-call")  # the gap lies in L1
+        self.assertEqual(layers[1]["kernel_reason"], "no-trace-counts")
+        self.assertEqual(report["trace_coverage"]["prefill"]["layers"],  # outside layers: after L1's end
+                         [{"layer": 0, "complete": True}, {"layer": 1, "complete": False},
+                          {"layer": None, "complete": False}])
+        self.assertEqual(report["trace_coverage"]["e2e"], False)
+        q = self.find(report["kernels"]["prefill"], node="q")
+        self.assertEqual((q["incomplete"], q["kernel_reason"]), (True, "unfinished"))
+
+    def test_missing_shard_makes_its_calls_incomplete_and_keeps_recorded_layers(self) -> None:
+        from npu_summary import merge_summaries, reduce_trace
+        rows, trace = list(roi(100)), []
+        for step, t in ((0, 0), (1, 30), (2, 60)):
+            if step:
+                rows.append((t, 0, "step", "dio.step", step))
+            for layer, base in ((0, t + 1), (1, t + 15)):
+                rows += [(base, 0, "layer", "dio.layer", layer), *spans((base + 1, base + 12, "dio.part.attn"))]
+                rows += op(base + 2, base + 10, "mul_mat", "q", inner=spans((base + 3, base + 9, "npu.submit")))
+                if (step, layer) != (2, 1):  # the shard holding step 2's L1 is missing
+                    trace += gemm(16, 16, 16, (1, 1, 1), at=base + 4)
+
+        def merged(path):
+            reduce_trace(path, (0, 10**9))
+            out = path.parent / "merged" / "npu-view.json"
+            out.parent.mkdir()
+            merge_summaries(out, [(path.with_name("npu-view.json"), 0)], missing=[(75, 90)])
+            return out
+
+        report = self.build(ordered(rows), trace, merged)
+        decode = {r["layer"]: r for r in report["kernels"]["decode"]}
+        self.assertEqual((decode[0]["calls"], decode[0]["macs"]), (1, 16**3))
+        self.assertEqual((decode[1]["incomplete"], decode[1]["kernel_reason"]), (True, "shard-missing"))
+        self.assertNotIn("calls", decode[1])
+        self.assertEqual(report["trace_coverage"]["decode"]["layers"],
+                         [{"layer": 0, "complete": True}, {"layer": 1, "complete": False},
+                          {"layer": None, "complete": True}])
+        self.assertFalse(report["trace_coverage"]["e2e"])
+        self.assertEqual(report["totals_e2e"]["kernel_reason"], "no-trace-counts")
+        self.assertEqual(sorted((c["step"], c["layer"], c["complete"]) for c in report["kernel_calls"]["decode"]),
+                         [(1, 0, True), (1, 1, True), (2, 0, True), (2, 1, False)])
+        # Two identical decode steps: twice the calls of one step, the same throughput (total ops / total busy).
+        prefill = self.find(self.find(report["kernel_shape_busy"]["prefill"], range="layer", layer=0)["shapes"],
+                            shape="16x16x16|ws")
+        decoded = self.find(self.find(report["kernel_shape_busy"]["decode"], range="layer", layer=0)["shapes"],
+                            shape="16x16x16|ws")
+        self.assertEqual((decoded["calls"], prefill["calls"]), (2, 1))
+        self.assertEqual(decoded["macs"] / decoded["busy_us"], prefill["macs"] / prefill["busy_us"])
+
+    def test_units_mode_step_has_no_kernel_values(self) -> None:
+        """Todo 4 (h2): 1,000 MACs in the atomic stretch, 400 in the detailed unit [110, 500]."""
+        rows = events(
+            (0, 0, "roi_begin", "dio.roi"), *snap(0, 0, 0), (0, 0, "step", "dio.step"), *snap(0, 0, 0),
+            *op(10, 600, "mul_mat", "q", inner=spans((20, 50, "npu.submit"), (200, 300, "npu.submit"))),
+            (100, 0, "counter", C + "handoff", 1), *snap(100, 0, 1000), *snap(110, 0, 1000),
+            (110, 0, "counter", C + "epoch", 1), *snap(110, 1, 1000),
+            (500, 0, "counter", C + "handoff", 2), *snap(500, 1, 1400), *snap(510, 1, 1400),
+            (510, 0, "counter", C + "epoch", 2), *snap(510, 0, 1400), *snap(1000, 0, 1400), (1000, 0, "roi_end", "dio.roi"))
+        rows.sort(key=lambda r: r.tick)
+        report = self.build(rows, [*gemm(16, 16, 16, (1, 1, 1), at=30), *gemm(16, 16, 16, (1, 1, 1), at=250)])
+        self.assertEqual([(c["complete"], c["reason"]) for c in report["kernel_calls"]["prefill"]],
+                         [(False, "partial-detail"), (True, None)])
+        self.assertEqual(report["totals"]["prefill"]["kernel_reason"], "partial-detail")
+        row, = report["structure"]["prefill"]
+        self.assertEqual((row["trace"], row["trace_reason"]), (False, "partial-detail"))
+
+    def test_atomic_side_drain_work_is_excluded(self) -> None:
+        """Todo 4 (i2): a dio_switch at step 1 whose 100-tick drain [100, 200] runs on the old CPU."""
+        def report(before):
+            rows = events(
+                (0, 0, "roi_begin", "dio.roi"), *snap(0, before, 0), (0, 0, "step", "dio.step"), *snap(0, before, 0),
+                (100, 0, "step", "dio.step", 1), *snap(100, before, 100), (100, 0, "counter", C + "handoff", 1),
+                (100, 0, "counter", C + "close_step", 100), *snap(100, before, 100), (100, 0, "counter", C + "epoch", 1),
+                *snap(100, before, 0),
+                *op(150, 290, "mul_mat", "q", inner=spans((150, 280, "npu.submit"))),
+                *snap(200, before, 300), (200, 0, "counter", C + "epoch_cpu", 1), *snap(200, 1, 300),
+                *snap(300, 1, 500), (300, 0, "roi_end", "dio.roi"))
+            rows.sort(key=lambda r: r.tick)
+            trace = [*loop(160, 155, c=0x100, stride=16, macs=300), *loop(260, 255, c=0x200, stride=16, macs=200)]
+            return self.build(rows, trace)["kernel_calls"]["decode"][0]
+
+        atomic, timed = report(0), report(1)
+        self.assertEqual((atomic["complete"], atomic["macs"], atomic["busy_us"]), (True, 200, 1))
+        self.assertEqual((timed["complete"], timed["macs"], timed["busy_us"]), (True, 500, 2))
+
+    def test_split_separates_ops_that_post_npu_commands(self) -> None:
+        def split(trace, submit=True):
+            inner = spans((2, 4, "npu.submit")) if submit else []
+            rows = ordered(roi(30), spans((0, 11, "dio.part.p")), op(1, 5, "a", inner=inner), op(5, 10, "b"))
+            return self.find(self.build(rows, trace)["structure_parts"]["prefill"], part="p")["split"]
+
+        expected = {"npu_busy_us": 0, "host_ops_us": 9, "host_npu_ops_us": 4, "other_ops_us": 5, "between_ops_us": 2}
+        self.assertEqual(split(loop(12, 3, c=0x100, stride=16)), expected)
+        # An op that posts only a FLUSH, dispatched after the next op began.
+        flush = {"ph": "X", "name": "FLUSH", "tid": 3, "ts": 6, "dur": 0.5,
+                 "args": {"command_id": 77, "hart": 0, "parent_id": 0, "posted": 3}}
+        self.assertEqual(split([flush], submit=False), expected)
+        self.assertEqual(sum(v for k, v in expected.items() if k != "host_ops_us"), 11)
+
+    def test_command_without_a_unique_node_goes_to_its_part(self) -> None:
+        rows = ordered(roi(60), spans((1, 30, "dio.part.p")), op(2, 20, "x", "a"), op(2, 20, "y", "b", 1))
+        work = {"ph": "X", "name": "MVOUT", "tid": 2, "ts": 6, "dur": 1, "args": {
+            "command_id": 88, "hart": 2, "parent_id": 0, "posted": 5, "macs": 500, "spad_reads": 60, "spad_writes": 0,
+            "acc_reads": 0, "acc_writes": 60}}
+        report = self.build(rows, [work])
+        for row in report["structure"]["prefill"]:
+            self.assertEqual((row["macs"], row["SPAD_READ_rows"]), (0, 0))
+        part = self.find(report["structure_parts"]["prefill"], part="p")
+        self.assertEqual((part["macs_unattributed"], part["sram_rows_unattributed"]), (500, 120))
+        node_rows = sum(r[k] for r in report["structure"]["prefill"] for k in llama_breakdown.COUNT_KEYS[1:])
+        self.assertEqual(node_rows + part["sram_rows_unattributed"], 120)
+
+    def test_old_view_without_records_reports_no_kernels(self) -> None:
+        def stale(path):
+            view = path.with_name("npu-view.json")
+            view.write_text(json.dumps({"busy": {u: [] for u in ("LOAD", "EXECUTE", "STORE")},
+                                        "starts": {u: [] for u in ("LOAD", "EXECUTE", "STORE", "CONFIG")},
+                                        "dma": {"DMA_READ": [], "DMA_WRITE": []}, "waits": {}}))
+            return view
+
+        rows = ordered(roi(60, 0), op(2, 40, "mul_mat", "q_proj", inner=spans((5, 20, "npu.submit"))))
+        report = self.build(rows, view=stale)
+        self.assertEqual(report["kernels"], {})
+        self.assertEqual(report["trace_coverage"]["e2e"], False)
+        self.assertEqual(report["totals_e2e"]["kernel_reason"], "no-trace-counts")
