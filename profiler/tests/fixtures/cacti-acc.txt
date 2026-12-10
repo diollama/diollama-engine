@@ -1,0 +1,165 @@
+Cache size                    : 32768
+Block size                    : 64
+Associativity                 : 1
+Read only ports               : 0
+Write only ports              : 0
+Read write ports              : 1
+Single ended read ports       : 0
+Cache banks (UCA)             : 1
+Technology                    : 0.022
+Temperature                   : 360
+Tag size                      : 42
+array type                    : Scratch RAM
+Model as memory               : 0
+Access mode                   : 0
+Data array cell type          : 1
+Data array peripheral type    : 1
+Tag array cell type           : 1
+Tag array peripheral type     : 1
+Optimization target           : 2
+Design objective (UCA wt)     : 0 0 0 100 0
+Design objective (UCA dev)    : 20 100000 100000 100000 100000
+Cache model                   : 0
+Nuca bank                     : 0
+Wire inside mat               : 1
+Wire outside mat              : 1
+Interconnect projection       : 0
+Wire signalling               : 0
+Print level                   : 1
+ECC overhead                  : 0
+Page size                     : 8192
+Burst length                  : 8
+Internal prefetch width       : 8
+Force cache config            : 0
+
+---------- CACTI version 6.5, Uniform Cache Access SRAM Model ----------
+
+Cache Parameters:
+    Total cache size (bytes): 32768
+    Number of banks: 1
+    Associativity: direct mapped
+    Block size (bytes): 64
+    Read/write Ports: 1
+    Read ports: 0
+    Write ports: 0
+    Technology size (nm): 22
+
+    Access time (ns): 0.636481
+    Cycle time (ns):  1.32381
+    Total dynamic read energy per access (nJ): 0.0102977
+    Total dynamic write energy per access (nJ): 0.0109009
+    Total leakage power of a bank (mW): 0.00705882
+    Total gate leakage power of a bank (mW): 0.00418366
+    Cache height x width (mm): 0.0921325 x 0.482034
+
+    Best Ndwl : 2
+    Best Ndbl : 2
+    Best Nspd : 4
+    Best Ndcm : 8
+    Best Ndsam L1 : 1
+    Best Ndsam L2 : 1
+
+    Data array, H-tree wire type: Delay optimized global wires
+
+Time Components:
+
+  Data side (with Output driver) (ns): 0.636481
+	H-tree input delay (ns): 0
+	Decoder + wordline delay (ns): 0.409021
+	Bitline delay (ns): 0.171077
+	Sense Amplifier delay (ns): 0.00134425
+	H-tree output delay (ns): 0.0550383
+
+
+Power Components:
+
+  Data array: Total dynamic read energy/access  (nJ): 0.0102977
+	Total leakage read/write power of a bank (mW): 0.00705882
+	Total energy in H-tree (that includes both address and data transfer) (nJ): 0
+	Total leakage power in H-tree (that includes both address and data network) ((mW)): 0
+	Total gate leakage power in H-tree (that includes both address and data network) ((mW)): 0
+	Output Htree inside bank Energy (nJ): 0
+	Decoder (nJ): 2.92862e-05
+	Wordline (nJ): 0.00025816
+	Bitline mux & associated drivers (nJ): 0.000160241
+	Sense amp mux & associated drivers (nJ): 0
+	Bitlines precharge and equalization circuit (nJ): 0.00157542
+	Bitlines (nJ): 0.00357843
+	Sense amplifier energy (nJ): 0.000221262
+	Sub-array output driver (nJ): 0.00447488
+
+
+Area Components:
+
+  Data array: Area (mm2): 0.044411
+	Height (mm): 0.0921325
+	Width (mm): 0.482034
+	Area efficiency (Memory cell area/Total area) - 41.7107 %
+		MAT Height (mm): 0.0921325
+		MAT Length (mm): 0.482034
+		Subarray Height (mm): 0.0205568
+		Subarray Length (mm): 0.23584
+
+Wire Properties:
+
+  Delay Optimal
+	Repeater size - 223.929 
+	Repeater spacing - 0.180043 (mm) 
+	Delay - 0.204499 (ns/mm) 
+	PowerD - 0.000388313 (nJ/mm) 
+	PowerL - 1.74846e-05 (mW/mm) 
+	PowerLgate - 2.22129e-05 (mW/mm)
+	Wire width - 0.044 microns
+	Wire spacing - 0.044 microns
+
+  5% Overhead
+	Repeater size - 113.929 
+	Repeater spacing - 0.280043 (mm) 
+	Delay - 0.214451 (ns/mm) 
+	PowerD - 0.000233064 (nJ/mm) 
+	PowerL - 5.71915e-06 (mW/mm) 
+	PowerLgate - 7.26574e-06 (mW/mm)
+	Wire width - 0.044 microns
+	Wire spacing - 0.044 microns
+
+  10% Overhead
+	Repeater size - 92.9288 
+	Repeater spacing - 0.280043 (mm) 
+	Delay - 0.224544 (ns/mm) 
+	PowerD - 0.000214661 (nJ/mm) 
+	PowerL - 4.66497e-06 (mW/mm) 
+	PowerLgate - 5.92648e-06 (mW/mm)
+	Wire width - 0.044 microns
+	Wire spacing - 0.044 microns
+
+  20% Overhead
+	Repeater size - 71.9288 
+	Repeater spacing - 0.280043 (mm) 
+	Delay - 0.244563 (ns/mm) 
+	PowerD - 0.000197047 (nJ/mm) 
+	PowerL - 3.61078e-06 (mW/mm) 
+	PowerLgate - 4.58722e-06 (mW/mm)
+	Wire width - 0.044 microns
+	Wire spacing - 0.044 microns
+
+  30% Overhead
+	Repeater size - 69.9288 
+	Repeater spacing - 0.380043 (mm) 
+	Delay - 0.26519 (ns/mm) 
+	PowerD - 0.000191185 (nJ/mm) 
+	PowerL - 2.5867e-06 (mW/mm) 
+	PowerLgate - 3.28621e-06 (mW/mm)
+	Wire width - 0.044 microns
+	Wire spacing - 0.044 microns
+
+  Low-swing wire (1 mm) - Note: Unlike repeated wires, 
+	delay and power values of low-swing wires do not
+	have a linear relationship with length. 
+	delay - 0.223825 (ns) 
+	powerD - 2.87775e-06 (nJ) 
+	PowerL - 1.43298e-10 (mW) 
+	PowerLgate - 3.21473e-10 (mW)
+	Wire width - 8.8e-08 microns
+	Wire spacing - 8.8e-08 microns
+
+
