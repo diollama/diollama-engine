@@ -71,7 +71,7 @@ def equivalent(a, b):
 def produce(home, bench, config, directory):
     m = Observer(home, {}, 0, bench, config)
     m.payload = []
-    step = layer = warm = last_layer = start = None
+    step = layer = warm = last_layer = start = baseline = None
     before, commands = [], 0
     forks, reps = {}, []
     ordinal = 0
@@ -97,9 +97,12 @@ def produce(home, bench, config, directory):
                         raise Unsupported("no coordinator step/layer markers")
                     key = f"{step}.{layer}"
                     end = None if final else str(value) if new_step else f"{step}.{value}"
-                    row = dict(key=key, step=step, layer=layer, cut=start, end=end, warm=warm,
-                               instructions=[v - u for u, v in zip(before, m.retired, strict=True)],
-                               rocc=m.rocc - commands)
+                    row: dict[str, object] = dict(
+                        key=key, step=step, layer=layer, cut=start, end=end, warm=warm,
+                        instructions=[v - u for u, v in zip(before, m.retired, strict=True)], rocc=m.rocc - commands)
+                    if start is None:
+                        # The first window counts from roi_begin; the report takes the part before step 0 out.
+                        row["step0_baseline"] = baseline
                     # A step boundary includes work before its first layer, and the last
                     # layer includes the step's tail. Do not borrow an interior window for it.
                     shape = (start is None, start is not None and "." not in start, new_step, final)
@@ -118,6 +121,9 @@ def produce(home, bench, config, directory):
                 before, commands, warm = m.retired.copy(), m.rocc, last_layer
                 m.payload = [boundary]
             if kind == "step":
+                if step is None:
+                    baseline = dict(instructions=[v - u for u, v in zip(before, m.retired, strict=True)],
+                                    rocc=m.rocc - commands)
                 step, layer = value, None
             if kind == "layer":
                 if step is None:
