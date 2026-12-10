@@ -807,10 +807,10 @@ C = "dio.counter."
 
 
 def loop(ts, posted, *, hart=0, busy=1, blocks=(1, 1, 1), pads=(0, 0, 0), c=0, stride=0, macs=0, rows=(0, 0, 0, 0),
-         resadd=0, df: str | None = "ws", read=0, write=0):
+         resadd=0, df: str | None = "ws", read=0, write=0, faulted=False):
     """One LOOP_WS slice as the NPU trace writes it, with one generated child (its busy time) and its DMA."""
     cid = next(COMMAND_IDS)
-    args = {"command_id": cid, "hart": hart, "parent_id": 0, "faulted": False, "macs": macs,
+    args = {"command_id": cid, "hart": hart, "parent_id": 0, "faulted": faulted, "macs": macs,
             **dict(zip(("spad_reads", "spad_writes", "acc_reads", "acc_writes"), rows)),
             **dict(zip(("i", "j", "k"), blocks)), **dict(zip(("pad_i", "pad_j", "pad_k"), pads)),
             "c": c, "c_stride": stride, "full_c": 0, "resadd": resadd}
@@ -1108,6 +1108,24 @@ class KernelTest(unittest.TestCase):
         self.assertEqual(report["trace_coverage"]["e2e"], False)
         q = self.find(report["kernels"]["prefill"], node="q")
         self.assertEqual((q["incomplete"], q["kernel_reason"]), (True, "unfinished"))
+
+    def test_faulted_loop_makes_its_call_incomplete_and_leaves_clean_calls_alone(self) -> None:
+        rows = ordered(roi(60, 0), op(2, 4, "mul_mat", "other", inner=spans((2, 4, "npu.submit"))),
+                       op(5, 15, "mul_mat", "q", inner=spans((5, 15, "npu.submit"))))
+        trace = [*gemm(16, 16, 16, (1, 1, 1), at=3), *loop(6, 6, c=0, stride=16, macs=5, faulted=True),
+                 *loop(7, 7, c=0x100, stride=16, macs=5)]
+        report = self.build(rows, trace)
+        calls = {c["node"]: c for c in report["kernel_calls"]["prefill"]}
+        self.assertEqual((calls["q"]["complete"], calls["q"]["reason"], calls["q"]["shape"]), (False, "faulted", None))
+        self.assertNotIn("macs", calls["q"])
+        self.assertEqual((calls["other"]["complete"], calls["other"]["shape"]), (True, "16x16x16|ws"))
+        self.assertEqual([r["node"] for r in report["kernels"]["prefill"] if r["shape"]], ["other"])
+        q = self.find(report["kernels"]["prefill"], node="q")
+        self.assertEqual((q["incomplete"], q["kernel_reason"]), (True, "faulted"))
+        # The faulted loop is still counted in the layer and op tables (4096 gemm + 5 + 5).
+        tables = report["tables"]["prefill"]
+        self.assertEqual(tables["layer"][0]["macs"], 16**3 + 10)
+        self.assertEqual(tables["op"]["mul_mat"]["macs"], 16**3 + 10)
 
     def test_missing_shard_makes_its_calls_incomplete_and_keeps_recorded_layers(self) -> None:
         from npu_summary import merge_summaries, reduce_trace

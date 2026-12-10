@@ -218,6 +218,19 @@ class CommandRecordsTest(unittest.TestCase):
         self.assertEqual(view["kernels"][0][-1], 1)
         self.assertEqual(view["kernels"][0][18], 1000)
 
+    def test_a_faulted_loop_keeps_its_flag_through_merge_and_a_clean_row_has_none(self):
+        events = [LOAD, CONFIG, EXECUTE, COUNTS, loop(11, 4, 7, faulted=True), loop(16, 2, 8, faulted=False),
+                  loop(19, 1, 9)]
+        with tempfile.TemporaryDirectory() as tmp:
+            view = merged(Path(tmp), events, (10e6, 20e6))
+        self.assertEqual([row[-1] for row in view["kernels"]], [2, 0, 0])
+        self.assertEqual({len(row) for row in view["kernels"]}, {24})
+        with tempfile.TemporaryDirectory() as tmp:
+            alone = merged(Path(tmp), [LOAD, CONFIG, EXECUTE, COUNTS, loop(11, 4, 7, faulted=True)], (10e6, 20e6))
+        counts = npu_in(alone, 0, 1e12)
+        self.assertEqual([counts[k] for k in ("macs", "SPAD_READ_rows", "SPAD_WRITE_rows", "ACC_READ_rows", "ACC_WRITE_rows")],
+                         [1000, 10, 20, 30, 40])
+
     def test_missing_and_uncounted_shards_hide_only_their_own_range(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)

@@ -28,13 +28,15 @@ NPU_PREFIX = "npu."
 # Gap reasons (npu_summary) after which a tile posted there may have left no record at all.
 RECORD_GAPS = frozenset({"shard-missing", "no-counts-metadata"})
 # CommandRecords.result kernel rows: [ts, end, hart, posted, df, resadd, DMA read, DMA write, busy intervals,
-# i, j, k, pad_i, pad_j, pad_k, c, c_stride, full_c, five counts, unfinished]; conv/work: [ts, end, hart, posted,
+# i, j, k, pad_i, pad_j, pad_k, c, c_stride, full_c, five counts, flag bits]; conv/work: [ts, end, hart, posted,
 # five counts].
 TS, HART, POSTED, DF, RESADD, READ, WRITE, BUSY = 0, 2, 3, 4, 5, 6, 7, 8
 I, J, K, PAD_I, PAD_J, PAD_K, C, C_STRIDE, FULL_C = range(9, 18)
-COUNTS, UNFINISHED = slice(18, 23), 23
+COUNTS, FLAGS = slice(18, 23), 23
+UNFINISHED, FAULTED = 1, 2  # bits of the FLAGS column
 # Why a GEMM call is incomplete, in precedence order.
-INCOMPLETE_REASONS = ("partial-detail", "shard-missing", "no-counts-metadata", "unfinished", "ambiguous-tile")
+INCOMPLETE_REASONS = ("partial-detail", "shard-missing", "no-counts-metadata", "unfinished", "faulted",
+                      "ambiguous-tile")
 # DRAMPower's rank energy advances only at refresh, dump or power-state change, so a window shorter than 64 nominal
 # refresh intervals (tREFI 7.8 us, DDR3-1600) can read 0 while energy was consumed: its DRAM energy is not reported.
 SHORT_WINDOW_US = 64 * 7.8
@@ -503,12 +505,14 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
                 continue
             line = claim(t, row[HART])
             owned.append((None if line is None else occurrence(line), t, counts_of(row, COUNTS),
-                          (row[TS] * to_ticks, row[1] * to_ticks), bool(row[UNFINISHED])))
+                          (row[TS] * to_ticks, row[1] * to_ticks), bool(row[FLAGS] & UNFINISHED)))
             if line is None:
                 continue
             tiles.setdefault(line, []).append(row)
-            if row[UNFINISHED]:
+            if row[FLAGS] & UNFINISHED:
                 incomplete[line].add("unfinished")
+            if row[FLAGS] & FAULTED:
+                incomplete[line].add("faulted")
             incomplete[line].update(why for a, b, why in gaps if a <= t < b)
         for holder in view["placeholders"]:
             if holder["kind"] == "kernel":

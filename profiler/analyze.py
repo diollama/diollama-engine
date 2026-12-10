@@ -175,8 +175,10 @@ class CommandRecords:
             read = sum(size for name, _, _, size in spans if name == "DMA_READ")
             write = sum(size for name, _, _, size in spans if name == "DMA_WRITE")
             busy = union(self._exec[cid] + [[a, b] for _, a, b, _ in spans])
-            kernels.append([ts, stop, hart, posted, args.get("df"), args.get("resadd", 0), read, write, busy,
-                            *(args[key] for key in LOOP_GEOMETRY), *counts, int(cid in flagged)])
+            row = [ts, stop, hart, posted, args.get("df"), args.get("resadd", 0), read, write, busy,
+                   *(args[key] for key in LOOP_GEOMETRY), *counts,
+                   int(cid in flagged) | 2 * bool(args.get("faulted"))]  # flag bits: 1 unfinished, 2 faulted
+            kernels.append(row)
         return {"kernels": sorted(kernels, key=lambda row: row[0]), "conv": self.conv, "work": self.work,
                 "posts": self.posts, "placeholders": sorted(placeholders, key=lambda row: row["ts"]),
                 "counts": self.counts, "missing": missing}
