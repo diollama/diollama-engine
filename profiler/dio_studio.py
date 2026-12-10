@@ -2,6 +2,7 @@
 
 import csv
 import json
+import shutil
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from itertools import accumulate, pairwise
@@ -10,6 +11,7 @@ from pathlib import Path
 import dio_events
 import dio_report
 import gguf_tokens
+import sram_energy
 from analyze import length, load_stats, stat, union
 from llama_breakdown import COUNT_KEYS, aggregate, hardware_lanes, hardware_perfetto, npu_in, npu_view
 from npu_summary import trace_input
@@ -33,6 +35,18 @@ I, J, K, PAD_I, PAD_J, PAD_K, C, C_STRIDE, FULL_C = range(9, 18)
 COUNTS, UNFINISHED = slice(18, 23), 23
 # Why a GEMM call is incomplete, in precedence order.
 INCOMPLETE_REASONS = ("partial-detail", "shard-missing", "no-counts-metadata", "unfinished", "ambiguous-tile")
+# DRAMPower's rank energy advances only at refresh, dump or power-state change, so a window shorter than 64 nominal
+# refresh intervals (tREFI 7.8 us, DDR3-1600) can read 0 while energy was consumed: its DRAM energy is not reported.
+SHORT_WINDOW_US = 64 * 7.8
+CACTI = Path("/opt/diollama/bin/cacti")
+# SRAM row counters in llama_breakdown.COUNT_KEYS[1:] order, with the CACTI structure and per-row energy of each.
+SRAM_COUNTERS = {f"dio.counter.gemmini_{unit}_{op}_rows": (unit, f"{op}_pj")
+                 for unit in ("spad", "acc") for op in ("read", "write")}
+NODE_ROWS = dict(zip(COUNT_KEYS[1:], SRAM_COUNTERS, strict=True))
+# Why a node's SRAM energy is unavailable although its counts were recorded, in precedence order.
+NODE_SRAM_REASONS = ("unfinished-command", "unattributed-access", "crosses-range")
+ESTIMATED_KINDS = frozenset({"reused", "modeled"})
+DONOR_MISMATCH = "donor-boundary-mismatch"
 
 
 def _annotations(rows):
@@ -222,6 +236,103 @@ def _mean_counters(records, n):
     return {"counters": counters, **({"unavailable": unavailable} if unavailable else {})}
 
 
+class _Provenance:
+    """The sampled run's interval roles (`diollama-intervals.tsv`): which ticks are estimated (reused or modeled
+    windows) and how long each window lasted where it was measured (its source)."""
+
+    def __init__(self, intervals):
+        self.windows = sorted((w["begin"], w["end"], w["kind"], w.get("source_ticks")) for w in intervals or ())
+
+    def estimated(self, segments) -> bool:
+        return any(kind in ESTIMATED_KINDS and (max(a, lo) < min(b, hi) or lo <= a == b < hi)
+                   for a, b in segments for lo, hi, kind, _ in self.windows)
+
+    def source_ticks(self, segments) -> float:
+        """Measured length of the segments: inside a window its source length share, elsewhere its own length."""
+        total = 0.0
+        for a, b in segments:
+            total += b - a
+            for lo, hi, _, source in self.windows:
+                overlap = min(b, hi) - max(a, lo)
+                if overlap > 0 and source is not None and hi > lo:
+                    total += overlap * (source / (hi - lo) - 1)
+        return total
+
+
+class _Energy:
+    """Memory energy of counter windows: DRAM = the rank energy counter deltas; NPU SRAM = the row counter deltas
+    x CACTI per-row energy plus bank leakage x window time. A value that cannot be reported is absent and its
+    family has a reason (`no-counters`, `partial-detail`, `counter-gap`, the counter's unavailable reason,
+    `window-too-short` for DRAM, a CACTI reason for SRAM)."""
+
+    def __init__(self, keys, sram, scale, provenance):
+        self.dram_keys = [key for key in keys if dio_report.DRAM_ENERGY.fullmatch(key[0])]
+        self.sram_keys = [key for key in keys if key[0] in SRAM_COUNTERS]
+        self.coefficients, self.reason = sram
+        self.scale, self.provenance = scale, provenance
+        if self.coefficients is not None:
+            self.leak_mw = sum(self.coefficients[unit]["banks"] * self.coefficients[unit]["leak_mw_per_bank"]
+                               for unit in ("spad", "acc"))
+
+    @staticmethod
+    def _values(record, keys) -> tuple[dict, None] | tuple[None, str]:
+        """({counter: value summed over harts}, None) of one window record, else (None, why)."""
+        if not keys:
+            return None, "no-counters"
+        if record.get("counter_coverage", 1) < 1:
+            return None, "partial-detail"
+        values: dict = {}
+        for name, hart in keys:
+            if name in record.get("unavailable", {}):
+                return None, record["unavailable"][name]
+            value = record.get("counters", {}).get(name, {}).get(hart)
+            if value is None:  # a negative pair (report counter_gaps)
+                return None, "counter-gap"
+            values[name] = values.get(name, 0) + value
+        return values, None
+
+    def dram(self, record, segments):
+        values, why = self._values(record, self.dram_keys)
+        if values is None:
+            return None, why
+        if self.provenance.source_ticks(segments) * self.scale < SHORT_WINDOW_US:
+            return None, "window-too-short"
+        return sum(values.values()), None
+
+    def dynamic(self, rows) -> float:
+        """pJ of SRAM row accesses {counter name: rows}."""
+        return sum(rows.get(name, 0) * self.coefficients[unit][field] for name, (unit, field) in SRAM_COUNTERS.items())
+
+    def leakage(self, ticks) -> float:
+        return self.leak_mw * ticks * self.scale * 1e3  # mW x us = 1e3 pJ
+
+    def sram(self, record, segments):
+        values, why = self._values(record, self.sram_keys)
+        if values is None:
+            return None, why
+        if self.coefficients is None:
+            return None, self.reason
+        return self.dynamic(values) + self.leakage(sum(b - a for a, b in segments)), None
+
+    def window(self, items, n):
+        """Energy fields of a range from its windows [(counter record, segments)], means per step."""
+        out: dict = {"estimated": any(self.provenance.estimated(s) for _, s in items)}
+        sums, reasons = {"dram": 0.0, "sram": 0.0}, {}
+        for record, segments in items:
+            for family, measure in (("dram", self.dram), ("sram", self.sram)):
+                value, why = measure(record, segments)
+                if value is None:
+                    reasons.setdefault(family, why)
+                else:
+                    sums[family] += value
+        out.update({f"{family}_pj": sums[family] / n for family in ("dram", "sram") if family not in reasons})
+        if reasons:
+            out["reasons"] = reasons
+        else:
+            out["total_pj"] = out["dram_pj"] + out["sram_pj"]
+        return out
+
+
 def _keyed(layer, **fields):
     """A row's range keys: a layer whose end is unknown has no layer and says why."""
     if layer == dio_events.UNKNOWN_LAYER:
@@ -230,13 +341,16 @@ def _keyed(layer, **fields):
 
 
 def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, node_span, has_ops, windows,
-               geometry):
+               geometry, energy):
     """Report schema 2's range fields: per phase, means per step of every (layer, part, node, op) row, node,
     measured layer, outside-layers and part window, with phase and E2E totals, per-instant time splits, active
     cores and host stage times, and the NPU kernels by GEMM call shape. An occurrence crossing a layer or part edge
     is split there by time; its call counts where it begins. A value that cannot be measured is absent, never 0.
     `windows` is the run's dio_report.CounterWindows: trace-derived values of a range need detailed time there
-    and count only inside its detailed counter pairs."""
+    and count only inside its detailed counter pairs. `energy` (_Energy) gives every range its memory energy:
+    measured windows from their own counter deltas, nodes their trace-counted SRAM accesses and a time share of
+    their part's DRAM energy. Every value says whether an estimated (sampled) window contributed."""
+    provenance = energy.provenance
     origin, stop = bounds
     steps = result["steps"]
     per_phase = Counter(_phase(w["step"]) for w in steps)
@@ -363,7 +477,8 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
         return list(row[at]) if counted([(row[TS] * to_ticks,) * 2]) else None
 
     tiles, forced, incomplete = {}, set(), defaultdict(set)
-    stray, owned = [], []  # owned: (occurrence or None, post tick, counts or None)
+    # owned: (occurrence or None, post tick, counts or None, effect ticks (ts, end) or None, unfinished)
+    stray, owned = [], []
 
     def claim(t, hart):
         line, candidates = submitters.owner(t, hart)
@@ -387,7 +502,8 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
                 skipped.add(submitters.owner(t, row[HART])[0])
                 continue
             line = claim(t, row[HART])
-            owned.append((None if line is None else occurrence(line), t, counts_of(row, COUNTS)))
+            owned.append((None if line is None else occurrence(line), t, counts_of(row, COUNTS),
+                          (row[TS] * to_ticks, row[1] * to_ticks), bool(row[UNFINISHED])))
             if line is None:
                 continue
             tiles.setdefault(line, []).append(row)
@@ -400,12 +516,17 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
                 if (line := claim(t, holder["hart"])) is not None:
                     forced.add(line)
                     incomplete[line].add("unfinished")
+                    owned.append((occurrence(line), t, None, None, True))
+            else:  # an accepted standalone command cut before it retired
+                t = (holder["ts"] if holder["posted"] is None else holder["posted"]) * to_ticks
+                owned.append((active(holder["hart"], t), t, None, None, True))
         for row in (*view["conv"], *view["work"]):
             if contributing is None or _inside(contributing, row[TS] * to_ticks):
                 t = posted(row)
-                owned.append((active(row[HART], t), t, counts_of(row, slice(4, 9))))
+                owned.append((active(row[HART], t), t, counts_of(row, slice(4, 9)),
+                              (row[TS] * to_ticks, row[1] * to_ticks), False))
         for t, hart in view["posts"]:
-            owned.append((active(hart, t * to_ticks), t * to_ticks, None))
+            owned.append((active(hart, t * to_ticks), t * to_ticks, None, None, False))
         # A submission over a range without records may have posted tiles that left none.
         for listed in submitters.lanes.values():
             for a, b, line in listed:
@@ -448,7 +569,7 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
             else:
                 node = above["name"].removeprefix(dio_report.NODE_PREFIX)
         call = {"phase": _phase(step), "step": step, "layer": layer, "part": part, "node": node, "op": op,
-                "begin": span["begin"]}
+                "begin": span["begin"], "estimated": provenance.estimated([(span["begin"], span["end"])])}
         why = next((r for r in INCOMPLETE_REASONS if r in incomplete.get(line, ())), None)
         if why is not None:
             call["reason"] = why
@@ -555,11 +676,13 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
         return tree
 
     rows, nodes = {}, {}
+    node_pieces = defaultdict(list)  # (step, part): [(occurrence, lo, hi, node key)]
     for i, (span, node, op) in enumerate(occurrences):
         for (_, _, step, layer, part), lo, hi in pieces(span["begin"], span["end"]):
             if step is None:
                 continue
             phase = _phase(step)
+            node_pieces[(step, part)].append((i, lo, hi, (phase, layer, part, node)))
             row = rows.setdefault((phase, layer, part, node, op), {
                 "us": 0, "calls": 0, "segments": [], "hw": Counter(), "traced": True,
                 "partition": Counter(), "inclusive": Counter()})
@@ -581,25 +704,45 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
             entry["calls"] += lo == span["begin"]
             entry["segments"].append((lo, hi))
             entry["traced"] &= found is not None
+            if found is None:
+                entry.setdefault("why", row["why"])
+
+    def located(i, t):
+        """The range of node occurrence i (None: of no node) at tick t, clamped to the occurrence's span."""
+        if i is None:
+            return where(t)
+        span = occurrences[i][0]
+        return where(min(max(t, span["begin"]), span["end"]), end=t >= span["end"] > span["begin"])
 
     # Command counts (MACs, SRAM rows) of the node occurrence that owns each command, at its post time; commands
-    # without a unique owner go to their part's unattributed counts.
-    node_counts, part_stray = defaultdict(Counter), defaultdict(Counter)
-    for i, t, counts in owned:
-        if counts is None:
-            continue
-        span, node, op = occurrences[i] if i is not None else (None, None, None)
-        if span is not None:
-            found = where(min(max(t, span["begin"]), span["end"]), end=t >= span["end"] > span["begin"])
-        else:
-            found = where(t)
+    # without a unique owner go to their part's unattributed counts. Ownership says whose command ran, not when it
+    # touched SRAM: a node's SRAM energy is not reported where one of its commands was cut before retiring, where
+    # SRAM accesses it may own went to no node, or where a command's effect left the range it was posted in.
+    node_counts, part_stray, node_flags = defaultdict(Counter), defaultdict(Counter), defaultdict(set)
+    for i, t, counts, effect, unfinished in owned:
+        found = located(i, t)
         if found is None or found[2] is None:
             continue
         _, _, step, layer, part = found
-        if span is not None:
-            node_counts[(_phase(step), layer, part, node, op)].update(dict(zip(COUNT_KEYS, counts)))
-        else:
-            part_stray[(_phase(step), layer, part)].update(dict(zip(COUNT_KEYS, counts)))
+        accesses = counts is not None and any(counts[1:])
+        if i is None:
+            if counts is not None:
+                part_stray[(_phase(step), layer, part)].update(dict(zip(COUNT_KEYS, counts)))
+            if accesses or unfinished:
+                for j in {j for hart in lane_reach if (j := active(hart, t)) is not None}:
+                    if (near := located(j, t)) is not None and near[2] is not None:
+                        node_flags[(_phase(near[2]), near[3], near[4], occurrences[j][1])].add(
+                            "unfinished-command" if unfinished else "unattributed-access")
+            continue
+        _, node, op = occurrences[i]
+        key = (_phase(step), layer, part, node)
+        if unfinished:
+            node_flags[key].add("unfinished-command")
+        if accesses and effect is not None and any(
+                (r[2], r[3], r[4]) != (step, layer, part) for r, _, _ in pieces(*effect)):
+            node_flags[key].add("crosses-range")
+        if counts is not None:
+            node_counts[(*key, op)].update(dict(zip(COUNT_KEYS, counts)))
 
     first_state = min((lane[0][0] for lane in cores.values() if lane), default=None)
     running = {hart: dio_report._Intervals([(a, b) for a, b, state in lane if state == "run"])
@@ -612,7 +755,8 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
     structure, op_cores, op_stages = defaultdict(list), defaultdict(list), defaultdict(list)
     for (phase, layer, part, node, op), row in rows.items():
         n = per_phase[phase]
-        out = _keyed(layer, part=part, node=node, op=op, us=row["us"] * scale / n, calls=row["calls"] / n)
+        out = _keyed(layer, part=part, node=node, op=op, us=row["us"] * scale / n, calls=row["calls"] / n,
+                     estimated=provenance.estimated(row["segments"]))
         if row["traced"]:
             hw = {key: value / n for key, value in row["hw"].items()}
             out.update(cpu_us=out["us"] - hw["npu_busy_us"], **hw)
@@ -648,12 +792,72 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
             cores_row["reason"] = "no-time"
         op_cores[phase].append(cores_row)
 
+    # Node DRAM energy, per part occurrence before aggregation: the part's energy is spread uniformly over its
+    # duration and each instant's share divided equally among the node occurrences active then (on any hart);
+    # instants without one stay the part's (`dram_unattributed_pj`).
+    node_dram, node_dram_why, part_dram_stray = Counter(), {}, Counter()
+    for (_, part), listed in node_pieces.items():
+        if part is None:
+            for *_, key in listed:
+                node_dram_why.setdefault(key, "no-part-window")
+    for w in steps:
+        for found in w["parts"]:
+            a, b = found["begin_tick"], found["end_tick"]
+            layer = dio_events.UNKNOWN_LAYER if found.get("reason") == LAYER_END_UNKNOWN else found["layer"]
+            part_key = (_phase(w["step"]), layer, found["part"])
+            inside = [(max(lo, a), min(hi, b), key) for _, lo, hi, key in node_pieces[(w["step"], found["part"])]
+                      if lo < b and a < hi]
+            value, why = energy.dram(found, [(a, b)])
+            if value is None:
+                for *_, key in inside:
+                    node_dram_why.setdefault(key, why)
+                continue
+            if a == b:
+                part_dram_stray[part_key] += value
+                continue
+            for x, y in pairwise(sorted({a, b, *(t for lo, hi, _ in inside for t in (lo, hi))})):
+                share = value * (y - x) / (b - a)
+                holders = [key for lo, hi, key in inside if lo <= x and y <= hi]
+                for key in holders:
+                    node_dram[key] += share / len(holders)
+                if not holders:
+                    part_dram_stray[part_key] += share
+
+    def node_energy(key, entry, covered, counts, n):
+        """A node's energy: its DRAM share; SRAM = the accesses of the commands it owns x per-row energy plus
+        leakage over its time, only when its counts were recorded in wholly detailed time and nothing it may own
+        is unaccounted for."""
+        out: dict = {"estimated": provenance.estimated(covered)}
+        reasons = {}
+        if key in node_dram_why:
+            reasons["dram"] = node_dram_why[key]
+        else:
+            out.update(dram_pj=node_dram[key] / n, dram_apportioned=True)
+        flags = [why for why in NODE_SRAM_REASONS if why in node_flags.get(key, ())]
+        if not entry["traced"]:
+            reasons["sram"] = "partial-detail" if entry.get("why") == "partial-detail" else "no-trace-counts"
+        elif counts is None:
+            reasons["sram"] = "no-trace-counts"
+        elif flags:
+            reasons["sram"] = flags[0]
+        elif energy.coefficients is None:
+            reasons["sram"] = energy.reason
+        else:
+            rows = {name: counts[field] for field, name in NODE_ROWS.items()}
+            out["sram_pj"] = (energy.dynamic(rows) + energy.leakage(sum(b - a for a, b in covered))) / n
+        if reasons:
+            out["reasons"] = reasons
+        else:
+            out["total_pj"] = out["dram_pj"] + out["sram_pj"]
+        return out
+
     structure_nodes = defaultdict(list)
     for (phase, layer, part, node), entry in nodes.items():
         n = per_phase[phase]
         covered = [tuple(s) for s in union([list(s) for s in entry["segments"]])]
         row = _keyed(layer, part=part, node=node, us=sum(b - a for a, b in covered) * scale / n,
-                     calls=entry["calls"] / n, split=split(covered, n))
+                     calls=entry["calls"] / n, split=split(covered, n), estimated=provenance.estimated(covered))
+        counts = None
         if entry["traced"] and counted(covered):
             counts = Counter()
             for (p, l, pa, nd, _), found in node_counts.items():
@@ -663,12 +867,17 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
         if view is not None and (why := kernel_reason(
                 covered, lambda c: (c["phase"], c["layer"], c["part"], c["node"]) == (phase, layer, part, node))):
             row["kernel_reason"] = why
+        row["energy"] = node_energy((phase, layer, part, node), entry, covered, counts, n)
         structure_nodes[phase].append(row)
 
-    def window(segments, n, records, owns, stray_key=None):
-        """A range's time, hardware values (`trace: false` and why where not reportable), counters, split, why its
-        kernel totals are unavailable and, for a part (`stray_key`), the commands no node owns."""
-        out = {"us": sum(b - a for a, b in segments) * scale / n}
+    def window(segments, n, records, owns, items, stray_key=None):
+        """A range's time, hardware values (`trace: false` and why where not reportable), counters, energy of its
+        counter windows `items` [(record, segments)], split, why its kernel totals are unavailable and, for a part
+        (`stray_key`), the commands and DRAM energy no node owns."""
+        out = {"us": sum(b - a for a, b in segments) * scale / n, "estimated": provenance.estimated(segments),
+               "energy": energy.window(items, n)}
+        if stray_key is not None and "dram_pj" in out["energy"]:
+            out["energy"]["dram_unattributed_pj"] = part_dram_stray[stray_key] / n
         found = hardware(segments)
         if found is None:
             out["trace"] = False
@@ -687,6 +896,7 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
     # Measured layer windows, the outside-layers windows and part windows of every step, from the counter
     # protocol's windows (dio_report), so time, busy and counters cover the same ticks.
     layer_windows, part_windows = defaultdict(lambda: ([], [])), defaultdict(lambda: ([], []))
+    items = defaultdict(list)  # counter windows [(record, segments)] per layer or part key
     unknown = set()
     for w in steps:
         phase = _phase(w["step"])
@@ -697,6 +907,7 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
             if "reason" not in row:
                 segments.append((row["measured_begin_tick"], row["measured_end_tick"]))
                 records.append(row)
+                items[(phase, row["layer"])].append((row, [segments[-1]]))
         outside = w.get("outside_layers")
         if outside is not None:
             if "reason" in outside:
@@ -705,11 +916,13 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
             if "reason" not in outside:
                 segments.extend(tuple(s) for s in outside["segments"])
                 records.append(outside)
+                items[(phase, None)].append((outside, [tuple(s) for s in outside["segments"]]))
         for row in w["parts"]:
             layer = dio_events.UNKNOWN_LAYER if row.get("reason") == LAYER_END_UNKNOWN else row["layer"]
             segments, records = part_windows[(phase, layer, row["part"])]
             segments.append((row["begin_tick"], row["end_tick"]))
             records.append(row)
+            items[(phase, layer, row["part"])].append((row, [segments[-1]]))
     structure_layers, structure_parts = defaultdict(list), defaultdict(list)
     for (phase, layer), (segments, records) in layer_windows.items():
         if (phase, layer) in unknown:
@@ -717,22 +930,40 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
         else:
             structure_layers[phase].append({"layer": layer, **window(
                 segments, per_phase[phase], records,
-                lambda c, key=(phase, layer): (c["phase"], c["layer"]) == key)})
+                lambda c, key=(phase, layer): (c["phase"], c["layer"]) == key, items[(phase, layer)])})
     for (phase, layer, part), (segments, records) in part_windows.items():
         structure_parts[phase].append(_keyed(layer, part=part, **window(
             segments, per_phase[phase], records,
-            lambda c, key=(phase, layer, part): (c["phase"], c["layer"], c["part"]) == key, (phase, layer, part))))
+            lambda c, key=(phase, layer, part): (c["phase"], c["layer"], c["part"]) == key,
+            items[(phase, layer, part)], (phase, layer, part))))
 
     totals = {}
     for phase, n in per_phase.items():
-        segments = [(w["begin_tick"], w["end_tick"]) for w in steps if _phase(w["step"]) == phase]
-        totals[phase] = {**window(segments, 1, None, lambda c, key=phase: c["phase"] == key), "tokens": n, "steps": n}
+        mine = [w for w in steps if _phase(w["step"]) == phase]
+        segments = [(w["begin_tick"], w["end_tick"]) for w in mine]
+        totals[phase] = {**window(segments, 1, None, lambda c, key=phase: c["phase"] == key,
+                                  [(w, [s]) for w, s in zip(mine, segments)]), "tokens": n, "steps": n}
+    totals_e2e = {**window([(origin, stop)], 1, None, lambda c: True, [(result["e2e"], [(origin, stop)])]),
+                  "tokens": len(steps)}
+    # The run's energy: E2E (roi_begin to roi_end, including the time before step 0) and phase means per step
+    # (the phase totals hold the sums over its steps).
+    e2e = totals_e2e["energy"]
+    summary = {f"e2e_{field}": e2e[field] for field in ("dram_pj", "sram_pj", "total_pj") if field in e2e}
+    summary["estimated"] = e2e["estimated"]
+    for field in ("dram_pj", "sram_pj", "total_pj"):
+        summary[field] = {phase: total["energy"][field] / total["steps"] for phase, total in totals.items()
+                          if field in total["energy"]}
+    if "reasons" in e2e:
+        summary["reasons"] = e2e["reasons"]
+    if energy.coefficients is not None:
+        summary["coefficients"] = energy.coefficients
     out = {
+        "energy": summary,
         "structure": dict(structure), "structure_nodes": dict(structure_nodes),
         "structure_layers": dict(structure_layers), "structure_parts": dict(structure_parts),
         "layer_count": max((len(w["layers"]) for w in steps), default=0),
         "totals": totals,
-        "totals_e2e": {**window([(origin, stop)], 1, None, lambda c: True), "tokens": len(steps)},
+        "totals_e2e": totals_e2e,
         "op_stages": dict(op_stages),
         "stages_unattributed_us": {phase: ticks * scale / per_phase[phase] for phase, ticks in unattributed.items()},
     }
@@ -773,7 +1004,10 @@ def _kernel_fields(calls, stray, where, per_phase):
     kernels = defaultdict(list)
     for (phase, layer, part, node, op, shape), members in groups.items():
         n = per_phase[phase]
-        row = _keyed(layer, part=part, node=node, op=op, shape=shape, rebuilt=members[0]["rebuilt"])
+        row = _keyed(layer, part=part, node=node, op=op, shape=shape, rebuilt=members[0]["rebuilt"],
+                     estimated=any(c["estimated"] for c in calls
+                                   if (c["phase"], c["layer"], c["part"], c["node"], c["op"]) ==
+                                   (phase, layer, part, node, op)))
         if (why := broken.get((phase, layer, part, node, op))) is not None:
             kernels[phase].append({**row, "incomplete": True, "kernel_reason": why})
             continue
@@ -787,12 +1021,16 @@ def _kernel_fields(calls, stray, where, per_phase):
     for (phase, layer, part, node, op), why in broken.items():
         if not any(key[:5] == (phase, layer, part, node, op) for key in groups):
             kernels[phase].append({**_keyed(layer, part=part, node=node, op=op, shape=None), "incomplete": True,
-                                   "kernel_reason": why})
+                                   "kernel_reason": why, "estimated": any(
+                                       c["estimated"] for c in calls
+                                       if (c["phase"], c["layer"], c["part"], c["node"], c["op"]) ==
+                                       (phase, layer, part, node, op))})
 
     kernel_calls = defaultdict(list)
     for call in calls:
         entry = {**_keyed(call["layer"], part=call["part"], node=call["node"], op=call["op"]),
-                 "shape": call.get("shape"), "step": call["step"], "complete": "reason" not in call}
+                 "shape": call.get("shape"), "step": call["step"], "complete": "reason" not in call,
+                 "estimated": call["estimated"]}
         entry.setdefault("reason", None)
         if "reason" in call:
             entry["reason"] = call["reason"]
@@ -808,7 +1046,7 @@ def _kernel_fields(calls, stray, where, per_phase):
             by_shape[None].append(call)  # all shapes of the range
         out = []
         for shape, members in by_shape.items():
-            entry = {"shape": shape, "calls": len(members),
+            entry = {"shape": shape, "calls": len(members), "estimated": any(c["estimated"] for c in members),
                      "busy_us": length(union([list(s) for c in members for s in c["busy"]])),
                      "DMA_READ_bytes": sum(c["DMA_READ_bytes"] for c in members),
                      "DMA_WRITE_bytes": sum(c["DMA_WRITE_bytes"] for c in members)}
@@ -846,10 +1084,36 @@ def _kernel_fields(calls, stray, where, per_phase):
     }
 
 
+def _donor_mismatch(result, ticks):
+    """A window edge at a reconstructed tick where the donor took no snapshot (layer_merge's `mismatch_ticks`) has
+    no boundary snapshot because the donor's parts differ: say so instead of `no-boundary-snapshot`."""
+    if not ticks:
+        return
+    windows = [(result["e2e"], [(result["roi"]["begin"], result["roi"]["end"])])]
+    for w in result["steps"]:
+        windows.append((w, [(w["begin_tick"], w["end_tick"])]))
+        windows += [(row, [(row["measured_begin_tick"], row["measured_end_tick"])]) for row in w["layers"]
+                    if "measured_begin_tick" in row]
+        windows += [(row, [(row["begin_tick"], row["end_tick"])]) for row in w["parts"]]
+        if "segments" in w.get("outside_layers", {}):
+            windows.append((w["outside_layers"], w["outside_layers"]["segments"]))
+    for record, segments in windows:
+        if any(t in ticks for segment in segments for t in segment):
+            unavailable = record.get("unavailable", {})
+            for name, why in unavailable.items():
+                if why == "no-boundary-snapshot":
+                    unavailable[name] = DONOR_MISMATCH
+
+
 def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | None = None,
-          ticks_per_second: int = 10**12, run_hardware: dict | None = None):
+          ticks_per_second: int = 10**12, run_hardware: dict | None = None, *,
+          sram: tuple[dict | None, str | None] = (None, "cacti-missing"), intervals: list[dict] | None = None,
+          step0_baseline: dict[str, dict[int, int]] | None = None):
     """Return (report, timeline), preserving Studio's legacy display fields where measurable. `run_hardware` is
-    the run request's hardware section, carried into the report as the run's geometry."""
+    the run request's hardware section, carried into the report as the run's geometry; `sram` the SRAM energy
+    coefficients or why there are none (sram_energy.coefficients); `intervals` a sampled run's window roles
+    (`diollama-intervals.tsv`: begin, end, kind, source_ticks, mismatch_ticks) and `step0_baseline` the target's
+    counts before its first step (dio_report.report)."""
     problems = dio_events.validate([row for row in rows if row.kind != "layer" or row.hart == 0])
     if problems:
         raise dio_events.FormatError(problems[0])
@@ -859,7 +1123,8 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     part_spans = sorted((s for s in logical_spans if s.hart == 0 and s.step is not None
                          and s.name.startswith(dio_report.PART_PREFIX)), key=lambda s: (s.begin, s.end))
     measured, owners = dio_events.measured_layers(part_spans, layers)
-    counter_windows = dio_report.CounterWindows(rows, dio_report._reconstructed(rows))
+    reconstruction = step0_baseline is not None or dio_report._reconstructed(rows)
+    counter_windows = dio_report.CounterWindows(rows, reconstruction)
     geometry = ((run_hardware or {}).get("npu") or {}).get("geometry") or {}
     owner_of = {(s.name, s.begin, s.end): owner for s, owner in zip(part_spans, owners)}
     origin, stop = dio_events.roi_bounds(rows)
@@ -870,7 +1135,14 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         for hart, spans_us in view["waits_by_hart"].items()
     } if view is not None else {}
     cores = dio_events.core_intervals(rows, (origin, stop), waits)
-    result = dio_report.report(rows, ticks_per_second, cores=cores)
+    result = dio_report.report(rows, ticks_per_second, cores=cores, step0_baseline=step0_baseline)
+    _donor_mismatch(result, {t for w in intervals or () for t in w.get("mismatch_ticks", ())})
+    if reconstruction and not result["steps"]:
+        # The target's counts exist only at step and roi_end markers; E2E is the sum of the steps.
+        for name in dio_report.TARGET_COUNTERS & {key[0] for key in counter_windows.keys}:
+            result["e2e"].setdefault("unavailable", {})[name] = "no-steps"
+    provenance = _Provenance(intervals)
+    energy = _Energy(counter_windows.keys, sram, scale, provenance)
     spans, tokens = _annotations(rows)
 
     def at(tick: int) -> float:
@@ -896,8 +1168,8 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     opened = defaultdict(list)
     for s in logical:
         opened[(s["hart"], s["name"])].append((s["begin"], s["end"]))
-    for intervals in opened.values():
-        intervals.sort()
+    for listed in opened.values():
+        listed.sort()
 
     def repeated(span) -> bool:
         intervals = opened.get((span["hart"], span["name"].removesuffix(dio_events.TEAM_SUFFIX)), [])
@@ -952,6 +1224,7 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         nodes = by_step[index]
         steps.append({
             **step, "phase": phase, "token": tokens.get(index), "nodes": len(nodes),
+            "estimated": provenance.estimated([(step["begin_tick"], step["end_tick"])]),
             "cycles": counters.get("dio.counter.cycles", {}).get(0),
             "insts": counters.get("dio.counter.insts", {}).get(0),
             "gemmini_commands": counters.get("dio.counter.gemmini_commands", {}).get(0),
@@ -974,6 +1247,12 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     for stage in quantize.values():
         stage[2].sort(key=lambda child: -child[1])
 
+    # TTFT and TPOT are estimated when a reused or modeled window overlaps the token intervals they come from.
+    marks = [row.tick for row in rows if row.kind == "mark" and row.name == dio_report.TOKEN_MARK]
+    estimated = {
+        "ttft_estimated": provenance.estimated([(origin, marks[0])]) if marks else None,
+        "tpot_estimated": provenance.estimated(list(pairwise(marks))) if len(marks) > 1 else None,
+    }
     common = {"format": FORMAT, "schema_version": 1, "has_trace": view is not None, "metrics": result["metrics"]}
     report = {
         **result, **common, "schema_version": SCHEMA_VERSION, "meta": {}, "steps": steps, "tables": tables,
@@ -981,9 +1260,9 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         "slowest": [{k: node.get(k) for k in
                      ("node", "name", "op", "kind", "layer", "shape", "us", "npu_busy_us", "label")} for node in slowest],
         "text": _printed_text(simout, prefix),
-        **({"hardware": run_hardware} if run_hardware is not None else {}),
+        **({"hardware": run_hardware} if run_hardware is not None else {}), **estimated,
         **_structure(spans, result, measured, part_spans, view, cores, (origin, stop), scale, node_span, has_ops,
-                     counter_windows, geometry),
+                     counter_windows, geometry, energy),
     }
     # A layer ends with its last repeating part when it also holds a part that does not repeat in that step (e.g.
     # the output head), else at the next marker (dio_events.measured_layers).
@@ -1037,18 +1316,36 @@ def write_reports(run: Path, prefix: str, model: Path | None = None, prompt: str
     # summary.json does not exist yet when the report runs; the request carries the run's hardware.
     request = run / "request.json"
     hardware = json.loads(request.read_text()).get("hardware") if request.is_file() else None
-    report, timeline = build(dio_events.parse(dio_events.event_path(run)),
-                             simout.read_text(errors="replace") if simout.is_file() else "",
-                             prefix, trace_input(run), freq, hardware)
-    add_text(report, model, prefix, prompt)
-    origin = report["roi"]["begin"] * (1e6 / freq)
-    events = hardware_perfetto(timeline, origin)
+    geometry = ((hardware or {}).get("npu") or {}).get("geometry")
+    if geometry is None:
+        sram = None, "no-geometry"
+    else:
+        cacti = CACTI if CACTI.is_file() else shutil.which("cacti")
+        sram = sram_energy.coefficients(geometry, Path(cacti) if cacti else None, run)
     provenance = run / "diollama-intervals.tsv"
-    if (run / "sampling-status.json").is_file():
-        report["sampling"] = json.loads((run / "sampling-status.json").read_text())
+    windows, intervals, baseline = [], None, None
     if provenance.is_file():
         with provenance.open() as stream:
             windows = list(csv.DictReader(stream, delimiter="\t"))
+        # Sidecars before source lengths and the step-0 baseline lack those columns.
+        intervals = [{"begin": int(w["begin"]), "end": int(w["end"]), "kind": w["kind"],
+                      "source_ticks": int(w["source_ticks"]) if w.get("source_ticks") else None,
+                      "mismatch_ticks": [int(t) for t in (w.get("mismatch_ticks") or "").split(",") if t]}
+                     for w in windows]
+        found = next((w["step0_baseline"] for w in windows if w.get("step0_baseline")), None)
+        if found:  # JSON object keys are strings; dio_report keys harts by int
+            baseline = {name: {int(hart): count for hart, count in harts.items()}
+                        for name, harts in json.loads(found).items()}
+    report, timeline = build(dio_events.parse(dio_events.event_path(run)),
+                             simout.read_text(errors="replace") if simout.is_file() else "",
+                             prefix, trace_input(run), freq, hardware, sram=sram, intervals=intervals,
+                             step0_baseline=baseline)
+    add_text(report, model, prefix, prompt)
+    origin = report["roi"]["begin"] * (1e6 / freq)
+    events = hardware_perfetto(timeline, origin)
+    if (run / "sampling-status.json").is_file():
+        report["sampling"] = json.loads((run / "sampling-status.json").read_text())
+    if windows:
         total = sum(int(w["end"]) - int(w["begin"]) for w in windows)
         detailed = sum(int(w["end"]) - int(w["begin"]) for w in windows if w["kind"] == "detailed")
         report["sampling"] = {"mode": "layer", "estimated": detailed < total,

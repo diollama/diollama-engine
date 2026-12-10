@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app" / "studio"))
 import dio_events
+import dio_report
 import dio_studio
 import llama_breakdown
 from analyze import HART_TID_BASE
@@ -603,9 +604,9 @@ class StructureTest(unittest.TestCase):
         rows = ordered([(0, 0, "roi_begin", "dio.roi"), (1, 0, "step", "dio.step"), (30, 0, "roi_end", "dio.roi")],
                        spans((10, 20, "dio.node.custom"), (12, 14, "npu.submit")))
         report, _ = self.build(rows)
-        self.assertEqual(report["structure_nodes"]["prefill"],
-                         [{"layer": None, "part": None, "node": "custom", "us": 10, "calls": 1,
-                           "split": report["structure_nodes"]["prefill"][0]["split"]}])
+        keys = ("layer", "part", "node", "us", "calls")
+        self.assertEqual([{k: row[k] for k in keys} for row in report["structure_nodes"]["prefill"]],
+                         [{"layer": None, "part": None, "node": "custom", "us": 10, "calls": 1}])
         self.assertEqual([(r["node"], r["op"]) for r in report["structure"]["prefill"]], [("custom", None)])
         self.assertEqual(report["op_stages"], {})
 
@@ -1223,3 +1224,392 @@ class KernelTest(unittest.TestCase):
         self.assertEqual(report["kernels"], {})
         self.assertEqual(report["trace_coverage"]["e2e"], False)
         self.assertEqual(report["totals_e2e"]["kernel_reason"], "no-trace-counts")
+
+
+DRAM = C + "dram_rank0_energy_pj"
+SRAM_ROWS = tuple(C + f"gemmini_{unit}_{op}_rows" for unit in ("spad", "acc") for op in ("read", "write"))
+COEFFICIENTS = {"source": "CACTI 6.5", "node_nm": 22, "cell": "itrs-lstp",
+                "spad": {"read_pj": 2.0, "write_pj": 3.0, "leak_mw_per_bank": 0.001, "banks": 4},
+                "acc": {"read_pj": 5.0, "write_pj": 7.0, "leak_mw_per_bank": 0.003, "banks": 2}}
+LEAK = 10  # pJ per us: (4 x 0.001 + 2 x 0.003) mW
+NO_ROWS = (0, 0, 0, 0)
+
+
+def snapshot(tick, dram, rows=NO_ROWS, detailed=None):
+    """One recorder snapshot: DRAM rank 0 energy and the SRAM rows (spad read/write, acc read/write)."""
+    out = [(tick, 0, "counter", DRAM, dram), *((tick, 0, "counter", name, v) for name, v in zip(SRAM_ROWS, rows))]
+    return out + ([(tick, 0, "counter", C + "detailed", detailed)] if detailed is not None else [])
+
+
+def measured(marks, *activity):
+    """Marker groups (tick, kind, name, value, dram, rows) with the snapshot the recorder writes after the marker
+    (before it for roi_end), and activity rows; at one tick activity span ends come first, then markers."""
+    keyed = []
+    for tick, kind, name, value, dram, rows in marks:
+        group = [(tick, 0, kind, name, value)]
+        group = [*snapshot(tick, dram, rows), *group] if kind == "roi_end" else [*group, *snapshot(tick, dram, rows)]
+        keyed += [(1, row) for row in group]
+    keyed += [(0 if row[2] == "span_end" else 2, row) for row in activity]
+    keyed.sort(key=lambda item: (item[1][0], item[0]))
+    return events(*(row for _, row in keyed))
+
+
+def part_run(end, dram, rows=NO_ROWS, *activity, begin=0):
+    """roi_begin and step 0 at 0, one part p from `begin` to `end` holding all the energy, roi_end at `end`."""
+    return measured([(0, "roi_begin", "dio.roi", 0, 0, NO_ROWS), (0, "step", "dio.step", 0, 0, NO_ROWS),
+                     (begin, "span_begin", "dio.part.p", 0, 0, NO_ROWS), (end, "span_end", "dio.part.p", 0, dram, rows),
+                     (end, "roi_end", "dio.roi", 0, dram, rows)], *activity)
+
+
+def work(ts, posted, name="MVOUT", hart=0, dur=1, rows=NO_ROWS, **args):
+    return {"ph": "X", "name": name, "tid": 2, "ts": ts, "dur": dur, "args": {
+        "command_id": next(COMMAND_IDS), "hart": hart, "parent_id": 0, "posted": posted, "macs": 0,
+        **dict(zip(("spad_reads", "spad_writes", "acc_reads", "acc_writes"), rows)), **args}}
+
+
+class EnergyTest(unittest.TestCase):
+    """Report schema 2: memory energy, DRAM + NPU SRAM (todo 11)."""
+
+    def build(self, rows, trace=None, *, sram=(COEFFICIENTS, None), counts=True, view=None, **kwargs):
+        if trace is None:
+            return dio_studio.build(rows, "", "", None, TPS, HARDWARE, sram=sram, **kwargs)[0]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "trace.json"
+            path.write_text(json.dumps([*(TRACKS if counts else TRACKS[:2]), *trace]))
+            if view is not None:
+                path = view(path)
+            return dio_studio.build(rows, "", "", path, TPS, HARDWARE, sram=sram, **kwargs)[0]
+
+    @staticmethod
+    def find(rows, **keys):
+        found = [row for row in rows if all(row.get(k) == v for k, v in keys.items())]
+        assert len(found) == 1, (keys, found)
+        return found[0]
+
+    def two_layers(self, **kwargs):
+        """L0 = attn [0, 1000], L1 = attn [1000, 2000], then output [2000, 3000]; DRAM 1000, 2000 and 600 pJ;
+        100 SPAD reads in L0, 200 SPAD reads and 50 ACC writes in L1, 20 ACC reads in output."""
+        r0, r1, r2 = (100, 0, 0, 0), (300, 0, 0, 50), (300, 0, 20, 50)
+        rows = measured([(0, "roi_begin", "dio.roi", 0, 0, NO_ROWS), (0, "step", "dio.step", 0, 0, NO_ROWS),
+                         (0, "layer", "dio.layer", 0, 0, NO_ROWS), (0, "span_begin", "dio.part.attn", 0, 0, NO_ROWS),
+                         (1000, "span_end", "dio.part.attn", 0, 1000, r0), (1000, "layer", "dio.layer", 1, 1000, r0),
+                         (1000, "span_begin", "dio.part.attn", 0, 1000, r0),
+                         (2000, "span_end", "dio.part.attn", 0, 3000, r1),
+                         (2000, "span_begin", "dio.part.output", 0, 3000, r1),
+                         (3000, "span_end", "dio.part.output", 0, 3600, r2), (3000, "roi_end", "dio.roi", 0, 3600, r2)])
+        return self.build(rows, **kwargs)
+
+    def test_window_energy_is_exact_and_layers_plus_outside_equal_the_step(self) -> None:
+        report = self.two_layers()
+        layers = {row["layer"]: row["energy"] for row in report["structure_layers"]["prefill"]}
+        self.assertEqual(layers[0], {"estimated": False, "dram_pj": 1000, "sram_pj": 100 * 2 + LEAK * 1000,
+                                     "total_pj": 1000 + 10200})
+        self.assertEqual((layers[1]["dram_pj"], layers[1]["sram_pj"]), (2000, 200 * 2 + 50 * 7 + LEAK * 1000))
+        self.assertEqual((layers[None]["dram_pj"], layers[None]["sram_pj"]), (600, 20 * 5 + LEAK * 1000))
+        step = report["totals"]["prefill"]["energy"]
+        self.assertEqual((step["dram_pj"], step["sram_pj"]), (3600, 300 * 2 + 50 * 7 + 20 * 5 + LEAK * 3000))
+        self.assertEqual(sum(e["dram_pj"] for e in layers.values()), step["dram_pj"])
+        self.assertEqual(sum(e["sram_pj"] for e in layers.values()), step["sram_pj"])
+        energy = report["energy"]
+        self.assertEqual((energy["e2e_dram_pj"], energy["e2e_sram_pj"], energy["e2e_total_pj"]),
+                         (3600, 31050, 34650))
+        self.assertEqual((energy["dram_pj"], energy["sram_pj"]), ({"prefill": 3600}, {"prefill": 31050}))
+        self.assertEqual(energy["coefficients"], COEFFICIENTS)
+        self.assertNotIn("reasons", energy)
+        # The increment inside the output part is outside layers and in that part, not in the last layer.
+        self.assertEqual(self.find(report["structure_parts"]["prefill"], part="output")["energy"]["dram_pj"], 600)
+        self.assertEqual(self.find(report["structure_parts"]["prefill"], part="attn", layer=1)["energy"]["dram_pj"],
+                         2000)
+
+    def test_no_counters_and_no_coefficients_say_why(self) -> None:
+        rows, _ = structure_layout()
+        report = self.build(rows)
+        self.assertEqual(report["energy"]["reasons"], {"dram": "no-counters", "sram": "no-counters"})
+        for key in ("e2e_dram_pj", "e2e_sram_pj", "e2e_total_pj"):
+            self.assertNotIn(key, report["energy"])
+        layer = report["structure_layers"]["decode"][0]["energy"]
+        self.assertEqual(layer, {"estimated": False, "reasons": {"dram": "no-counters", "sram": "no-counters"}})
+        missing = self.two_layers(sram=(None, "cacti-missing"))
+        self.assertEqual(missing["energy"]["reasons"], {"sram": "cacti-missing"})
+        self.assertEqual(missing["energy"]["e2e_dram_pj"], 3600)
+        self.assertNotIn("e2e_total_pj", missing["energy"])
+        self.assertNotIn("coefficients", missing["energy"])
+
+    def short_layout(self, k, dram):
+        """The test_part_after_last_layer_is_outside_layers layout scaled by k: L1 measured [6k, 9k] holds `dram`."""
+        z = NO_ROWS
+        return measured([(0, "roi_begin", "dio.roi", 0, 0, z), (k, "step", "dio.step", 0, 0, z),
+                         (2 * k, "layer", "dio.layer", 0, 0, z), (2 * k, "span_begin", "dio.part.attn", 0, 0, z),
+                         (5 * k, "span_end", "dio.part.attn", 0, 0, z), (6 * k, "layer", "dio.layer", 1, 0, z),
+                         (6 * k, "span_begin", "dio.part.attn", 0, 0, z), (9 * k, "span_end", "dio.part.attn", 0, dram, z),
+                         (10 * k, "span_begin", "dio.part.output", 0, dram, z),
+                         (14 * k, "span_end", "dio.part.output", 0, dram, z), (20 * k, "roi_end", "dio.roi", 0, dram, z)])
+
+    def test_short_window_has_no_dram_energy(self) -> None:
+        report = self.build(self.short_layout(1, 30))
+        layer = self.find(report["structure_layers"]["prefill"], layer=1)["energy"]
+        self.assertEqual(layer, {"estimated": False, "sram_pj": LEAK * 3, "reasons": {"dram": "window-too-short"}})
+        # Scaled: L1 is 3 ms measured (14 ms to the next marker); its average power uses the measured 3 ms.
+        report = self.build(self.short_layout(1000, 30000))
+        row = self.find(report["structure_layers"]["prefill"], layer=1)
+        self.assertEqual((row["us"], report["steps"][0]["layers"][1]["us"]), (3000, 14000))
+        self.assertEqual((row["energy"]["dram_pj"], row["energy"]["sram_pj"]), (30000, LEAK * 3000))
+        self.assertEqual(row["energy"]["total_pj"] / row["us"], 20)  # pJ/us = uW
+
+    def test_part_with_equal_dram_snapshots_is_too_short_and_keeps_sram(self) -> None:
+        """A 6.8 us part (as dio.part.embed) whose DRAM snapshots read the same although energy was consumed."""
+        rows = measured([(0, "roi_begin", "dio.roi", 0, 0, NO_ROWS), (0, "step", "dio.step", 0, 500, NO_ROWS),
+                         (100, "span_begin", "dio.part.embed", 0, 500, NO_ROWS),
+                         (107, "span_end", "dio.part.embed", 0, 500, (120, 0, 0, 0)),
+                         (1000, "roi_end", "dio.roi", 0, 900, (120, 0, 0, 0))])
+        part = self.find(self.build(rows)["structure_parts"]["prefill"], part="embed")["energy"]
+        self.assertEqual(part, {"estimated": False, "sram_pj": 120 * 2 + LEAK * 7, "reasons": {"dram": "window-too-short"}})
+
+    def test_e2e_energy_includes_the_time_before_step_0(self) -> None:
+        rows = measured([(0, "roi_begin", "dio.roi", 0, 0, NO_ROWS), (2, "step", "dio.step", 0, 0, (80, 0, 0, 0)),
+                         (1002, "roi_end", "dio.roi", 0, 500, (80, 0, 0, 0))])
+        report = self.build(rows)
+        energy = report["energy"]
+        self.assertEqual((energy["e2e_dram_pj"], energy["e2e_sram_pj"]), (500, 80 * 2 + LEAK * 1002))
+        self.assertEqual(report["totals"]["prefill"]["energy"]["sram_pj"], LEAK * 1000)
+        per_token = energy["e2e_total_pj"] / report["totals_e2e"]["tokens"]
+        self.assertEqual((per_token, energy["e2e_total_pj"] / report["totals_e2e"]["us"]), (10680, 10680 / 1002))
+
+    def test_node_dram_is_shared_by_the_nodes_active_at_each_instant(self) -> None:
+        def nodes(*ops):
+            report = self.build(part_run(2000, 100, NO_ROWS, *ops))
+            part = self.find(report["structure_parts"]["prefill"], part="p")["energy"]
+            return {row["node"]: row["energy"] for row in report["structure_nodes"]["prefill"]}, part
+
+        found, part = nodes(*op(0, 2000, "mul_mat", "A", 1), *op(0, 2000, "mul_mat", "B", 2))
+        self.assertEqual((found["A"]["dram_pj"], found["B"]["dram_pj"], part["dram_unattributed_pj"]), (50, 50, 0))
+        self.assertTrue(found["A"]["dram_apportioned"])
+        found, part = nodes(*op(0, 1000, "mul_mat", "A", 1))
+        self.assertEqual((found["A"]["dram_pj"], part["dram_unattributed_pj"]), (50, 50))
+        self.assertEqual(found["A"]["dram_pj"] + part["dram_unattributed_pj"], part["dram_pj"])
+
+    def test_node_dram_is_apportioned_per_part_occurrence(self) -> None:
+        """Two decode steps: 2 ms part occurrences using 100 and 900 pJ, node A active 75% and 25% of them."""
+        z = NO_ROWS
+        rows = measured([(0, "roi_begin", "dio.roi", 0, 0, z), (0, "step", "dio.step", 0, 0, z),
+                         (100, "step", "dio.step", 1, 0, z), (100, "span_begin", "dio.part.p", 0, 0, z),
+                         (2100, "span_end", "dio.part.p", 0, 100, z), (2200, "step", "dio.step", 2, 100, z),
+                         (2200, "span_begin", "dio.part.p", 0, 100, z), (4200, "span_end", "dio.part.p", 0, 1000, z),
+                         (4300, "roi_end", "dio.roi", 0, 1000, z)],
+                        *op(100, 1600, "mul_mat", "A", 1), *op(2200, 2700, "mul_mat", "A", 1))
+        report = self.build(rows)
+        node = self.find(report["structure_nodes"]["decode"], node="A")["energy"]
+        self.assertEqual(node["dram_pj"], (75 + 225) / 2)
+        part = self.find(report["structure_parts"]["decode"], part="p")["energy"]
+        from_means = part["dram_pj"] * (0.75 + 0.25) / 2  # mean part energy x mean share
+        self.assertEqual((part["dram_pj"], from_means), (500, 250))
+        self.assertNotEqual(node["dram_pj"], from_means)
+
+    def ownership_run(self, trace, counts=True):
+        """Part p [0, 1000]: node a (hart 0) and b (hart 1) overlap over [10, 50], node c runs [60, 80]."""
+        rows = part_run(1000, 400, (60, 0, 0, 60), *op(10, 50, "x", "a"), *op(10, 50, "y", "b", 1),
+                        *op(60, 80, "z", "c"))
+        return self.build(rows, trace, counts=counts)
+
+    def test_access_without_a_unique_owner_leaves_its_candidates_without_sram(self) -> None:
+        report = self.ownership_run([work(21, 20, hart=2, rows=(60, 0, 0, 60))])
+        nodes = {row["node"]: row["energy"] for row in report["structure_nodes"]["prefill"]}
+        self.assertEqual(nodes["a"]["reasons"], {"sram": "unattributed-access"})
+        self.assertEqual(nodes["b"]["reasons"], {"sram": "unattributed-access"})
+        self.assertNotIn("total_pj", nodes["a"])
+        self.assertEqual(nodes["c"]["sram_pj"], LEAK * 20)  # recorded zero accesses: leakage only
+        part = self.find(report["structure_parts"]["prefill"], part="p")
+        self.assertEqual(part["sram_rows_unattributed"], 120)
+        self.assertEqual(part["energy"]["sram_pj"], 60 * 2 + 60 * 7 + LEAK * 1000)
+
+    def test_node_without_recorded_counts_has_no_sram_while_its_layer_keeps_it(self) -> None:
+        recorded = self.ownership_run([])
+        unrecorded = self.ownership_run([], counts=False)
+        self.assertEqual(self.find(recorded["structure_nodes"]["prefill"], node="c")["energy"]["sram_pj"], LEAK * 20)
+        node = self.find(unrecorded["structure_nodes"]["prefill"], node="c")["energy"]
+        self.assertEqual((node["reasons"], node["dram_pj"]), ({"sram": "no-trace-counts"}, 400 * 20 / 1000))
+        for report in (recorded, unrecorded):
+            part = self.find(report["structure_parts"]["prefill"], part="p")["energy"]
+            self.assertEqual(part["sram_pj"], 60 * 2 + 60 * 7 + LEAK * 1000)
+
+    def test_convolution_node_charges_its_conv_rows(self) -> None:
+        conv = work(120, 110, "LOOP_CONV_WS", dur=10, rows=(100, 100, 0, 100), conv=1)
+        report = self.build(part_run(1000, 400, (100, 100, 0, 100), *op(100, 200, "conv", "d")), [conv])
+        node = self.find(report["structure_nodes"]["prefill"], node="d")
+        self.assertEqual(sum(node[k] for k in llama_breakdown.COUNT_KEYS[1:]), 300)
+        self.assertEqual(node["energy"]["sram_pj"], 100 * 2 + 100 * 3 + 100 * 7 + LEAK * 100)
+        self.assertEqual((report["kernels"], report["kernel_calls"]), ({}, {}))
+
+    def test_command_whose_accesses_leave_its_range_crosses_range(self) -> None:
+        """Node e in L0 posts an MVOUT at 150 whose 50 ACC reads happen at 600, in L1."""
+        z, r = NO_ROWS, (0, 0, 50, 0)
+        rows = measured([(0, "roi_begin", "dio.roi", 0, 0, z), (0, "step", "dio.step", 0, 0, z),
+                         (0, "layer", "dio.layer", 0, 0, z), (500, "layer", "dio.layer", 1, 100, z),
+                         (1000, "roi_end", "dio.roi", 0, 200, r)], *op(100, 200, "mul_mat", "e"))
+        report = self.build(rows, [work(600, 150, rows=r)])
+        node = self.find(report["structure_nodes"]["prefill"], node="e")["energy"]
+        self.assertEqual(node["reasons"], {"dram": "no-part-window", "sram": "crosses-range"})
+        layers = {row["layer"]: row["energy"]["sram_pj"] for row in report["structure_layers"]["prefill"]}
+        self.assertEqual((layers[0], layers[1]), (LEAK * 500, 50 * 5 + LEAK * 500))
+
+    def test_node_spanning_a_unit_switch_has_no_sram(self) -> None:
+        """Detailed until a dio_unit_off at 500 (drain to 510), atomic after; x [200, 700] crosses it."""
+        rows = events(
+            (0, 0, "roi_begin", "dio.roi"), *snapshot(0, 0, detailed=1), (0, 0, "step", "dio.step"),
+            *snapshot(0, 0, detailed=1), *op(10, 100, "y", "y"), *op(200, 700, "x", "x"),
+            (500, 0, "counter", C + "handoff", 1), *snapshot(500, 0, detailed=1), *snapshot(510, 0, detailed=1),
+            (510, 0, "counter", C + "epoch", 1), *snapshot(510, 0, detailed=0), *snapshot(1000, 0, detailed=0),
+            (1000, 0, "roi_end", "dio.roi"))
+        rows.sort(key=lambda r: r.tick)
+        report = self.build(rows, [work(300, 250, rows=(40, 0, 0, 0))])
+        nodes = {row["node"]: row["energy"] for row in report["structure_nodes"]["prefill"]}
+        self.assertEqual(nodes["x"]["reasons"]["sram"], "partial-detail")
+        self.assertNotIn("sram_pj", nodes["x"])
+        self.assertEqual(nodes["y"]["sram_pj"], LEAK * 90)
+        self.assertEqual(report["energy"]["reasons"], {"dram": "partial-detail", "sram": "partial-detail"})
+
+    def test_node_in_a_missing_shard_has_no_sram(self) -> None:
+        from npu_summary import merge_summaries, reduce_trace
+
+        def merged(path):
+            reduce_trace(path, (0, 10**9))
+            out = path.parent / "merged" / "npu-view.json"
+            out.parent.mkdir()
+            merge_summaries(out, [(path.with_name("npu-view.json"), 0)], missing=[(500, 1000)])
+            return out
+
+        rows = part_run(1000, 400, NO_ROWS, *op(100, 200, "mul_mat", "r"), *op(600, 700, "mul_mat", "m"))
+        report = self.build(rows, [], view=merged)
+        nodes = {row["node"]: row for row in report["structure_nodes"]["prefill"]}
+        self.assertEqual(nodes["m"]["energy"]["reasons"], {"sram": "no-trace-counts"})
+        self.assertEqual(nodes["r"]["energy"]["sram_pj"], LEAK * 100)
+        op_row = self.find(report["structure"]["prefill"], node="m")
+        self.assertIs(op_row["trace"], False)
+        self.assertNotIn("cpu_us", op_row)
+        self.assertIn("cpu_us", self.find(report["structure"]["prefill"], node="r"))
+
+    def test_unfinished_commands_leave_their_node_without_sram(self) -> None:
+        # A loop posted at 180 by node u's submission, started at 250 and cut before it retired.
+        tile = loop(250, 180, c=0x100, stride=16, rows=(10, 0, 0, 0))
+        cut = {"ph": "i", "name": "diollama_unfinished", "ts": 300, "args": {
+            "command_id": tile[0]["args"]["command_id"], "parent_id": 0, "name": "LOOP_WS", "hart": 0, "posted": 180}}
+        rows = part_run(1000, 400, (10, 0, 0, 0), *op(20, 80, "add", "v"),
+                        *op(100, 200, "mul_mat", "u", inner=spans((110, 190, "npu.submit"))))
+        report = self.build(rows, [*tile, cut])
+        nodes = {row["node"]: row["energy"] for row in report["structure_nodes"]["prefill"]}
+        self.assertEqual(nodes["u"]["reasons"], {"sram": "unfinished-command"})
+        self.assertEqual(nodes["v"]["sram_pj"], LEAK * 60)
+        self.assertEqual(self.find(report["structure_parts"]["prefill"], part="p")["energy"]["sram_pj"],
+                         10 * 2 + LEAK * 1000)
+        # An MVOUT posted by node u at 150, accepted after u ended and cut while it read the accumulator.
+        cut = {"ph": "i", "name": "diollama_unfinished", "ts": 300, "args": {
+            "command_id": 4242, "parent_id": 0, "name": "MVOUT", "hart": 0, "posted": 150}}
+        report = self.build(part_run(1000, 400, (0, 0, 10, 0), *op(20, 80, "add", "v"),
+                                     *op(100, 200, "mul_mat", "u")), [cut])
+        nodes = {row["node"]: row["energy"] for row in report["structure_nodes"]["prefill"]}
+        self.assertEqual(nodes["u"]["reasons"], {"sram": "unfinished-command"})
+        self.assertEqual(nodes["v"]["sram_pj"], LEAK * 60)
+
+    def test_part_npu_activity_between_nodes_stays_in_the_part(self) -> None:
+        """Busy 4 us and 120 SPAD reads between nodes a [10, 50] and c [60, 80] (no node runs at 52)."""
+        busy = {"ph": "X", "name": "compute", "tid": 2, "ts": 52, "dur": 4}
+        report = self.build(part_run(1000, 400, (120, 0, 0, 0), *op(10, 50, "x", "a"), *op(60, 80, "z", "c")),
+                            [busy, work(52, 51, hart=2, rows=(120, 0, 0, 0))])
+        part = self.find(report["structure_parts"]["prefill"], part="p")
+        self.assertEqual((part["npu_busy_us"], part["energy"]["sram_pj"]), (4, 120 * 2 + LEAK * 1000))
+        nodes = [row["energy"]["sram_pj"] for row in report["structure_nodes"]["prefill"]]
+        self.assertLess(sum(nodes), part["energy"]["sram_pj"])
+        self.assertEqual((part["energy"]["dram_pj"] + part["energy"]["sram_pj"]) / part["us"], (400 + 10240) / 1000)
+
+    def sampled(self, kinds, marks=(1000, 2000, 2999), layers=False):
+        """Three 1 ms steps using 500 pJ DRAM each; `kinds` are the windows' roles [(begin, end, kind)]."""
+        z = NO_ROWS
+        groups = [(0, "roi_begin", "dio.roi", 0, 0, z)]
+        for step in range(3):
+            groups.append((1000 * step, "step", "dio.step", step, 500 * step, z))
+            if layers:
+                groups += [(1000 * step, "layer", "dio.layer", 0, 500 * step, z),
+                           (1000 * step + 500, "layer", "dio.layer", 1, 500 * step + 250, z)]
+        groups.append((3000, "roi_end", "dio.roi", 0, 1500, z))
+        rows = measured(groups, *((t, 0, "mark", dio_report.TOKEN_MARK) for t in marks))
+        intervals = [{"begin": a, "end": b, "kind": kind, "source_ticks": b - a, "mismatch_ticks": []}
+                     for a, b, kind in kinds]
+        return self.build(rows, intervals=intervals)
+
+    def test_reused_windows_are_estimated(self) -> None:
+        report = self.sampled([(0, 1000, "detailed"), (1000, 2000, "reused"), (2000, 3000, "reused")])
+        self.assertEqual([(s["estimated"], s["dram_pj"]) for s in report["steps"]],
+                         [(False, 500), (True, 500), (True, 500)])
+        self.assertEqual((report["energy"]["e2e_dram_pj"], report["energy"]["estimated"]), (1500, True))
+        self.assertEqual((report["totals"]["prefill"]["energy"]["estimated"],
+                          report["totals"]["decode"]["energy"]["estimated"]), (False, True))
+        self.assertEqual((report["ttft_estimated"], report["tpot_estimated"]), (False, True))
+        modeled = self.sampled([(0, 1000, "modeled"), (1000, 3000, "detailed")])
+        self.assertEqual([s["estimated"] for s in modeled["steps"]], [True, False, False])
+        self.assertEqual((modeled["ttft_estimated"], modeled["tpot_estimated"]), (True, False))
+
+    def test_reused_prefill_tail_makes_tpot_estimated(self) -> None:
+        report = self.sampled([(0, 900, "detailed"), (900, 1000, "reused"), (1000, 3000, "detailed")],
+                              marks=(900, 2000, 2999))
+        self.assertEqual((report["ttft_estimated"], report["tpot_estimated"]), (False, True))
+        plain = self.sampled([(0, 3000, "detailed")])
+        self.assertEqual((plain["ttft_estimated"], plain["tpot_estimated"]), (False, False))
+
+    def test_layer_mean_is_estimated_when_any_step_reused_it(self) -> None:
+        mixed = self.sampled([(0, 2000, "detailed"), (2000, 3000, "reused")], layers=True)
+        layer = self.find(mixed["structure_layers"]["decode"], layer=1)
+        self.assertEqual((layer["estimated"], layer["energy"]["estimated"], layer["energy"]["dram_pj"]),
+                         (True, True, 250))
+        detailed = self.sampled([(0, 3000, "detailed")], layers=True)
+        layer = self.find(detailed["structure_layers"]["decode"], layer=1)
+        self.assertEqual((layer["estimated"], layer["energy"]["estimated"]), (False, False))
+
+    def test_modeled_window_uses_its_source_length_for_the_short_test(self) -> None:
+        rows = measured([(0, "roi_begin", "dio.roi", 0, 0, NO_ROWS), (0, "step", "dio.step", 0, 0, NO_ROWS),
+                         (100, "span_begin", "dio.part.p", 0, 0, NO_ROWS),
+                         (610, "span_end", "dio.part.p", 0, 50, NO_ROWS), (1000, "roi_end", "dio.roi", 0, 60, NO_ROWS)])
+        window = {"begin": 100, "end": 610, "kind": "modeled", "mismatch_ticks": []}
+        part = self.find(self.build(rows, intervals=[{**window, "source_ticks": 490}])["structure_parts"]["prefill"],
+                         part="p")["energy"]
+        self.assertEqual((part["estimated"], part["reasons"]), (True, {"dram": "window-too-short"}))
+        part = self.find(self.build(rows, intervals=[{**window, "source_ticks": 510}])["structure_parts"]["prefill"],
+                         part="p")["energy"]
+        self.assertEqual(part["dram_pj"], 50)
+
+    def test_part_edge_without_a_donor_snapshot_is_a_boundary_mismatch(self) -> None:
+        rows = measured([(0, "roi_begin", "dio.roi", 0, 0, NO_ROWS), (0, "step", "dio.step", 0, 0, NO_ROWS),
+                         (1000, "roi_end", "dio.roi", 0, 60, NO_ROWS)], *spans((100, 700, "dio.part.p")))
+        plain = self.find(self.build(rows)["structure_parts"]["prefill"], part="p")
+        self.assertEqual(plain["energy"]["reasons"]["dram"], "no-boundary-snapshot")
+        window = {"begin": 0, "end": 1000, "kind": "reused", "source_ticks": 1000, "mismatch_ticks": [100, 700]}
+        part = self.find(self.build(rows, intervals=[window])["structure_parts"]["prefill"], part="p")
+        self.assertEqual(part["unavailable"][DRAM], dio_studio.DONOR_MISMATCH)
+        self.assertEqual(part["energy"]["reasons"], {"dram": dio_studio.DONOR_MISMATCH,
+                                                     "sram": dio_studio.DONOR_MISMATCH})
+
+    def test_forced_reconstruction_without_steps_says_why_e2e_target_counts_are_absent(self) -> None:
+        rows = events((0, 0, "roi_begin", "dio.roi"), (10, 0, "counter", C + "insts", 100),
+                      (10, 0, "counter", C + "gemmini_commands", 3), (10, 0, "roi_end", "dio.roi"))
+        report = self.build(rows, step0_baseline={C + "insts": {0: 5}})
+        self.assertEqual(report["e2e"]["unavailable"], {C + "insts": "no-steps", C + "gemmini_commands": "no-steps"})
+
+    def test_write_reports_reads_the_sidecar_step0_baseline_with_int_harts(self) -> None:
+        """A reconstruction: the target's insts sit before the step rows and count from roi_begin, so step 0
+        holds the 5 instructions before its marker unless the sidecar's baseline (hart keys as text) is applied."""
+        sram = ["\t".join(map(str, row)) for row in snapshot(0, 0)[1:]]
+        lines = ["0\t0\troi_begin\tdio.roi\t0", *sram, f"10\t0\tcounter\t{C}insts\t5", "10\t0\tstep\tdio.step\t0",
+                 f"20\t0\tcounter\t{C}insts\t105", "20\t0\tstep\tdio.step\t1", f"30\t0\tcounter\t{C}insts\t205",
+                 *(line.replace("0\t", "30\t", 1) for line in sram), "30\t0\troi_end\tdio.roi\t0"]
+        sidecar = ["begin\tend\tstep\tlayer\tkind\tsource\tsource_ticks\treason\tmismatch_ticks\tstep0_baseline",
+                   "0\t20\t0\t\tdetailed\ts0\t20\t\t\t" + json.dumps({C + "insts": {"0": 5}}),
+                   "20\t30\t1\t\treused\ts0\t10\t\t\t"]
+        with TemporaryDirectory() as temp:
+            run = Path(temp)
+            (run / dio_events.EVENTS).write_text("\n".join([dio_events.HEADER, *lines]) + "\n")
+            (run / "diollama-intervals.tsv").write_text("\n".join(sidecar) + "\n")
+            dio_studio.write_reports(run, "")
+            report = json.loads((run / "report.json").read_text())
+        self.assertEqual(report["steps"][0]["counters"][C + "insts"], {"0": 100 - 5})
+        self.assertEqual(report["e2e"]["counters"][C + "insts"], {"0": 200})
+        self.assertEqual([s["estimated"] for s in report["steps"]], [False, True])
+        self.assertEqual(report["energy"]["reasons"]["sram"], "no-geometry")
