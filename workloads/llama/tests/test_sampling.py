@@ -1,8 +1,11 @@
 """Contracts for the layer planner and the SDK event clock it publishes."""
 
+import csv
 import json
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "workloads/llama"), str(ROOT / "profiler")]
@@ -32,7 +35,10 @@ def test_nonlinear_middle_requires_two_more_measurements_before_fill():
     assert series[7]["anchors"] == ["6", "8"]
 
 
-def test_reused_window_has_target_metric_and_unscaled_donor_ticks(tmp_path: Path):
+@pytest.mark.parametrize("record_counters", [None, True, False])
+def test_reused_window_keeps_target_metrics_and_honors_counter_setting(
+    tmp_path: Path, record_counters: bool | None,
+) -> None:
     seg = tmp_path / "seg"
     (seg / "layers").mkdir(parents=True)
     windows = []
@@ -49,6 +55,8 @@ def test_reused_window_has_target_metric_and_unscaled_donor_ticks(tmp_path: Path
             continue
         work = seg / key
         work.mkdir()
+        if record_counters is not None:
+            (work / "config.ini").write_text(f"[system.dio]\nrecord_counters={str(record_counters).lower()}\n")
         events = [(0, "roi_begin", "dio.roi", 0), (0, "step", "dio.step", 0)] if not layer else []
         events += [(0, *payload[0][1:]), (35, *payload[1][1:])]
         events += [(75, "roi_end", "dio.roi", 0) if final else (75, "layer", "dio.layer", layer + 1)]
@@ -56,9 +64,25 @@ def test_reused_window_has_target_metric_and_unscaled_donor_ticks(tmp_path: Path
     for name in ("simout.txt", "simerr.txt", "config.json", "config.ini"):
         (seg / "0.3" / name).touch()
     (seg / "0.3/stats.txt").write_text("---------- Begin Simulation Statistics ----------\nsystem.clk_domain.clock 10\n")
+    windows[0]["step0_baseline"] = {"instructions": [5], "rocc": 0}
     reconstruct(tmp_path, windows, {"0.0": 75, "0.1": 75, "0.3": 75})
     rows = dio_events.parse(tmp_path / dio_events.EVENTS)
     assert [(r.tick, r.value) for r in rows if r.kind == "metric"] == [
         (35, 101), (110, 102), (185, 103), (260, 104)]
+    counters = [(r.tick, r.name, r.value) for r in rows
+                if r.kind == "counter" or r.name.startswith(dio_events.COUNTER_PREFIX)]
+    with (tmp_path / "diollama-intervals.tsv").open() as stream:
+        intervals = list(csv.DictReader(stream, delimiter="\t"))
+    assert tuple(intervals[2][k] for k in ("begin", "end", "step", "layer", "kind", "source")) == (
+        "150", "225", "0", "2", "reused", "0.1")
+    if record_counters is False:
+        assert counters == []
+        assert all(not (w["step0_baseline"] or w["reason"] or w["mismatch_ticks"]) for w in intervals)
+    else:
+        assert counters == [
+            (0, "dio.counter.insts", 0), (0, "dio.counter.gemmini_commands", 0),
+            (300, "dio.counter.insts", 4006), (300, "dio.counter.gemmini_commands", 4),
+        ]
+        assert json.loads(intervals[0]["step0_baseline"]) == {
+            "dio.counter.insts": {"0": 5}, "dio.counter.gemmini_commands": {"0": 0}}
     assert not dio_events.validate(rows)
-    assert "150\t225\t0\t2\treused\t0.1" in (tmp_path / "diollama-intervals.tsv").read_text()

@@ -93,6 +93,25 @@ def test_exit_closing_row_precedes_the_seam_epoch(tmp_path):
         (C, dio_events.EPOCH, 1), ("step", "dio.step", 1), (C, "dio.counter.dram_rank0_energy_pj", 0)]
 
 
+def test_merge_keeps_counters_off_in_shards_and_merged_events(tmp_path: Path) -> None:
+    first, last = tmp_path / "seg/s0", tmp_path / "seg/s1"
+    shard(first, [(1000, 0, "roi_begin", "dio.roi", 0), (5000, 0, "step", "dio.step", 1)],
+          [{"finalTick": 5000, **energy(2009)}],
+          "DIOLLAMA switched to minor @ tick 1000\nExiting @ tick 5000 because dio exit (code 0)\n")
+    shard(last, [(9000, 0, "step", "dio.step", 1), (12000, 0, "roi_end", "dio.roi", 0)],
+          [{"finalTick": 12000, **energy(3000)}],
+          "DIOLLAMA switched to minor @ tick 9000\nExiting @ tick 12000 because exiting\n")
+    for work in (first, last):
+        (work / "config.ini").write_text("[system.dio_events]\nrecord_counters=false\n")
+    before = (first / dio_events.EVENTS).read_bytes()
+
+    segments.merge(tmp_path, [0, 1], [-1, 256], [256, -1], None, None)
+
+    assert (first / dio_events.EVENTS).read_bytes() == before
+    assert [(r.kind, r.tick) for r in dio_events.parse(tmp_path / dio_events.EVENTS)] == [
+        ("roi_begin", 1000), ("step", 5000), ("roi_end", 8000)]
+
+
 def test_exit_closing_is_written_once(tmp_path):
     work = tmp_path / "s0"
     first_shard(work)

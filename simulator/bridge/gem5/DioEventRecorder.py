@@ -56,6 +56,7 @@ class DioEventRecorder(SimObject):
     initial_step = Param.Int(-1, "Step at restore before the first step marker")
     record_states = Param.Bool(True, "Record exact per-hart ROI state transitions")
     sample_period = Param.Latency("0ns", "Time between CPU activity samples (0 disables)")
+    record_counters = Param.Bool(True, "Record counter snapshots and control rows")
     counter_stats = VectorParam.String([], "stats snapshotted (paths relative to system)")
     counter_names = VectorParam.String([], "row names (dio.counter.<name>), same length")
     initial_detailed = Param.Bool(True, "The wired hart starts on a timed CPU (dio.counter.detailed)")

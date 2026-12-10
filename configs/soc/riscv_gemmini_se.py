@@ -112,6 +112,8 @@ parser.add_argument("--env", action="append", default=[],
                     help="SE mode: KEY=VALUE environment of the program")
 parser.add_argument("--instrumentation", choices=["on", "off"], default="off",
                     help="record DioLlama SDK events from a matching ELF")
+parser.add_argument("--dio-counters", choices=["on", "off"], default="on",
+                    help="record counter and counter-control rows (instrumentation on)")
 parser.add_argument("--dio-states", choices=["on", "off"], default="on",
                     help="record exact per-hart ROI state transitions (instrumentation on)")
 parser.add_argument("--dio-sample-ns", type=int, default=0,
@@ -290,6 +292,7 @@ if instrumentation:
         wired_hart=int(system.gemmini.host_context),
         npu=system.gemmini,
         sdk_version=sdk_version,
+        record_counters=args.dio_counters == "on",
         record_states=args.dio_states == "on",
         sample_period=f"{args.dio_sample_ns}ns",
         switch_step=(args.dio_switch_at or (-1, -1))[0],

@@ -123,6 +123,7 @@ DioEventRecorder::DioEventRecorder(const Params &p)
       exitLayer(p.exit_layer), unitDepth(p.unit_depth),
       detailedUnits(p.detailed_units.begin(), p.detailed_units.end()),
       currentStep(p.initial_step),
+      recordCounters(p.record_counters),
       counterStats(p.counter_stats), counterNames(p.counter_names),
       cpuDetailed(p.initial_detailed),
       handoffEvent([this] { closeHandoff(); }, name() + ".handoff", false,
@@ -200,6 +201,9 @@ DioEventRecorder::badEvent(ThreadContext *tc, const char *reason)
 void
 DioEventRecorder::snapshotCounters(Tick tick, const std::vector<BaseCPU *> *cpus)
 {
+    if (!recordCounters)
+        return;
+
     auto write = [&](ContextID hart, const char *stat, Counter value) {
         out << tick << '\t' << hart << "\tcounter\tdio.counter."
             << stat << '\t' << value << '\n';
@@ -235,6 +239,9 @@ DioEventRecorder::snapshotCounters(Tick tick, const std::vector<BaseCPU *> *cpus
 void
 DioEventRecorder::writeControl(const char *control, uint64_t value)
 {
+    if (!recordCounters)
+        return;
+
     out << curTick() << '\t' << wiredHart << "\tcounter\t" << CounterPrefix
         << control << '\t' << value << '\n';
 }

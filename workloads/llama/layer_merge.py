@@ -9,7 +9,7 @@ from functools import lru_cache
 
 import dio_events
 import npu_summary
-from segments import stat, stats_blocks
+from segments import counters_off, stat, stats_blocks
 
 
 class Unreconciled(RuntimeError):
@@ -130,6 +130,8 @@ def reconstruct(out, windows, ticks):
         return _slice(seg / key, by_key[key])
 
     last = seg / windows[-1]["key"]
+    # Measured shards share the runner settings; the final run inherits this shard's config.
+    record_counters = not counters_off(last)
     period = int(stat(stats_blocks(last / "stats.txt")[0], "clk_domain.clock") or 1000)
     with (out / dio_events.EVENTS).open("w") as stream:
         def put(text, tick=None, step=False):
@@ -158,7 +160,7 @@ def reconstruct(out, windows, ticks):
             def place(t, begin=begin, lo=lo, hi=hi, duration=duration, anchors=anchors):
                 return begin + (round((t - lo) * duration / (hi - lo)) if anchors else t - lo)
 
-            replayed = _replay(counters, running)
+            replayed = _replay(counters, running) if record_counters else []
             edges = {lo: (_marker_kind(w["cut"], "roi_begin"), begin), hi: (_marker_kind(w["end"], "roi_end"), end)}
             mismatch = []
             payload = defaultdict(list)
@@ -188,7 +190,7 @@ def reconstruct(out, windows, ticks):
                     # Activity buckets are observations, not modeled samples.
                     continue
                 text = ""
-                if kind in ("step", "roi_end"):
+                if record_counters and kind in ("step", "roi_end"):
                     closing = kind == "roi_end"
                     counts = [a + b for a, b in zip(cumulative, w["instructions"])] if closing else cumulative
                     for hart, n in enumerate(counts):
@@ -202,7 +204,7 @@ def reconstruct(out, windows, ticks):
                 raise Unreconciled(f"{key}: unmatched target SDK events")
             intervals.append((begin, end, w["step"], w["layer"], role, ":".join(anchors) if anchors else source,
                               hi - lo, MISMATCH if mismatch else "", ",".join(map(str, mismatch)),
-                              _baseline(w.get("step0_baseline"))))
+                              _baseline(w.get("step0_baseline")) if record_counters else ""))
             commands += w["rocc"]
             cumulative = [a + b for a, b in zip(cumulative, w["instructions"], strict=True)]
             stats = step_stats[w["step"]]
