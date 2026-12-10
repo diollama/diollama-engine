@@ -39,8 +39,8 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyze import UNIT_TRACKS, intersect, length, load_stats, load_trace, stat, union
-from npu_summary import DMA_OPS, FILENAME, UNITS, NpuView, load_view, trace_input
+from analyze import UNIT_TRACKS, CommandRecords, intersect, length, load_stats, load_trace, stat, union
+from npu_summary import DMA_OPS, FILENAME, RECORD_LISTS, UNITS, NpuView, load_view, trace_input
 
 LAYER_SUFFIX = re.compile(r"^(.*?)(?:-|_l)(\d+)$")
 BLOCK_MATCH = 0.01
@@ -118,7 +118,10 @@ def npu_view(trace_path: Path) -> NpuView:
     """Busy intervals and start times per unit and DMA direction; waits by reason and by hart."""
     if Path(trace_path).name == FILENAME:
         return load_view(Path(trace_path))
-    units, _, waits, dma = load_trace(trace_path)
+    records = CommandRecords()
+    units, _, waits, dma = load_trace(trace_path, records)
+    # A raw trace has no window: an unfinished command leaves the rest of the trace unknown.
+    found = records.result(float("inf"))
     lanes = {}
     for unit in UNITS:
         slices = units.get(unit, [])
@@ -143,7 +146,14 @@ def npu_view(trace_path: Path) -> NpuView:
         "waits": {k: union(v) for k, v in by_reason.items()},
         "waits_by_hart": {k: union(v) for k, v in by_hart.items()},
         "commands": sorted(span[0] for name, sl in units.items() if name in UNIT_TRACKS for span, _ in sl),
+        **{key: found[key] for key in RECORD_LISTS},
+        "counts_recorded": found["counts"] and not found["missing"],
+        "counts_missing": found["missing"],
+        "trace_missing": found["missing"],
     }
+
+
+COUNT_KEYS = ("macs", "SPAD_READ_rows", "SPAD_WRITE_rows", "ACC_READ_rows", "ACC_WRITE_rows")
 
 
 def npu_in(view, lo, hi):
@@ -154,19 +164,33 @@ def npu_in(view, lo, hi):
         last = bisect_left(spans, hi, lo=first, key=lambda span: span[0])
         return length(intersect(spans[first:last], [[lo, hi]]))
 
-    out = {"npu_busy_us": busy(view["busy"]),
-           "waits_us": {k: busy(v) for k, v in view["waits"].items()},
-           "gemmini_commands": count_in(view["commands"], lo, hi)}
-    for unit in UNITS:
-        out[unit] = {"us": busy(view[unit]["busy"]),
-                     "commands": count_in(view[unit]["starts"], lo, hi)}
-    for op in DMA_OPS:
-        d = view[op]
-        first, last = bisect_left(d["starts"], lo), bisect_left(d["starts"], hi)
-        out[op] = {"us": busy(d["busy"]),
-                   "bytes": sum(b for _, _, b, _ in d["spans"][first:last]),
-                   "requests": sum(n for _, _, _, n in d["spans"][first:last])}
-    out["dma_bytes"] = out["DMA_READ"]["bytes"] + out["DMA_WRITE"]["bytes"]
+    def overlaps(ranges):
+        return any(begin < hi and end > lo for begin, end, _ in ranges)
+
+    out = {}
+    if not overlaps(view["trace_missing"]):
+        out = {"npu_busy_us": busy(view["busy"]),
+               "waits_us": {k: busy(v) for k, v in view["waits"].items()},
+               "gemmini_commands": count_in(view["commands"], lo, hi)}
+        for unit in UNITS:
+            out[unit] = {"us": busy(view[unit]["busy"]),
+                         "commands": count_in(view[unit]["starts"], lo, hi)}
+        for op in DMA_OPS:
+            d = view[op]
+            first, last = bisect_left(d["starts"], lo), bisect_left(d["starts"], hi)
+            out[op] = {"us": busy(d["busy"]),
+                       "bytes": sum(b for _, _, b, _ in d["spans"][first:last]),
+                       "requests": sum(n for _, _, _, n in d["spans"][first:last])}
+        out["dma_bytes"] = out["DMA_READ"]["bytes"] + out["DMA_WRITE"]["bytes"]
+    # No counts at all (old trace) differs from counts missing somewhere: only the latter says where.
+    if (view["counts_recorded"] or view["counts_missing"]) and not overlaps(view["counts_missing"]):
+        # Rows are [ts, end, hart, posted, ...]; kernels end with the five counts and a flag, work with the counts.
+        sums = [0] * len(COUNT_KEYS)
+        for rows, tail in ((view["kernels"], -6), (view["conv"], -5), (view["work"], -5)):
+            for row in rows:
+                if lo <= row[0] < hi:
+                    sums = [a + b for a, b in zip(sums, row[tail:][:5])]
+        out.update(zip(COUNT_KEYS, sums))
     return out
 
 
@@ -239,6 +263,8 @@ def aggregate(steps, key):
             for unit in UNITS:
                 a[f"{unit}_us"] += r.get(unit, {}).get("us", 0.0)
                 a[f"{unit}_commands"] += r.get(unit, {}).get("commands", 0)
+            for count in COUNT_KEYS:
+                a[count] += r.get(count, 0)
             for op in DMA_OPS:
                 a[f"{op}_bytes"] += r.get(op, {}).get("bytes", 0)
                 a[f"{op}_requests"] += r.get(op, {}).get("requests", 0)

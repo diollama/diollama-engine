@@ -27,6 +27,7 @@ Only the Python standard library is used.
 import argparse
 import json
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 HART_TID_BASE = 16
@@ -76,12 +77,122 @@ def weighted_percentile(pairs, p):
     return ordered[-1][0]
 
 
-def load_trace(path):
+COUNT_ARGS = ("macs", "spad_reads", "spad_writes", "acc_reads", "acc_writes")
+BUSY_UNITS = ("LOAD", "EXECUTE", "STORE")
+LOOP_GEOMETRY = ("i", "j", "k", "pad_i", "pad_j", "pad_k", "c", "c_stride", "full_c")
+
+
+class CommandRecords:
+    """LOOP_WS kernels, LOOP_CONV_WS work and standalone-command work of a Gemmini trace.
+
+    Count args are absent in traces that predate them; absent means zero, and the
+    diollama_counts metadata event says whether they were recorded at all.
+    """
+
+    def __init__(self):
+        self.counts = False
+        self.end = 0.0
+        self.conv, self.work, self.posts = [], [], []
+        self._parent = {}
+        self._exec = defaultdict(list)
+        self._dma = []
+        self._kernels = {}
+        self._conv_ids = set()
+        self._unfinished = []
+
+    def metadata(self, event):
+        if event["name"] == "diollama_counts":
+            self.counts = True
+
+    def unfinished(self, event):
+        self._unfinished.append((event["ts"], event.get("args", {})))
+
+    def dma(self, command_id, name, start, end, size):
+        if command_id is not None:
+            self._dma.append((command_id, name, start, end, size))
+
+    def slice(self, event, unit, end):
+        """One command slice on a unit track; end is its end in us, trimmed to the window."""
+        args, name, ts = event.get("args", {}), event["name"], event["ts"]
+        cid, parent = args.get("command_id"), args.get("parent_id", 0)
+        self.end = max(self.end, end)
+        if parent:
+            self._parent[cid] = parent
+            if unit in BUSY_UNITS:
+                self._exec[parent].append([ts, end])
+            return
+        hart, posted = args.get("hart", 0), args.get("posted")
+        counts = [args.get(key, 0) for key in COUNT_ARGS]
+        if name == "LOOP_WS":
+            if all(key in args for key in LOOP_GEOMETRY):
+                self._kernels[cid] = [ts, end, hart, posted, args, counts]
+        elif name == "LOOP_CONV_WS" and args.get("conv"):
+            self._conv_ids.add(cid)
+            self.conv.append([ts, end, hart, posted, *counts])
+        elif any(counts):
+            self.work.append([ts, end, hart, posted, *counts])
+        elif posted is not None:
+            self.posts.append([posted, hart])
+
+    def result(self, end=None):
+        """Sparse records; end closes the ranges whose counts or trace are unknown."""
+        end = self.end if end is None else end
+        owned = defaultdict(list)
+        for cid, name, start, stop, size in self._dma:
+            loop = cid if cid in self._kernels else self._parent.get(cid)
+            if loop in self._kernels:
+                owned[loop].append((name, start, stop, size))
+        names = {a.get("command_id"): a.get("name") for _, a in self._unfinished}
+        flagged, holders, placeholders, missing = set(), {}, [], []
+        for ts, args in self._unfinished:
+            cid, parent = args.get("command_id"), args.get("parent_id", 0)
+            if cid is None:
+                missing.append([ts, end, "unfinished:unknown"])
+                continue
+            missing.append([ts, end, f"unfinished:{cid}"])
+            if args.get("name") == "LOOP_WS":
+                kind, owner = "kernel", cid
+            elif parent and names.get(parent) == "LOOP_CONV_WS" or parent in self._conv_ids:
+                kind, owner = "work", parent  # a conv loop is non-GEMM work, never a kernel
+            elif parent:
+                kind, owner = "kernel", parent
+            else:
+                kind, owner = "work", cid
+            if kind == "kernel" and owner in self._kernels:
+                flagged.add(owner)
+            elif owner in self._conv_ids:
+                continue
+            else:
+                holder = holders.get((kind, owner))
+                if holder is None:
+                    holder = holders[kind, owner] = {"kind": kind, "command_id": owner, "hart": args.get("hart", 0),
+                                                     "posted": args.get("posted"), "ts": ts, "unfinished": True}
+                    placeholders.append(holder)
+                holder["ts"] = min(holder["ts"], ts)
+        kernels = []
+        for cid, (ts, stop, hart, posted, args, counts) in self._kernels.items():
+            spans = owned[cid]
+            read = sum(size for name, _, _, size in spans if name == "DMA_READ")
+            write = sum(size for name, _, _, size in spans if name == "DMA_WRITE")
+            busy = union(self._exec[cid] + [[a, b] for _, a, b, _ in spans])
+            kernels.append([ts, stop, hart, posted, args.get("df"), args.get("resadd", 0), read, write, busy,
+                            *(args[key] for key in LOOP_GEOMETRY), *counts, int(cid in flagged)])
+        return {"kernels": sorted(kernels, key=lambda row: row[0]), "conv": self.conv, "work": self.work,
+                "posts": self.posts, "placeholders": sorted(placeholders, key=lambda row: row["ts"]),
+                "counts": self.counts, "missing": missing}
+
+
+def load_trace(path, records=None):
+    """Unit slices, loops, waits and DMA spans; fills a CommandRecords when one is given."""
     events = json.loads(Path(path).read_text())
     track = {}
     for e in events:
         if e.get("ph") == "M" and e.get("name") == "thread_name":
             track[e["tid"]] = e["args"]["name"]
+        elif records is not None and e.get("ph") == "M":
+            records.metadata(e)
+        elif records is not None and e.get("ph") == "i" and e.get("name") == "diollama_unfinished":
+            records.unfinished(e)
 
     units = {name: [] for name in UNIT_TRACKS}
     loops, waits, dma_open, dma = [], [], {}, []
@@ -89,6 +200,8 @@ def load_trace(path):
         ph = e.get("ph")
         if ph == "X":
             span = (e["ts"], e["ts"] + e["dur"])
+            if e["tid"] < HART_TID_BASE and records is not None:
+                records.slice(e, track.get(e["tid"]), span[1])
             if e["tid"] >= HART_TID_BASE:
                 waits.append((e["tid"] - HART_TID_BASE, e["name"], span))
             elif e["name"] in LOOP_NAMES:
@@ -104,6 +217,8 @@ def load_trace(path):
             requests = args.get("requests", 1)
             latency = args.get("mean_latency_us", e["ts"] - begin["ts"])
             dma.append((begin["name"], begin["ts"], e["ts"], args["bytes"], requests, latency))
+            if records is not None:
+                records.dma(args.get("command_id"), begin["name"], begin["ts"], e["ts"], args["bytes"])
     return units, loops, waits, dma
 
 

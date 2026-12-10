@@ -8,11 +8,54 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from llama_breakdown import hardware_lanes, npu_in, npu_view
-from npu_summary import FILENAME, merge_summaries, reduce_trace, trace_input
+from npu_summary import FILENAME, load_view, merge_summaries, reduce_trace, trace_input
 
 LOAD = {"ph": "M", "name": "thread_name", "tid": 2, "args": {"name": "LOAD"}}
 CONFIG = {"ph": "M", "name": "thread_name", "tid": 1, "args": {"name": "CONFIG"}}
 STORE = {"ph": "M", "name": "thread_name", "tid": 4, "args": {"name": "STORE"}}
+
+
+EXECUTE = {"ph": "M", "name": "thread_name", "tid": 3, "args": {"name": "EXECUTE"}}
+COUNTS = {"ph": "M", "name": "diollama_counts", "args": {"version": 1}}
+
+
+def core(view):
+    """A raw trace has no window, so the ranges where counts are unknown are only comparable between reduced views."""
+    return {k: v for k, v in view.items() if k != "counts_missing"}
+
+
+def command(ts, dur, cid, name, tid=3, parent=0, hart=0, **args):
+    return {"ph": "X", "tid": tid, "name": name, "ts": ts, "dur": dur,
+            "args": {"command_id": cid, "parent_id": parent, "hart": hart, **args}}
+
+
+def loop(ts, dur, cid, hart=0, posted=None, **args):
+    geometry = dict(i=3, j=2, k=4, pad_i=0, pad_j=1, pad_k=2, c=1, c_stride=64, full_c=0, resadd=0, df="ws",
+                    macs=1000, spad_reads=10, spad_writes=20, acc_reads=30, acc_writes=40)
+    if posted is not None:
+        geometry["posted"] = posted
+    return command(ts, dur, cid, "LOOP_WS", tid=1, hart=hart, **{**geometry, **args})
+
+
+def unfinished(ts, cid, name, parent=0, hart=1, posted=None, **args):
+    return {"ph": "i", "name": "diollama_unfinished", "ts": ts,
+            "args": {"command_id": cid, "parent_id": parent, "name": name, "hart": hart, "posted": posted, **args}}
+
+
+def reduced(run, name, events, window):
+    shard = run / name
+    shard.mkdir()
+    raw = shard / "trace.json"
+    raw.write_text("[\n" + ",\n".join(map(json.dumps, events)) + "\n]\n")
+    reduce_trace(raw, window)
+    return shard / FILENAME
+
+
+def merged(run, events, window, name="s0"):
+    """The view a report reads: one shard reduced, then merged."""
+    summary = reduced(run, name, events, window)
+    merge_summaries(run / FILENAME, [(summary, 0)])
+    return load_view(run / FILENAME)
 
 
 def box(ts, dur, tid=2, name="MVIN"):
@@ -35,7 +78,7 @@ class NpuSummaryTest(unittest.TestCase):
             shard = run / FILENAME
             merge_summaries(shard, [(shard, -8_000_000)])
             raw.write_text(json.dumps([LOAD, box(10.1 - 8, 0.3), box(10.4 - 8, 0.1)]))
-            self.assertEqual(npu_view(shard), npu_view(raw))
+            self.assertEqual(core(npu_view(shard)), core(npu_view(raw)))
             self.assertEqual(len(npu_view(shard)["LOAD"]["busy"]), 2)
 
     def test_window_and_merge_match_an_equivalent_raw_trace(self):
@@ -64,7 +107,7 @@ class NpuSummaryTest(unittest.TestCase):
             merge_summaries(summary, [(paths[0], 0), (paths[1], -16_000_000)])
             self.assertEqual(trace_input(run), summary)
             compact, legacy = npu_view(summary), npu_view(raw)
-            self.assertEqual(compact, legacy)
+            self.assertEqual(core(compact), core(legacy))
             self.assertEqual(compact["waits_by_hart"], {"0": [[12, 14]], "1": [[15, 17]]})
             self.assertEqual(hardware_lanes(compact, 10, []), hardware_lanes(legacy, 10, []))
             self.assertEqual(npu_in(compact, 13, 14)["gemmini_commands"], 1)  # CONFIG only
@@ -87,3 +130,162 @@ class NpuSummaryTest(unittest.TestCase):
         self.assertEqual(projected["dma_write"], [[2, 16], [3, 32], [4, 16]])
         # An interval's commands are those the report counts over it.
         self.assertEqual(npu_in(view, 11, 14)["LOAD"]["commands"], 2)
+
+
+LOOP_EVENTS = [LOAD, CONFIG, EXECUTE, COUNTS,
+               loop(11, 4, 7, posted=10.5, macs=1000),
+               command(11, 2, 8, "COMPUTE", parent=7), command(12, 1, 9, "MVIN", tid=2, parent=7),
+               command(10, 0.5, 20, "MVIN", tid=2, posted=10.2, spad_writes=4),
+               command(10.6, 0.1, 21, "FLUSH", tid=1, posted=10.6),
+               command(15.5, 1, 22, "LOOP_CONV_WS", tid=1, posted=15.4, conv=1, macs=50, spad_reads=5),
+               dma(11.5, "b", 1), dma(12.5, "e", 1)]
+LOOP_EVENTS[-2]["args"].update(command_id=9)
+LOOP_EVENTS += [{**dma(13.5, "b", 2, "DMA_WRITE"), "args": {"bytes": 32, "requests": 1, "command_id": 8}},
+                dma(14.5, "e", 2, "DMA_WRITE")]
+KERNEL = [11, 15, 0, 10.5, "ws", 0, 64, 32, [[11, 13], [13.5, 14.5]], 3, 2, 4, 0, 1, 2, 1, 64, 0,
+          1000, 10, 20, 30, 40, 0]
+
+
+class CommandRecordsTest(unittest.TestCase):
+    maxDiff = None
+
+    def test_kernel_conv_work_and_posts_are_reduced_and_loops_stay_out_of_unit_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            view = merged(run, LOOP_EVENTS, (10e6, 20e6))
+            raw = run / "trace.json"
+            raw.write_text(json.dumps(LOOP_EVENTS))
+            legacy = npu_view(raw)
+        self.assertEqual(view["kernels"], [KERNEL])
+        self.assertEqual(view["conv"], [[15.5, 16.5, 0, 15.4, 50, 5, 0, 0, 0]])
+        self.assertEqual(view["work"], [[10, 10.5, 0, 10.2, 0, 0, 4, 0, 0]])
+        self.assertEqual(view["posts"], [[10.6, 0]])
+        self.assertTrue(view["counts_recorded"])
+        self.assertEqual(view["EXECUTE"]["busy"], [[11, 13]])
+        for key in ("kernels", "conv", "work", "posts", "counts_recorded"):
+            self.assertEqual(view[key], legacy[key], key)
+
+    def test_npu_in_sums_counts_by_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            view = merged(Path(tmp), LOOP_EVENTS, (10e6, 20e6))
+        self.assertEqual(npu_in(view, 11, 15)["macs"], 1000)
+        self.assertEqual(npu_in(view, 11, 15)["SPAD_WRITE_rows"], 20)
+        self.assertEqual(npu_in(view, 10, 11)["SPAD_WRITE_rows"], 4)
+        self.assertEqual(npu_in(view, 15, 20)["SPAD_READ_rows"], 5)
+        self.assertEqual(npu_in(view, 12, 15)["macs"], 0)  # the loop started at 11, outside [12, 15)
+
+    def test_merge_shifts_and_scales_times_but_never_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            events = [*LOOP_EVENTS, unfinished(12, 30, "LOOP_WS", posted=11.9)]
+            summary = reduced(run, "s0", events, (10e6, 20e6))
+            merge_summaries(run / FILENAME, [(summary, 2_000_000, 10_000_000, 2)])
+            view = load_view(run / FILENAME)
+        at = lambda t: 10 + (t - 10) * 2 + 2
+        [kernel] = view["kernels"]
+        self.assertEqual(kernel[:4], [at(11), at(15), 0, at(10.5)])
+        self.assertEqual(kernel[8], [[at(11), at(13)], [at(13.5), at(14.5)]])
+        self.assertEqual(kernel[8][0][1] - kernel[8][0][0], 4)  # 2 us of busy time became 4
+        self.assertEqual(kernel[18:23], [1000, 10, 20, 30, 40])
+        self.assertEqual(view["work"][0][:4], [at(10), at(10.5), 0, at(10.2)])
+        self.assertEqual(view["conv"][0][:4], [at(15.5), at(16.5), 0, at(15.4)])
+        self.assertEqual(view["posts"], [[at(10.6), 0]])
+        self.assertEqual(view["placeholders"][0]["ts"], at(12))
+        self.assertEqual(view["placeholders"][0]["posted"], at(11.9))
+        self.assertEqual(view["counts_missing"], [[at(12), at(20), "unfinished:30"]])
+
+    def test_unfinished_commands_keep_identity_and_hide_counts_and_busy_after_acceptance(self):
+        events = [LOAD, EXECUTE, COUNTS, box(12, 1),
+                  unfinished(40, 5, "LOOP_WS", posted=39),
+                  unfinished(41, 6, "COMPUTE", parent=5, hart=1),
+                  unfinished(45, 7, "MVOUT", posted=44.5, reason="dma_outstanding")]
+        with tempfile.TemporaryDirectory() as tmp:
+            view = merged(Path(tmp), events, (10e6, 90e6))
+        self.assertEqual([(p["kind"], p["command_id"], p["ts"], p["hart"], p["posted"]) for p in view["placeholders"]],
+                         [("kernel", 5, 40, 1, 39), ("work", 7, 45, 1, 44.5)])
+        self.assertEqual([r[:2] for r in view["counts_missing"]], [[40, 90], [41, 90], [45, 90]])
+        self.assertEqual({r[2] for r in view["trace_missing"]}, {"unfinished:5", "unfinished:6", "unfinished:7"})
+        self.assertFalse(view["counts_recorded"])
+        self.assertEqual(npu_in(view, 50, 80).keys(), set())
+        self.assertEqual(npu_in(view, 10, 30)["macs"], 0)
+        self.assertEqual(npu_in(view, 10, 30)["LOAD"]["commands"], 1)
+
+    def test_a_loop_with_a_slice_stays_a_kernel_and_is_flagged_unfinished(self):
+        events = [LOAD, CONFIG, EXECUTE, COUNTS, loop(11, 4, 7), unfinished(11, 7, "LOOP_WS", at="roi_end")]
+        with tempfile.TemporaryDirectory() as tmp:
+            view = merged(Path(tmp), events, (10e6, 20e6))
+        self.assertEqual(view["placeholders"], [])
+        self.assertEqual(view["kernels"][0][-1], 1)
+        self.assertEqual(view["kernels"][0][18], 1000)
+
+    def test_missing_and_uncounted_shards_hide_only_their_own_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            counted = reduced(run, "s0", [LOAD, EXECUTE, COUNTS, loop(11, 2, 7, df="ws")], (10e6, 14e6))
+            plain = reduced(run, "s1", [LOAD, EXECUTE, box(31, 1)], (30e6, 34e6))
+            merge_summaries(run / FILENAME, [(counted, 0), (plain, -6_000_000)], missing=[(40, 44)])
+            view = load_view(run / FILENAME)
+        self.assertFalse(view["counts_recorded"])
+        self.assertEqual(view["counts_missing"], [[24, 28, "no-counts-metadata"], [40, 44, "shard-missing"]])
+        self.assertEqual(view["trace_missing"], [[40, 44, "shard-missing"]])
+        self.assertEqual(npu_in(view, 11, 13)["macs"], 1000)
+        self.assertNotIn("macs", npu_in(view, 25, 27))
+        self.assertIn("LOAD", npu_in(view, 25, 27))
+        self.assertNotIn("macs", npu_in(view, 41, 43))
+        self.assertNotIn("LOAD", npu_in(view, 41, 43))
+        self.assertNotIn("npu_busy_us", npu_in(view, 41, 43))
+
+    def test_counts_metadata_without_count_args_means_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            view = merged(Path(tmp), [LOAD, COUNTS, box(11, 1)], (10e6, 14e6))
+        self.assertTrue(view["counts_recorded"])
+        self.assertEqual(npu_in(view, 10, 14)["macs"], 0)
+        self.assertEqual(view["work"], [])
+
+    def test_a_view_file_from_before_counts_loads_without_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            merged(run, [LOAD, box(11, 1)], (10e6, 14e6))
+            old = run / FILENAME
+            data = json.loads(old.read_text())
+            for key in ("kernels", "conv", "work", "posts", "placeholders", "counts_recorded", "counts_missing",
+                        "trace_missing"):
+                del data[key]
+            old.write_text(json.dumps(data))
+            view = load_view(old)
+        self.assertFalse(view["counts_recorded"])
+        self.assertEqual((view["kernels"], view["work"], view["counts_missing"]), ([], [], []))
+        out = npu_in(view, 10, 14)
+        self.assertEqual(out["LOAD"]["commands"], 1)
+        self.assertNotIn("macs", out)
+
+
+    def test_raw_trace_unfinished_range_runs_to_the_end_and_hides_what_follows(self):
+        events = [LOAD, EXECUTE, COUNTS, box(12, 1), unfinished(40, 5, "LOOP_WS", posted=39)]
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "trace.json"
+            raw.write_text(json.dumps(events))
+            view = npu_view(raw)
+        self.assertEqual(view["counts_missing"], [[40, float("inf"), "unfinished:5"]])
+        self.assertEqual(view["trace_missing"], view["counts_missing"])
+        self.assertEqual(npu_in(view, 50, 80).keys(), set())
+        self.assertIn("macs", npu_in(view, 10, 30))
+
+    def test_an_unfinished_conv_loop_and_its_child_make_one_work_placeholder_and_no_kernel(self):
+        events = [LOAD, EXECUTE, COUNTS,
+                  unfinished(40, 5, "LOOP_CONV_WS", posted=39),
+                  unfinished(41, 6, "COMPUTE", parent=5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            view = merged(Path(tmp), events, (10e6, 90e6))
+        self.assertEqual([(p["kind"], p["command_id"], p["ts"]) for p in view["placeholders"]], [("work", 5, 40)])
+
+    def test_malformed_loop_and_unfinished_records_are_skipped_not_fatal(self):
+        partial = loop(11, 4, 7)
+        del partial["args"]["full_c"]
+        events = [LOAD, CONFIG, EXECUTE, COUNTS, partial,
+                  {"ph": "i", "name": "diollama_unfinished", "ts": 40}]
+        with tempfile.TemporaryDirectory() as tmp:
+            view = merged(Path(tmp), events, (10e6, 90e6))
+        self.assertEqual((view["kernels"], view["placeholders"]), ([], []))
+        self.assertEqual(view["counts_missing"], [[40, 90, "unfinished:unknown"]])
+        self.assertEqual(view["trace_missing"], view["counts_missing"])
