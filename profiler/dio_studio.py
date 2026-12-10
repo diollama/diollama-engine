@@ -265,7 +265,7 @@ class _Energy:
     """Memory energy of counter windows: DRAM = the rank energy counter deltas; NPU SRAM = the row counter deltas
     x CACTI per-row energy plus bank leakage x window time. A value that cannot be reported is absent and its
     family has a reason (`no-counters`, `partial-detail`, `counter-gap`, the counter's unavailable reason,
-    `window-too-short` for DRAM, a CACTI reason for SRAM)."""
+    `window-too-short` for DRAM, `missing-sram-counters` or a CACTI reason for SRAM)."""
 
     def __init__(self, keys, sram, scale, provenance):
         self.dram_keys = [key for key in keys if dio_report.DRAM_ENERGY.fullmatch(key[0])]
@@ -301,9 +301,9 @@ class _Energy:
             return None, "window-too-short"
         return sum(values.values()), None
 
-    def dynamic(self, rows) -> float:
-        """pJ of SRAM row accesses {counter name: rows}."""
-        return sum(rows.get(name, 0) * self.coefficients[unit][field] for name, (unit, field) in SRAM_COUNTERS.items())
+    def dynamic(self, rows: dict[str, int]) -> float:
+        """pJ of SRAM row accesses, with all four counts from counters or trace."""
+        return sum(rows[name] * self.coefficients[unit][field] for name, (unit, field) in SRAM_COUNTERS.items())
 
     def leakage(self, ticks) -> float:
         return self.leak_mw * ticks * self.scale * 1e3  # mW x us = 1e3 pJ
@@ -312,6 +312,8 @@ class _Energy:
         values, why = self._values(record, self.sram_keys)
         if values is None:
             return None, why
+        if values.keys() != SRAM_COUNTERS.keys():
+            return None, "missing-sram-counters"
         if self.coefficients is None:
             return None, self.reason
         return self.dynamic(values) + self.leakage(sum(b - a for a, b in segments)), None

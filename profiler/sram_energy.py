@@ -131,8 +131,8 @@ def coefficients(geometry: dict, cacti: Path | None, run_dir: Path,
 
     Returns (value, None) or (None, reason) with reason one of cacti-missing,
     cacti-failed, cacti-timeout, cacti-output, cacti-range. The result is cached
-    in run_dir/sram-energy.json under the sha256 of the CACTI cfg texts, so a
-    changed geometry never reads another geometry's numbers.
+    in run_dir/sram-energy.json under the sha256 of the per-bank CACTI cfg
+    texts. Bank counts always come from the current geometry.
     """
     structs = _structures(geometry)
     if structs is None or any(size < MIN_BYTES for size, _, _ in structs.values()):
@@ -144,8 +144,11 @@ def coefficients(geometry: dict, cacti: Path | None, run_dir: Path,
     try:
         cached = json.loads(cache.read_text())
         if cached.get("key") == key and isinstance(cached.get("value"), dict):
-            return cached["value"], None
-    except (OSError, ValueError, AttributeError):
+            value = cached["value"]
+            for name, (_, _, banks) in structs.items():
+                value[name] = {**value[name], "banks": banks}
+            return value, None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
         pass
 
     if cacti is None or not Path(cacti).is_file():

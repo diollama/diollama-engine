@@ -1353,6 +1353,29 @@ class EnergyTest(unittest.TestCase):
         self.assertNotIn("e2e_total_pj", missing["energy"])
         self.assertNotIn("coefficients", missing["energy"])
 
+    def test_each_sram_counter_is_required_for_window_energy_but_not_node_energy(self) -> None:
+        rows = part_run(1000, 400, (10, 20, 30, 40), *op(100, 200, "mul_mat", "a"))
+        trace = [work(120, 110, rows=(10, 20, 30, 40))]
+        for name in SRAM_ROWS:
+            with self.subTest(counter=name):
+                report = self.build([row for row in rows if row.name != name], trace)
+                self.assertEqual(report["totals_e2e"]["energy"], {
+                    "estimated": False, "dram_pj": 400, "reasons": {"sram": "missing-sram-counters"},
+                })
+                part = self.find(report["structure_parts"]["prefill"], part="p")
+                self.assertEqual(part["energy"], {
+                    "estimated": False, "dram_pj": 400, "reasons": {"sram": "missing-sram-counters"},
+                    "dram_unattributed_pj": 360,
+                })
+                node = self.find(report["structure_nodes"]["prefill"], node="a")
+                self.assertEqual(node["energy"]["sram_pj"], 10 * 2 + 20 * 3 + 30 * 5 + 40 * 7 + LEAK * 100)
+
+    def test_explicit_zero_sram_rows_keep_leakage_and_total(self) -> None:
+        report = self.build(part_run(1000, 400, NO_ROWS))
+        self.assertEqual(report["totals_e2e"]["energy"], {
+            "estimated": False, "dram_pj": 400, "sram_pj": LEAK * 1000, "total_pj": 400 + LEAK * 1000,
+        })
+
     def short_layout(self, k, dram):
         """The test_part_after_last_layer_is_outside_layers layout scaled by k: L1 measured [6k, 9k] holds `dram`."""
         z = NO_ROWS

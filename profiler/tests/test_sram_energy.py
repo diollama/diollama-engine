@@ -118,6 +118,12 @@ class SramEnergyTest(unittest.TestCase):
         self.assertEqual(second.calls, [])
         self.assertEqual(sram_energy.coefficients(GEOMETRY, Path("/nonexistent"), self.dir), (value, None))
 
+    def test_bank_count_change_reuses_per_bank_coefficients_but_not_bank_count(self) -> None:
+        original, _ = sram_energy.coefficients(GEOMETRY, self.cacti, self.dir, FakeCacti())
+        wider, reason = sram_energy.coefficients(dict(GEOMETRY, spad_banks=8), None, self.dir)
+        self.assertIsNone(reason)
+        self.assertEqual(wider, {**original, "spad": {**original["spad"], "banks": 8}})
+
     def test_geometry_change_invalidates_cache(self):
         first = FakeCacti()
         sram_energy.coefficients(GEOMETRY, self.cacti, self.dir, first)
