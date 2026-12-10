@@ -1,6 +1,7 @@
 from m5.objects.ClockedObject import ClockedObject
 from m5.params import *
 from m5.proxy import *
+from m5.SimObject import PyBindMethod
 
 
 class NpuBridge(ClockedObject):
@@ -10,6 +11,7 @@ class NpuBridge(ClockedObject):
     abstract = True
     cxx_header = "bridge/gem5/npu_bridge.hh"
     cxx_class = "gem5::NpuBridge"
+    cxx_exports = [PyBindMethod("markTraceUnfinished"), PyBindMethod("queuedCommandIds")]
 
     system = Param.System(Parent.any, "System whose cores issue commands")
     dma = RequestPort("DMA port into the memory system")
@@ -75,4 +77,9 @@ class NpuBridge(ClockedObject):
     )
     stop_on_fault = Param.Bool(
         True, "End the simulation on a model fault (run is invalid)"
+    )
+    qa_stop_after_post = Param.String(
+        "",
+        "QA only: exit with cause dio_qa_stop right after the frontend "
+        "queues a post of this command (e.g. LOOP_WS; '' = off)",
     )

@@ -123,6 +123,21 @@ parser.add_argument("--dio-units", type=dio_units, metavar="DEPTH:N[,N-M...]",
                          "(ordinals from 0) on the switch CPU, the rest on --cpu")
 parser.add_argument("--dio-exit-at", type=dio_marker, metavar="S[.L]",
                     help="exit at this coordinator marker (instrumentation on)")
+# QA-only options (default off): settled readings and cut evidence for the counter protocol.
+parser.add_argument("--dio-dump-at-roi-end", action="store_true",
+                    help="QA: dump stats (no reset) right after the ROI end rows")
+parser.add_argument("--dio-dump-at-units", action="store_true",
+                    help="QA: dump stats (no reset) after each handoff's post-switch rows and print "
+                         "each DRAM rank's energy read before resume")
+parser.add_argument("--dio-dump-at-layers", type=int, metavar="N",
+                    help="QA: dump stats (no reset) at the step, layer and part markers of step N "
+                         "and at the step marker after it")
+parser.add_argument("--dio-report-queued", action="store_true",
+                    help="QA: at exit print the commands still queued in the frontend and mark "
+                         "unfinished commands in the trace")
+parser.add_argument("--dio-qa-stop-after-post", default="", metavar="NAME",
+                    help="QA: exit (code 0) right after the frontend queues a post of this command, "
+                         "e.g. LOOP_WS")
 parser.add_argument("--clock", default="1GHz")
 parser.add_argument("--rocket", action="store_true",
                     help="shape the Minor core like Rocket (needs --cpu minor)")
@@ -191,6 +206,13 @@ if first_marker is not None and not instrumentation:
     parser.error("--dio-switch-at and --dio-exit-at require --instrumentation on")
 if args.dio_units and not (args.dio_switch_at and args.switch_to):
     parser.error("--dio-units requires --dio-switch-at and --switch-to")
+if ((args.dio_dump_at_roi_end or args.dio_dump_at_units or args.dio_dump_at_layers is not None)
+        and not instrumentation):
+    parser.error("--dio-dump-at-* require --instrumentation on")
+if args.dio_dump_at_units and not args.dio_units:
+    parser.error("--dio-dump-at-units requires --dio-units")
+if args.dio_dump_at_layers is not None and not 0 <= args.dio_dump_at_layers <= 0x7ffffffe:
+    parser.error("--dio-dump-at-layers must be a step index")
 
 system = System()
 system.clk_domain = SrcClockDomain(clock=args.clock,
@@ -255,6 +277,7 @@ system.gemmini = GemminiRocc(
                              togsim_trace_file=args.togsim_trace,
                               serial=args.serial,
                               host_context=0,
+                              qa_stop_after_post=args.dio_qa_stop_after_post,
                               **gemmini_overrides(args))
 
 sdk_version = dio_preflight(args.binary, instrumentation, system.gemmini)
@@ -265,6 +288,7 @@ if instrumentation:
         sys.exit(2)
     system.dio_events = DioEventRecorder(
         wired_hart=int(system.gemmini.host_context),
+        npu=system.gemmini,
         sdk_version=sdk_version,
         record_states=args.dio_states == "on",
         sample_period=f"{args.dio_sample_ns}ns",
@@ -277,6 +301,10 @@ if instrumentation:
         # A restored layer cut can arrive before the next step marker.
         initial_step=(first_marker[0] if args.restore and first_marker
                       and first_marker[1] >= 0 else -1),
+        initial_detailed=args.cpu != "atomic",
+        dump_units=args.dio_dump_at_units,
+        dump_step=-1 if args.dio_dump_at_layers is None else args.dio_dump_at_layers,
+        dump_roi_end=args.dio_dump_at_roi_end,
     )
 
 if args.caches:
@@ -352,6 +380,17 @@ system.mem_ctrl = MemCtrl()
 system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
 system.mem_ctrl.port = system.membus.mem_side_ports
 system.system_port = system.membus.cpu_side_ports
+dram_ranks = range(int(system.mem_ctrl.dram.ranks_per_channel))
+if instrumentation:
+    # Counter protocol rows (docs/diollama-sdk.md section 5): stat path -> dio.counter.<name>.
+    counters = [("gemmini.macs", "gemmini_macs"),
+                ("gemmini.spadReadRows", "gemmini_spad_read_rows"),
+                ("gemmini.spadWriteRows", "gemmini_spad_write_rows"),
+                ("gemmini.accReadRows", "gemmini_acc_read_rows"),
+                ("gemmini.accWriteRows", "gemmini_acc_write_rows")]
+    counters += [(f"mem_ctrl.dram.rank{r}.totalEnergy", f"dram_rank{r}_energy_pj") for r in dram_ranks]
+    system.dio_events.counter_stats = [stat for stat, _ in counters]
+    system.dio_events.counter_names = [name for _, name in counters]
 
 if args.bare_metal:
     system.workload = RiscvBareMetal(bootloader=args.binary,
@@ -385,19 +424,54 @@ if args.checkpoint_at_start and args.checkpoint_dir:
     m5.checkpoint(f"{args.checkpoint_dir}/cpt.0")
     print(f"DIOLLAMA checkpoint 0 @ tick {m5.curTick()}", flush=True)
     sys.exit(0)
+
+
+def cut(at: str) -> None:
+    """Before the run ends at `at`: mark unfinished NPU commands in the trace at a cut (dio_exit,
+    dio_qa_stop) or with --dio-report-queued, which also prints the frontend's queued commands."""
+    if args.dio_report_queued or at == "dio_qa_stop":
+        ids = [str(i) for i in system.gemmini.queuedCommandIds()]
+        print(" ".join(["DIOLLAMA qa queued", str(len(ids)), *ids]), flush=True)
+    if args.dio_report_queued or at in ("dio_exit", "dio_qa_stop"):
+        system.gemmini.markTraceUnfinished(at)
+
+
 switched = False
+# The wired hart runs a timed CPU (dio.counter.detailed).
+cpu_timed = args.cpu != "atomic"
 checkpoints = 0
 while True:
     event = m5.simulate()
     cause = event.getCause()
     if cause == "dio_exit":
         system.dio_events.stopActivity()
+        # Close the cut marker after any same-tick work its in-event snapshot missed.
+        system.dio_events.markClose("step" if args.dio_exit_at[1] == -2 else "layer")
+        system.dio_events.snapshotCountersNow()
+        cut(cause)
         print(f"Exiting @ tick {m5.curTick()} because dio exit (code 0)")
         sys.exit(0)
+    if cause == "dio_qa_stop":
+        cut(cause)
+        print(f"Exiting @ tick {m5.curTick()} because dio qa stop (code 0)")
+        sys.exit(0)
+    if cause == "dio_dump":
+        m5.stats.dump()
+        continue
     if cause in ("workbegin", "dio_switch"):
         boundary_tick = m5.curTick()
         m5.stats.dump()
+        # A dio_switch cut is a counter handoff; workbegin precedes roi_begin and writes no row.
+        handoff = instrumentation and cause == "dio_switch"
+        if handoff:
+            system.dio_events.markHandoff()
+            system.dio_events.markClose("step" if args.dio_switch_at[1] == -2 else "layer")
+            system.dio_events.snapshotCountersNow()
         m5.stats.reset()
+        if handoff:
+            system.dio_events.markEpoch()
+            system.dio_events.snapshotCountersNow()
+            system.dio_events.rememberCpus()
         if (switch_cpus and not switched
                 and (cause == "dio_switch" or args.dio_switch_at is None)):
             restored_roi = bool(args.restore and cause == "dio_switch")
@@ -412,8 +486,13 @@ while True:
                     system.dio_events.stopActivity()
                 system.dio_events.startActivity(restored_roi, True)
             switched = True
+            cpu_timed = True
+            if instrumentation and cause == "workbegin":
+                system.dio_events.setDetailed(True)
             tick = boundary_tick if cause == "dio_switch" else m5.curTick()
             print(f"DIOLLAMA switched to {args.switch_to} @ tick {tick}")
+        if handoff:
+            system.dio_events.deferHandoffClose(cpu_timed)
         continue
     if cause in ("dio_unit_on", "dio_unit_off"):
         on = cause == "dio_unit_on"
@@ -422,7 +501,17 @@ while True:
             sys.exit(2)
         pairs = [(system.cpu[i], switch_cpus[i]) for i in unit_cores]
         system.dio_events.stopActivity()
+        system.dio_events.markHandoff()
+        system.dio_events.snapshotCountersNow()
+        system.dio_events.rememberCpus()
         m5.switchCpus(system, pairs if on else [(new, old) for old, new in pairs])
+        cpu_timed = on or args.cpu != "atomic"
+        system.dio_events.deferHandoffClose(cpu_timed)
+        if args.dio_dump_at_units:
+            # Baseline of the settle check: after the drain, before resume.
+            for r in dram_ranks:
+                energy = system.dio_events.readStat(f"mem_ctrl.dram.rank{r}.totalEnergy")
+                print(f"DIOLLAMA qa pre-resume rank{r} {energy!r}", flush=True)
         system.dio_events.startActivity(bool(args.restore), True)
         print(f"DIOLLAMA unit switch to {args.switch_to if on else args.cpu} @ tick {m5.curTick()}")
         continue
@@ -436,6 +525,7 @@ while True:
             break
         continue
     break
+cut(event.getCause())
 print(f"Exiting @ tick {m5.curTick()} because {event.getCause()} "
       f"(code {event.getCode()})")
 sys.exit(event.getCode())

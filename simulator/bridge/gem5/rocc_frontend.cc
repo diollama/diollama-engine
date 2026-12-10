@@ -4,11 +4,51 @@
 #include "bridge/gem5/riscv_address_space.hh"
 #include "cpu/thread_context.hh"
 #include "debug/GemminiRocc.hh"
+#include "npu/isa/Isa.h"
+#include "sim/sim_exit.hh"
 
 namespace gem5
 {
 
 namespace npu = diollama::npu;
+
+namespace
+{
+
+/* The model's trace mnemonic of a command that never reached the device. */
+const char *
+postedName(const npu::RawCommand &command)
+{
+    using npu::isa::Funct;
+    switch (Funct(command.funct7())) {
+    case Funct::Mvin:              return "MVIN";
+    case Funct::Mvin2:             return "MVIN2";
+    case Funct::Mvin3:             return "MVIN3";
+    case Funct::Mvout:             return "MVOUT";
+    case Funct::Preload:           return "PRELOAD";
+    case Funct::ComputePreloaded:  return "COMPUTE_PRELOADED";
+    case Funct::ComputeAccumulate: return "COMPUTE_ACCUMULATED";
+    case Funct::Config:            return "CONFIG";
+    case Funct::Flush:             return "FLUSH";
+    case Funct::LoopWs:            return "LOOP_WS";
+    case Funct::Counter:           return "COUNTER";
+    case Funct::LoopConvWs:        return "LOOP_CONV_WS";
+    case Funct::LoopConvConfig1:
+    case Funct::LoopConvConfig2:
+    case Funct::LoopConvConfig3:
+    case Funct::LoopConvConfig4:
+    case Funct::LoopConvConfig5:
+    case Funct::LoopConvConfig6:   return "LOOP_CONV_CONFIG";
+    case Funct::LoopWsBounds:
+    case Funct::LoopWsAddrsAB:
+    case Funct::LoopWsAddrsDC:
+    case Funct::LoopWsStridesAB:
+    case Funct::LoopWsStridesDC:   return "LOOP_WS_CONFIG";
+    default:                       return "OTHER";
+    }
+}
+
+} // anonymous namespace
 
 RoccFrontend::RoccFrontend(const GemminiRoccParams &p)
     : NpuBridge(p),
@@ -54,6 +94,7 @@ RoccFrontend::issue(ThreadContext *tc, uint32_t inst,
     command.instruction = inst;
     command.rs1         = rs1;
     command.rs2         = rs2;
+    command.post_tick   = curTick();    /* trace only */
 
     // LazyRoCC.scala:415-423: a two-entry registered Queue before
     // Gemmini's raw_cmd_q. Never replay an accepted posted command.
@@ -65,11 +106,19 @@ RoccFrontend::issue(ThreadContext *tc, uint32_t inst,
         return std::nullopt;
     }
     if (!command.xd()) {
-        if (posted.empty())
-            schedule(dispatchEvent, clockEdge(Cycles(1)));
+        const bool idle_queue = posted.empty();
         posted.push_back({command, captureRiscvAddressSpace(tc)});
         ++nextCommandId;
         ++stats.commands;
+        // QA only: cut the run while this post is still in the queue,
+        // before its dispatch is scheduled.
+        if (!params().qa_stop_after_post.empty() &&
+            params().qa_stop_after_post == postedName(command)) {
+            exitSimulationLoopClassicNow("dio_qa_stop");
+            return 0;
+        }
+        if (idle_queue)
+            schedule(dispatchEvent, clockEdge(Cycles(1)));
         return 0;
     }
 
@@ -119,6 +168,18 @@ RoccFrontend::wakeWaiters()
         traceWait(hart, w.response ? "RD_WAIT" : "RS_FULL", w.since);
         w.tc->activate();
     }
+}
+
+std::vector<npu::UnfinishedCommand>
+RoccFrontend::queuedCommands() const
+{
+    std::vector<npu::UnfinishedCommand> queued;
+    for (const auto &p : posted) {
+        const auto &c = p.command;
+        queued.push_back({c.command_id, 0, c.hart_id, postedName(c),
+                          c.post_tick, c.post_tick, "queued", true});
+    }
+    return queued;
 }
 
 bool

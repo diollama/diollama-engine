@@ -47,6 +47,7 @@ namespace gem5
 
 struct DioEventRecorderParams;
 class BaseCPU;
+class NpuBridge;
 
 class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
 {
@@ -62,9 +63,24 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     // Harts whose context is not halted.
     std::vector<int> busyHarts() const;
 
+    // Counter protocol (docs/diollama-sdk.md section 5), driven by the runner at CPU handoffs.
+    void markHandoff();
+    void markClose(const std::string &kind);
+    void markEpoch();
+    void markCpuEpoch();
+    void snapshotCountersNow();
+    void rememberCpus();
+    void snapshotRememberedCpus();
+    void setDetailed(bool timed);
+    // Write the post-switch rows at the resume tick, before any CPU tick there.
+    void deferHandoffClose(bool new_detailed);
+    // QA only: the value of a scalar stat (path relative to the system); writes nothing.
+    double readStat(const std::string &path) const;
+
   private:
     System *const system;
     const uint32_t wiredHart;
+    NpuBridge *const npu;
     const uint32_t sdkVersion;
     const int switchStep;
     const int switchLayer;
@@ -82,6 +98,26 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     std::unordered_set<std::string> names;
     std::unordered_map<ContextID, std::vector<const std::string *>> spans;
     bool inRoi = false;
+
+    // Snapshotted stats (paths relative to the system) and their row names.
+    const std::vector<std::string> counterStats;
+    const std::vector<std::string> counterNames;
+    // The wired hart's CPU is timed; written as dio.counter.detailed with every snapshot.
+    bool cpuDetailed;
+    uint64_t epochs = 0;
+    uint64_t cpuEpochs = 0;
+    uint64_t handoffs = 0;
+    // A stats reset (markEpoch) happened since the last markHandoff.
+    bool resetInHandoff = false;
+    // Tick of the marker that requested the last dio_switch or dio_exit.
+    Tick cutTick = 0;
+    std::vector<BaseCPU *> rememberedCpus;
+    bool newDetailed = false;
+    EventFunctionWrapper handoffEvent;
+    // QA only: exit with cause dio_dump after the rows of these points.
+    const bool dumpUnits;
+    const int dumpStep;
+    const bool dumpRoiEnd;
 
     struct HartSample
     {
@@ -107,12 +143,16 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
         explicit EventStats(statistics::Group *parent);
         statistics::Scalar events;
         statistics::Scalar badEvents;
+        statistics::Scalar badCounterStats;
     } stats;
 
     void flush();
     void sample();
     void writeState(const HartSample &hart);
-    void snapshotCounters(Tick tick);
+    // @cpus: the CPU per thread to read cycles/insts from (nullptr: the current ones).
+    void snapshotCounters(Tick tick, const std::vector<BaseCPU *> *cpus = nullptr);
+    void writeControl(const char *name, uint64_t value);
+    void closeHandoff();
     void badEvent(ThreadContext *tc, const char *reason);
 };
 

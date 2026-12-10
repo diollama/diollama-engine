@@ -33,13 +33,30 @@ class NpuBridge : public ClockedObject, public diollama::npu::DeviceHost
     Port &getPort(const std::string &if_name,
                   PortID idx = InvalidPortID) override;
     void init() override;
+    void preDumpStats() override;
+
+    /*
+     * The run is cut here: write a diollama_unfinished trace event for every
+     * command accepted but not finished, still queued in the frontend, or
+     * whose stores have not all reached memory. @at tags the cut.
+     */
+    void markTraceUnfinished(const std::string &at);
+    // Ids of the posted commands the frontend has not handed to the device.
+    std::vector<uint64_t> queuedCommandIds() const;
 
   protected:
     diollama::npu::Accept submit(const diollama::npu::RawCommand &command,
                                    const AddressSpacePtr &space);
     bool deviceBusy() const { return !device.quiescent(); }
     virtual void onDeviceProgress() = 0;
+    // Posted commands not yet handed to the device, oldest first.
+    virtual std::vector<diollama::npu::UnfinishedCommand> queuedCommands() const
+    {
+        return {};
+    }
     void traceWait(uint32_t issuer, const char *reason, Tick since);
+    // Add the device's work since the last call to the work stats.
+    void syncCounters();
 
     struct NpuStats : public statistics::Group
     {
@@ -54,6 +71,12 @@ class NpuBridge : public ClockedObject, public diollama::npu::DeviceHost
         statistics::Scalar modelFaults;
         statistics::Scalar fenceWaitTicks;
         statistics::Value dataflowOverrides;
+        // Work counts of the device model (observation only).
+        statistics::Scalar macs;
+        statistics::Scalar spadReadRows;
+        statistics::Scalar spadWriteRows;
+        statistics::Scalar accReadRows;
+        statistics::Scalar accWriteRows;
     } stats;
 
   private:
@@ -85,6 +108,11 @@ class NpuBridge : public ClockedObject, public diollama::npu::DeviceHost
     const unsigned dmaMinResponseCycles;
     diollama::npu::gemmini::GemminiDevice device;
     bool stopOnFault;
+    struct WorkTotals
+    {
+        uint64_t macs = 0;
+        diollama::npu::LocalMemory::Accesses rows;
+    } synced;
 
     std::ofstream traceFile;
     std::ofstream togsimFile;

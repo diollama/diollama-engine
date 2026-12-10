@@ -24,7 +24,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from m5.params import Param, VectorParam
+from m5.params import NULL, Param, VectorParam
 from m5.proxy import Parent
 from m5.SimObject import PyBindMethod, SimObject
 
@@ -33,11 +33,19 @@ class DioEventRecorder(SimObject):
     type = "DioEventRecorder"
     cxx_header = "bridge/gem5/dio_event_recorder.hh"
     cxx_class = "gem5::DioEventRecorder"
-    cxx_exports = [PyBindMethod("stopActivity"), PyBindMethod("startActivity"), PyBindMethod("busyHarts")]
+    cxx_exports = [
+        PyBindMethod("stopActivity"), PyBindMethod("startActivity"), PyBindMethod("busyHarts"),
+        # Counter protocol rows at CPU handoffs (docs/diollama-sdk.md section 5).
+        PyBindMethod("deferHandoffClose"), PyBindMethod("markHandoff"), PyBindMethod("markClose"),
+        PyBindMethod("setDetailed"), PyBindMethod("snapshotCountersNow"), PyBindMethod("markEpoch"),
+        PyBindMethod("markCpuEpoch"), PyBindMethod("rememberCpus"), PyBindMethod("snapshotRememberedCpus"),
+        PyBindMethod("readStat"),
+    ]
 
     system = Param.System(Parent.any, "System whose harts emit events")
     file = Param.String("diollama-events.tsv", "DioLlama event file in simout")
     wired_hart = Param.Unsigned(0, "Hart attributed the Gemmini commands")
+    npu = Param.NpuBridge(NULL, "NPU whose trace marks the commands unfinished at roi_end")
     sdk_version = Param.Unsigned(0, "SDK version declared in the program ELF")
     switch_step = Param.Int(-1, "CPU switch step (-1 disables the trigger)")
     switch_layer = Param.Int(-1, "CPU switch layer (-2 for the step marker)")
@@ -48,3 +56,9 @@ class DioEventRecorder(SimObject):
     initial_step = Param.Int(-1, "Step at restore before the first step marker")
     record_states = Param.Bool(True, "Record exact per-hart ROI state transitions")
     sample_period = Param.Latency("0ns", "Time between CPU activity samples (0 disables)")
+    counter_stats = VectorParam.String([], "stats snapshotted (paths relative to system)")
+    counter_names = VectorParam.String([], "row names (dio.counter.<name>), same length")
+    initial_detailed = Param.Bool(True, "The wired hart starts on a timed CPU (dio.counter.detailed)")
+    dump_units = Param.Bool(False, "QA only: exit with cause dio_dump after each handoff's post-switch rows")
+    dump_step = Param.Int(-1, "QA only: exit with cause dio_dump at the markers of this step (-1 disables)")
+    dump_roi_end = Param.Bool(False, "QA only: exit with cause dio_dump after the ROI end rows")

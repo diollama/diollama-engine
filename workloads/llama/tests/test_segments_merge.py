@@ -103,6 +103,44 @@ def test_exit_closing_is_written_once(tmp_path):
     assert once.count("dio.counter.close_step") == 1
 
 
+def test_exit_closing_follows_the_runners_close_group(tmp_path):
+    """The runner closes the exit marker itself (2003 pJ, before the final dump); the settled 2009 still follows."""
+    work = tmp_path / "s0"
+    first_shard(work)
+    rows = dio_events.parse(work / dio_events.EVENTS)
+    rows += [dio_events.Row(5000, 0, C, "dio.counter.close_step", 5000, 0),
+             dio_events.Row(5000, 0, C, "dio.counter.gemmini_macs", 4000, 0),
+             dio_events.Row(5000, 0, C, "dio.counter.dram_rank0_energy_pj", 2003, 0),
+             dio_events.Row(5000, 0, C, "dio.counter.detailed", 1, 0)]
+    dio_events.write(work / dio_events.EVENTS, rows)
+    assert segments.append_exit_closing(work)
+    assert not segments.append_exit_closing(work)
+    tail = [(r.name, r.value) for r in dio_events.parse(work / dio_events.EVENTS)[-7:]]
+    assert tail == [("dio.counter.close_step", 5000), ("dio.counter.gemmini_macs", 4000),
+                    ("dio.counter.dram_rank0_energy_pj", 2003), ("dio.counter.detailed", 1),
+                    ("dio.counter.close_step", 5000), ("dio.counter.detailed", 1),
+                    ("dio.counter.dram_rank0_energy_pj", 2009)]
+
+
+def test_exit_closing_is_appended_when_the_snapshot_already_reads_the_settled_energy(tmp_path):
+    """The runner's full group reads 2009 pJ, the same as the final dump: the settled group still follows it once."""
+    work = tmp_path / "s0"
+    first_shard(work)
+    rows = dio_events.parse(work / dio_events.EVENTS)
+    rows += [dio_events.Row(5000, 0, C, "dio.counter.close_step", 5000, 0),
+             dio_events.Row(5000, 0, C, "dio.counter.gemmini_macs", 4000, 0),
+             dio_events.Row(5000, 0, C, "dio.counter.dram_rank0_energy_pj", 2009, 0),
+             dio_events.Row(5000, 0, C, "dio.counter.detailed", 1, 0)]
+    dio_events.write(work / dio_events.EVENTS, rows)
+    assert segments.append_exit_closing(work)
+    once = (work / dio_events.EVENTS).read_bytes()
+    assert not segments.append_exit_closing(work)
+    assert (work / dio_events.EVENTS).read_bytes() == once
+    tail = [(r.name, r.value) for r in dio_events.parse(work / dio_events.EVENTS)[-3:]]
+    assert tail == [("dio.counter.close_step", 5000), ("dio.counter.detailed", 1),
+                    ("dio.counter.dram_rank0_energy_pj", 2009)]
+
+
 def test_shard_without_energy_lines_leaves_dram_empty(tmp_path):
     work = tmp_path / "s0"
     shard(work, [(100, 0, "layer", "dio.layer", 3)], [{"finalTick": 100, "system.gemmini.macs": 9}],

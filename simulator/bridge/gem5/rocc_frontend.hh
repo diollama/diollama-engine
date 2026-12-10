@@ -36,6 +36,7 @@ class RoccFrontend : public NpuBridge, public RiscvISA::RoccAccelerator
     bool idle() const;
     void signalIfDrained();
     void onDeviceProgress() override;
+    std::vector<diollama::npu::UnfinishedCommand> queuedCommands() const override;
 
     /* A hart whose last RoCC instruction must run again. */
     struct Waiter

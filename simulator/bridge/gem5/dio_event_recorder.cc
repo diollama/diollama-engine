@@ -29,6 +29,7 @@
 #include "bridge/gem5/dio_event_recorder.hh"
 
 #include <array>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -37,6 +38,7 @@
 #include "base/output.hh"
 #include "base/stats/info.hh"
 #include "base/trace.hh"
+#include "bridge/gem5/npu_bridge.hh"
 #include "cpu/base.hh"
 #include "cpu/thread_context.hh"
 #include "debug/DioEvents.hh"
@@ -67,6 +69,22 @@ constexpr std::array<std::string_view, 9> FixedNames = {
     "", ""
 };
 constexpr int StepMarker = -2;
+constexpr std::string_view CounterPrefix = "dio.counter.";
+
+// A configured counter row name: one [a-z][a-z0-9_]* segment, the row name at most 63 bytes.
+bool
+validCounterName(const std::string &name)
+{
+    if (name.empty() || name.size() > 63 - CounterPrefix.size() ||
+        name[0] < 'a' || name[0] > 'z') {
+        return false;
+    }
+    for (const char c : name) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+    }
+    return true;
+}
 
 std::optional<std::string_view>
 readName(ThreadContext *tc, Addr va, std::array<char, 64> &buf)
@@ -99,24 +117,40 @@ readName(ThreadContext *tc, Addr va, std::array<char, 64> &buf)
 } // anonymous namespace
 
 DioEventRecorder::DioEventRecorder(const Params &p)
-    : SimObject(p), system(p.system), wiredHart(p.wired_hart),
+    : SimObject(p), system(p.system), wiredHart(p.wired_hart), npu(p.npu),
       sdkVersion(p.sdk_version), switchStep(p.switch_step),
       switchLayer(p.switch_layer), exitStep(p.exit_step),
       exitLayer(p.exit_layer), unitDepth(p.unit_depth),
       detailedUnits(p.detailed_units.begin(), p.detailed_units.end()),
       currentStep(p.initial_step),
+      counterStats(p.counter_stats), counterNames(p.counter_names),
+      cpuDetailed(p.initial_detailed),
+      handoffEvent([this] { closeHandoff(); }, name() + ".handoff", false,
+                   Event::Minimum_Pri),
+      dumpUnits(p.dump_units), dumpStep(p.dump_step),
+      dumpRoiEnd(p.dump_roi_end),
       recordStates(p.record_states), samplePeriod(p.sample_period),
       sampleEvent([this] {
           sample();
           schedule(sampleEvent, curTick() + samplePeriod);
       }, name() + ".sample", false, Event::Progress_Event_Pri), stats(this)
 {
+    fatal_if(counterStats.size() != counterNames.size(),
+             "%s: counter_stats has %d entries, counter_names %d", name(),
+             counterStats.size(), counterNames.size());
+    for (const auto &counter : counterNames) {
+        fatal_if(!validCounterName(counter),
+                 "%s: counter name '%s' must match [a-z][a-z0-9_]* and fit "
+                 "a 63-byte row name", name(), counter);
+    }
 }
 
 DioEventRecorder::~DioEventRecorder()
 {
     if (sampleEvent.scheduled())
         deschedule(sampleEvent);
+    if (handoffEvent.scheduled())
+        deschedule(handoffEvent);
     RiscvISA::registerDioEventSink(system, nullptr);
 }
 
@@ -149,7 +183,9 @@ DioEventRecorder::EventStats::EventStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(events, statistics::units::Count::get(), "Valid DIO events"),
       ADD_STAT(badEvents, statistics::units::Count::get(),
-               "Malformed DIO events")
+               "Malformed DIO events"),
+      ADD_STAT(badCounterStats, statistics::units::Count::get(),
+               "Counter rows skipped because their stat is not a scalar")
 {
 }
 
@@ -162,14 +198,15 @@ DioEventRecorder::badEvent(ThreadContext *tc, const char *reason)
 }
 
 void
-DioEventRecorder::snapshotCounters(Tick tick)
+DioEventRecorder::snapshotCounters(Tick tick, const std::vector<BaseCPU *> *cpus)
 {
     auto write = [&](ContextID hart, const char *stat, Counter value) {
         out << tick << '\t' << hart << "\tcounter\tdio.counter."
             << stat << '\t' << value << '\n';
     };
+    size_t thread = 0;
     for (auto *tc : system->threads) {
-        const auto *cpu = tc->getCpuPtr();
+        const auto *cpu = cpus ? (*cpus)[thread++] : tc->getCpuPtr();
         write(tc->contextId(), "cycles", cpu->baseStats.numCycles.value());
         write(tc->contextId(), "insts", cpu->totalInsts());
     }
@@ -177,6 +214,124 @@ DioEventRecorder::snapshotCounters(Tick tick)
             system->resolveStat("gemmini.commands"))) {
         write(wiredHart, "gemmini_commands", commands->value());
     }
+    for (size_t i = 0; i < counterStats.size(); ++i) {
+        const auto *stat = dynamic_cast<const statistics::ScalarInfo *>(
+            system->resolveStat(counterStats[i]));
+        if (!stat) {
+            ++stats.badCounterStats;
+            continue;
+        }
+        // Rounded down (DRAM energy is fractional pJ). A DRAM rank's totalEnergy
+        // advances only at DRAMPower updates (refresh start, stats dump,
+        // power-state change), so here it lags by the energy since the last
+        // such update; that lag has no hard bound.
+        out << tick << '\t' << wiredHart << "\tcounter\t" << CounterPrefix
+            << counterNames[i] << '\t' << uint64_t(std::floor(stat->result()))
+            << '\n';
+    }
+    write(wiredHart, "detailed", cpuDetailed ? 1 : 0);
+}
+
+void
+DioEventRecorder::writeControl(const char *control, uint64_t value)
+{
+    out << curTick() << '\t' << wiredHart << "\tcounter\t" << CounterPrefix
+        << control << '\t' << value << '\n';
+}
+
+void
+DioEventRecorder::markHandoff()
+{
+    resetInHandoff = false;
+    writeControl("handoff", ++handoffs);
+}
+
+void
+DioEventRecorder::markClose(const std::string &kind)
+{
+    fatal_if(kind != "step" && kind != "layer",
+             "%s: close kind must be step or layer, not '%s'", name(), kind);
+    writeControl(("close_" + kind).c_str(), cutTick);
+}
+
+void
+DioEventRecorder::markEpoch()
+{
+    resetInHandoff = true;
+    writeControl("epoch", ++epochs);
+}
+
+void
+DioEventRecorder::markCpuEpoch()
+{
+    writeControl("epoch_cpu", ++cpuEpochs);
+}
+
+void
+DioEventRecorder::snapshotCountersNow()
+{
+    snapshotCounters(curTick());
+}
+
+void
+DioEventRecorder::rememberCpus()
+{
+    rememberedCpus.clear();
+    for (auto *tc : system->threads)
+        rememberedCpus.push_back(tc->getCpuPtr());
+}
+
+void
+DioEventRecorder::snapshotRememberedCpus()
+{
+    fatal_if(rememberedCpus.size() != system->threads.size(),
+             "%s: snapshot of remembered CPUs before rememberCpus", name());
+    snapshotCounters(curTick(), &rememberedCpus);
+}
+
+void
+DioEventRecorder::setDetailed(bool timed)
+{
+    cpuDetailed = timed;
+}
+
+void
+DioEventRecorder::deferHandoffClose(bool new_detailed)
+{
+    fatal_if(handoffEvent.scheduled(), "%s: handoff already pending", name());
+    newDetailed = new_detailed;
+    // Minimum priority: after the drained objects resume, before any CPU
+    // tick of this tick. It only writes rows.
+    schedule(handoffEvent, curTick());
+}
+
+/*
+ * The switched-out CPUs' final counts, the epoch (epoch_cpu after a stats
+ * reset, whose own epoch is already written), the new detail flag and the
+ * post-switch snapshot.
+ */
+void
+DioEventRecorder::closeHandoff()
+{
+    snapshotRememberedCpus();
+    if (resetInHandoff)
+        markCpuEpoch();
+    else
+        markEpoch();
+    cpuDetailed = newDetailed;
+    snapshotCounters(curTick());
+    flush();
+    if (dumpUnits)
+        exitSimulationLoopClassicNow("dio_dump");
+}
+
+double
+DioEventRecorder::readStat(const std::string &path) const
+{
+    const auto *stat = dynamic_cast<const statistics::ScalarInfo *>(
+        system->resolveStat(path));
+    fatal_if(!stat, "%s: no scalar stat %s", name(), path);
+    return stat->result();
 }
 
 void
@@ -296,8 +451,9 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
         return badEvent(tc, "unreadable or invalid name");
     const auto fixed = FixedNames[tag];
     // Spans may use the protocol's structure names (dio.part.*, dio.node.*); every other dio name is reserved.
+    const bool part = guest_name->rfind("dio.part.", 0) == 0;
     const bool structure = (tag == SpanBegin || tag == SpanEnd) &&
-                           (guest_name->rfind("dio.part.", 0) == 0 || guest_name->rfind("dio.node.", 0) == 0);
+                           (part || guest_name->rfind("dio.node.", 0) == 0);
     if (fixed.empty() ? (!structure && (*guest_name == "dio" ||
                                         guest_name->substr(0, 4) == "dio.")) :
                         *guest_name != fixed) {
@@ -345,16 +501,31 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
     }
 
     const auto tick = curTick();
-    if (tag == RoiEnd)
+    if (tag == RoiEnd) {
         snapshotCounters(tick);
+        // Commands still in flight cross the ROI end: their slices are not all ROI work.
+        if (npu)
+            npu->markTraceUnfinished("roi_end");
+    }
     const int64_t value = tag == Metric ? sext<60>(payload) : payload;
     out << tick << '\t' << hart << '\t' << Kinds[tag] << '\t'
         << event_name << '\t' << value << '\n';
+    // Layer and part markers have no inRoi gate: restored shards never see RoiBegin.
+    const bool part_edge = structure && part && hart == 0;
+    if (tag == RoiBegin || tag == Step || (tag == Layer && hart == 0) || part_edge)
+        snapshotCounters(tick);
     if (tag == RoiBegin)
         startActivity(false, true);
-    if (tag == Step)
-        snapshotCounters(tick);
     ++stats.events;
+
+    // QA only: let the runner dump stats at this marker before any CPU tick.
+    const bool dump_marker = dumpStep >= 0 && hart == 0 &&
+        (tag == Step ? value == dumpStep || value == int64_t(dumpStep) + 1 :
+         (tag == Layer || part_edge) && currentStep == dumpStep);
+    if (dump_marker || (dumpRoiEnd && tag == RoiEnd)) {
+        flush();
+        exitSimulationLoopClassicNow("dio_dump");
+    }
 
     if (unit_switch) {
         flush();
@@ -371,9 +542,11 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
     unitOrdinal = 0;
     // If both controls name this marker, stopping takes precedence.
     if (exitStep >= 0 && currentStep == exitStep && layer == exitLayer) {
+        cutTick = tick;
         flush();
         exitSimLoop("dio_exit");
     } else if (switch_marker && !unitDepth) {
+        cutTick = tick;
         flush();
         exitSimLoop("dio_switch");
     }

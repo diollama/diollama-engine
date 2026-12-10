@@ -38,6 +38,7 @@ progress.json in --outdir says how far it is. The exit code is the first failed 
 import argparse
 import gzip
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -487,8 +488,11 @@ def append_exit_closing(work):
     """Close a shard that ended at a dio_exit marker (docs/diollama-sdk.md section 5, close rows): the exit's
     final stats dump settles DRAM energy after the marker's snapshot, so a dio.counter.close_<kind> row (value =
     the marker's tick) and closing rows at that tick (the last detail flag, each rank's settled energy, floored)
-    go into the shard's event file right after its rows up to that tick. Nothing when the shard did not end at a
-    dio_exit, has no DRAM energy in its final stats block, or already carries these rows. Returns whether it wrote."""
+    go into the shard's event file right after its rows up to that tick, after the runner's own close group (a full
+    snapshot taken before the dump). Nothing when the shard did not end at a dio_exit, has no DRAM energy in its
+    final stats block, or already carries a settled group of that marker: a close row followed only by the detail
+    flag and the rank energies, the shape written here (never decided by values, which may equal the snapshot's).
+    Returns whether it wrote."""
     exit_at = dio_exit_tick(work)
     path = dio_events.event_path(work)
     if exit_at is None or not path.is_file() or not (work / "stats.txt").is_file():
@@ -502,15 +506,18 @@ def append_exit_closing(work):
     if mark is None:
         return False
     close = f"{dio_events.CLOSE_PREFIX}{mark.kind}"
-    if any(r.kind == "counter" and r.name == close and r.value == mark.tick for r in rows):
-        return False
+    settled = {f"dio.counter.dram_rank{r}_energy_pj": int(pj) for r, pj in sorted(energy.items())}
+    for i, r in enumerate(rows):
+        if r.kind == "counter" and r.name == close and r.value == mark.tick:
+            group = {g.name for g in itertools.takewhile(lambda g: g.kind == "counter" and g.name != close, rows[i + 1:])}
+            if group - {dio_events.DETAILED} == settled.keys():
+                return False
     flag = next((r for r in reversed(rows) if r.kind == "counter" and r.name == dio_events.DETAILED), None)
     hart = flag.hart if flag else 0
     closing = [dio_events.Row(mark.tick, hart, "counter", close, mark.tick, 0)]
     if flag:
         closing.append(flag._replace(tick=mark.tick))
-    closing += [dio_events.Row(mark.tick, hart, "counter", f"dio.counter.dram_rank{r}_energy_pj", int(pj), 0)
-                for r, pj in sorted(energy.items())]
+    closing += [dio_events.Row(mark.tick, hart, "counter", name, pj, 0) for name, pj in settled.items()]
     at = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].tick <= mark.tick), -1) + 1
     rows[at:at] = closing
     if path.suffix == ".gz":

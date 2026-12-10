@@ -89,6 +89,7 @@ NpuBridge::NpuBridge(const Params &p)
                     device.run_until(curTick());
                     if (!wakeTicks.empty() && !wakeEvent.scheduled())
                         schedule(wakeEvent, *wakeTicks.begin());
+                    syncCounters();
                     onDeviceProgress();
                 }, name() + ".wake")
 {
@@ -138,11 +139,52 @@ NpuBridge::init()
         device.set_trace(&traceSinks);
 }
 
+void
+NpuBridge::preDumpStats()
+{
+    ClockedObject::preDumpStats();
+    syncCounters();
+}
+
+void
+NpuBridge::syncCounters()
+{
+    const auto &rows = device.local_memory().accesses();
+    stats.macs += device.macs_total() - synced.macs;
+    stats.spadReadRows += rows.spad_reads - synced.rows.spad_reads;
+    stats.spadWriteRows += rows.spad_writes - synced.rows.spad_writes;
+    stats.accReadRows += rows.acc_reads - synced.rows.acc_reads;
+    stats.accWriteRows += rows.acc_writes - synced.rows.acc_writes;
+    synced = {device.macs_total(), rows};
+}
+
+void
+NpuBridge::markTraceUnfinished(const std::string &at)
+{
+    if (!tracer)
+        return;
+    auto others = queuedCommands();
+    for (auto &store : device.unfinished_stores())
+        others.push_back(store);
+    tracer->mark_unfinished(curTick(), at.c_str(), others);
+}
+
+std::vector<uint64_t>
+NpuBridge::queuedCommandIds() const
+{
+    std::vector<uint64_t> ids;
+    for (const auto &command : queuedCommands())
+        ids.push_back(command.command_id);
+    return ids;
+}
+
 npu::Accept
 NpuBridge::submit(const npu::RawCommand &command, const AddressSpacePtr &space)
 {
     spaces[command.hart_id] = space;
-    return device.try_accept(command, curTick());
+    const auto accept = device.try_accept(command, curTick());
+    syncCounters();
+    return accept;
 }
 
 void
@@ -309,6 +351,7 @@ NpuBridge::finishTransfer(uint64_t id, npu::MemoryOp op,
 
     device.memory_port().complete(std::move(response));
     device.on_memory_response(curTick());
+    syncCounters();
     onDeviceProgress();
 }
 
@@ -331,7 +374,17 @@ NpuBridge::NpuStats::NpuStats(statistics::Group *parent)
       ADD_STAT(fenceWaitTicks, statistics::units::Tick::get(),
                "Ticks cores spent in a fence waiting for the accelerator"),
       ADD_STAT(dataflowOverrides, statistics::units::Count::get(),
-               "CONFIG_EX dataflow requests overridden by a fixed dataflow")
+               "CONFIG_EX dataflow requests overridden by a fixed dataflow"),
+      ADD_STAT(macs, statistics::units::Count::get(),
+               "Useful multiply-accumulates of the array"),
+      ADD_STAT(spadReadRows, statistics::units::Count::get(),
+               "Scratchpad row reads"),
+      ADD_STAT(spadWriteRows, statistics::units::Count::get(),
+               "Scratchpad row writes"),
+      ADD_STAT(accReadRows, statistics::units::Count::get(),
+               "Accumulator row reads"),
+      ADD_STAT(accWriteRows, statistics::units::Count::get(),
+               "Accumulator row writes")
 {
 }
 
