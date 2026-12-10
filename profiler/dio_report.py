@@ -5,22 +5,39 @@
 report(rows) turns parsed rows (dio_events.parse) into a dict: the ROI, TTFT and TPOT from the
 `llama.token` marks, the token ids, one entry per decode step (layer windows, counter deltas, top-level span
 totals), spans aggregated by name (inclusive and self time) and metric statistics. Times are in microseconds.
+Counter deltas follow the counter protocol (docs/diollama-sdk.md section 5): per window (E2E, step, layer,
+part, outside layers) the sum of the consecutive snapshot pairs the window owns, never across an epoch.
 """
 
 import argparse
 import itertools
 import json
+import re
 import sys
+from bisect import bisect_left, bisect_right
 
 import dio_events
 
 TOKEN_MARK = "llama.token"
 TOKEN_ID = "llama.token_id"
-PART_PREFIX = "dio.part."
+PART_PREFIX = dio_events.PART_PREFIX
 NODE_PREFIX = "dio.node."
+WIRED_HART = 0
+# Counted by the target in a sampled reconstruction, which writes them only at step and roi_end markers.
+TARGET_COUNTERS = frozenset({"dio.counter.insts", "dio.counter.gemmini_commands"})
+CPU_COUNTERS = frozenset({"dio.counter.cycles", "dio.counter.insts"})
+SRAM_ROWS = frozenset(f"dio.counter.gemmini_{unit}_{op}_rows" for unit in ("spad", "acc") for op in ("read", "write"))
+DRAM_ENERGY = re.compile(r"dio\.counter\.dram_rank[0-9]+_energy_pj")
+MARKER_KINDS = frozenset({"roi_begin", "roi_end", "step", "layer", "span_begin", "span_end"})
+INVALID = object()
 
 
-def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.CoreInterval]] | None = None):
+def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.CoreInterval]] | None = None,
+           step0_baseline: dict[str, dict[int, int]] | None = None):
+    """`step0_baseline` (sampled reconstructions only) holds the target-derived counts between `roi_begin` and
+    the first step marker, which that stream folds into the first step; the stream itself tells whether it is a
+    reconstruction. A counter a window cannot report is listed in `counter_gaps` (a negative pair) or in the
+    window's `unavailable` with the reason."""
     us = 1e6 / ticks_per_second
     layer_rows = [r for r in rows if r.kind != "layer" or r.hart == 0]
     spans, steps, layers = dio_events.intervals(layer_rows)
@@ -30,10 +47,13 @@ def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.Co
     marks = [r.tick for r in rows if r.kind == "mark" and r.name == TOKEN_MARK]
     gaps = [b - a for a, b in itertools.pairwise(marks)]
 
-    counters = {}
-    for r in rows:
-        if r.kind == "counter":
-            counters.setdefault(r.tick, {})[(r.name, r.hart)] = r.value
+    reconstruction = step0_baseline is not None or _reconstructed(rows)
+    windows = CounterWindows(rows, reconstruction)
+    counter_gaps = []
+    fine = TARGET_COUNTERS if reconstruction else frozenset()
+    part_spans = sorted((s for s in spans if s.hart == 0 and s.step is not None and s.name.startswith(PART_PREFIX)),
+                        key=lambda s: (s.begin, s.end))
+    measured, owners = dio_events.measured_layers(part_spans, layers)
 
     self_ticks, top_level = _span_times(spans)
     by_step = {}
@@ -41,23 +61,75 @@ def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.Co
         by_step.setdefault(step, {})[name] = ticks * us
 
     step_out = []
-    for w in steps:
-        deltas = {}
-        for (name, hart), value in counters.get(w.end, {}).items():
-            start = counters.get(w.begin, {}).get((name, hart))
-            if start is not None:
-                deltas.setdefault(name, {})[hart] = value - start
-        step_out.append(
-            {
-                "step": w.step,
-                "begin_tick": w.begin,
-                "end_tick": w.end,
-                "us": (w.end - w.begin) * us,
-                "layers": [{"layer": x.layer, "us": (x.end - x.begin) * us} for x in layers if x.step == w.step],
-                "counters": deltas,
-                "spans": by_step.get(w.step, {}),
-            }
-        )
+    e2e_target = {}
+    for n, w in enumerate(steps):
+        label = f"step:{w.step}"
+        record = windows.record([(w.begin, w.end)], label, counter_gaps)
+        for key in windows.keys:
+            if key[0] not in fine:
+                continue
+            # The target's stream folds the counts before the first step into it; E2E is the sum of the steps.
+            value, total = windows.delta(key, [(w.begin, w.end)]), e2e_target.get(key, 0)
+            if INVALID in (value, total):
+                e2e_target[key] = INVALID
+            else:
+                e2e_target[key] = None if None in (value, total) else total + value
+            if n == 0 and isinstance(value, int):
+                own = value - (step0_baseline or {}).get(key[0], {}).get(key[1], 0)
+                record["counters"][key[0]][key[1]] = own
+                if own < 0:
+                    del record["counters"][key[0]][key[1]]
+                    if not record["counters"][key[0]]:
+                        del record["counters"][key[0]]
+                    record.setdefault("unavailable", {})[key[0]] = "step0-baseline-exceeds-step"
+        step_layers = [m for m in measured if m.step == w.step]
+        layer_out = []
+        for m in step_layers:
+            row = {"layer": m.layer, "us": (m.end - m.begin) * us}
+            if m.end_unknown:
+                row["reason"] = "layer-end-unknown"
+            else:
+                row.update(measured_begin_tick=m.begin, measured_end_tick=m.measured_end,
+                           measured_us=(m.measured_end - m.begin) * us,
+                           **windows.record([(m.begin, m.measured_end)], f"{label}/layer:{m.layer}", counter_gaps,
+                                            drop=fine))
+            layer_out.append(row)
+        parts = []
+        for p, owner in zip(part_spans, owners):
+            if p.step != w.step:
+                continue
+            row = {"part": p.name.removeprefix(PART_PREFIX), "layer": None if owner == dio_events.UNKNOWN_LAYER
+                   else owner, "begin_tick": p.begin, "end_tick": p.end}
+            if owner == dio_events.UNKNOWN_LAYER:
+                row["reason"] = "layer-end-unknown"
+            row.update(windows.record([(p.begin, p.end)], f"{label}/part:{row['part']}@{p.begin}", counter_gaps,
+                                      drop=fine))
+            parts.append(row)
+        entry = {
+            "step": w.step,
+            "begin_tick": w.begin,
+            "end_tick": w.end,
+            "us": (w.end - w.begin) * us,
+            "layers": layer_out,
+            **record,
+            "spans": by_step.get(w.step, {}),
+            "parts": parts,
+        }
+        if step_layers:
+            entry["outside_layers"] = _outside(windows, w, step_layers, label, counter_gaps, fine, us)
+        step_out.append(entry)
+
+    e2e = windows.record([(begin, end)], "e2e", counter_gaps, drop=fine)
+    unavailable = {name: why for name, why in e2e.pop("unavailable", {}).items() if name not in fine}
+    for (name, hart), value in e2e_target.items():
+        if value is INVALID:
+            counter_gaps.append({"name": name, "hart": hart, "window": "e2e"})
+        elif value is None:
+            unavailable[name] = "no-boundary-snapshot"
+        else:
+            e2e["counters"].setdefault(name, {})[hart] = value
+    if unavailable:
+        e2e["unavailable"] = unavailable
 
     agg = {}
     part_ticks = {}
@@ -102,6 +174,8 @@ def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.Co
 
     return {
         "roi": {"begin": begin, "end": end, "us": (end - begin) * us},
+        "e2e": e2e,
+        "counter_gaps": counter_gaps,
         "ttft_us": (marks[0] - begin) * us if marks else None,
         "tpot_us": sum(gaps) / len(gaps) * us if gaps else None,
         "tokens": [r.value for r in rows if r.kind == "metric" and r.name == TOKEN_ID],
@@ -113,6 +187,323 @@ def report(rows, ticks_per_second=10**12, *, cores: dict[str, list[dio_events.Co
         **({"hart_busy_pct": {h: 100 * active[h] / ticks for h, ticks in covered.items()}} if covered else {}),
         **({"core_states": state_pcts} if state_pcts else {}),
     }
+
+
+def _reconstructed(rows):
+    """Whether rows are a sampled reconstruction: its target-derived counts (and nothing else) sit just before
+    the step rows (workloads/llama/layer_merge.py), where the recorder writes its snapshot after them."""
+    for i, r in enumerate(rows):
+        if r.kind != "step":
+            continue
+        names, j = set(), i - 1
+        while j >= 0 and rows[j].tick == r.tick and rows[j].kind in ("counter", "sample", "state"):
+            if rows[j].kind == "counter":
+                if dio_events.counter_control(rows[j].name):
+                    break
+                names.add(rows[j].name)
+            j -= 1
+        if names:
+            return names <= TARGET_COUNTERS
+    return False
+
+
+def _outside(windows, step, layers, label, counter_gaps, fine, us):
+    """The step's time outside its measured layer windows: before the first layer, between a layer's measured
+    end and the next layer, and after the last layer. Absent when a layer's end is unknown."""
+    if any(m.end_unknown for m in layers):
+        return {"reason": "layer-end-unknown"}
+    edges = [step.begin]
+    for m in layers:
+        edges += [m.begin, m.measured_end]
+    edges.append(step.end)
+    segments = [(a, b) for a, b in zip(edges[::2], edges[1::2]) if a < b] or [(step.end, step.end)]
+    return {"segments": [list(s) for s in segments], "us": sum(b - a for a, b in segments) * us,
+            **windows.record(segments, f"{label}/outside", counter_gaps, drop=fine)}
+
+
+class CounterWindows:
+    """Counter deltas of measured windows under the counter protocol.
+
+    Snapshots are the cumulative `dio.counter.*` rows per (name, hart), in file order. Markers (roi_begin,
+    step, hart-0 layer, hart-0 `dio.part.*` span begin/end, roi_end) own a boundary group of snapshot rows at
+    their tick: after the marker row, before it for roi_end (and, in a reconstruction, for the target-derived
+    counters before step rows), the rows a `close_<kind>` row names, and the rows just before a same-tick
+    epoch (the left side of a seam). All markers at one tick share one boundary value per counter: the last
+    associated snapshot before the tick's first epoch ends windows, the first snapshot after its last epoch
+    starts them. A window owns the consecutive pairs between its start and end snapshots; pairs across an
+    epoch, between two same-tick epochs (a seam's warm-up) or with a non-detailed side add nothing, and a
+    negative pair invalidates the counter for every window that owns or encloses it."""
+
+    def __init__(self, rows, reconstruction=False):
+        self.rows = rows
+        self.target = TARGET_COUNTERS if reconstruction else frozenset()
+        self.snaps = {}
+        self.where = {}
+        controls = []
+        runs = []
+        run = None
+        for pos, r in enumerate(rows):
+            control = dio_events.counter_control(r.name) if r.kind == "counter" else None
+            if r.kind != "counter" or (control and control[0] != dio_events.DETAILED):
+                run = None
+                if control:
+                    controls.append((pos, r.tick, *control, r.value))
+                continue
+            key = (r.name, r.hart)
+            channel = control and ("replay" if control[1] else "plain")
+            if run is None or run["tick"] != r.tick or key in run["keys"] or channel in run["flags"]:
+                run = {"tick": r.tick, "keys": set(), "flags": {}, "members": []}
+                runs.append(run)
+            if control:
+                run["flags"][channel] = r.value
+                continue
+            snaps = self.snaps.setdefault(key, [])
+            self.where[pos] = (key, len(snaps))
+            snaps.append((pos, r.tick, r.value))
+            run["keys"].add(key)
+            run["members"].append(key)
+        self.keys = list(self.snaps)
+        replay_flags = any("replay" in run["flags"] for run in runs)
+
+        detailed = {key: [] for key in self.keys}
+        carried = {"plain": None, "replay": None}
+        flagged = []
+        for run in runs:
+            carried.update(run["flags"])
+            for key in run["members"]:
+                flag = carried["replay" if replay_flags and key[0] not in self.target else "plain"]
+                detailed[key].append(flag != 0)
+            if run["flags"]:
+                flagged.append((run["tick"], min(run["flags"].values()) != 0))
+        self.flagged = bool(flagged)
+        self.covered = _Intervals([(a, b) for (a, x), (b, y) in itertools.pairwise(flagged) if x and y and a < b])
+        self.handoffs = _Intervals(_handoffs(controls))
+        self.covered_handoff = self.covered.intersect(self.handoffs)
+
+        self.seps, self.sums, self.negatives = {}, {}, {}
+        for key, snaps in self.snaps.items():
+            seps = [(pos, tick, base) for pos, tick, base, replay, _ in controls if self._separates(key[0], base, replay)]
+            self.seps[key] = seps
+            at = [pos for pos, _, _ in seps]
+            segment, dead = [], []
+            for pos, tick, _ in snaps:
+                k = bisect_left(at, pos)
+                segment.append(k)
+                dead.append(0 < k < len(seps) and seps[k - 1][2] == seps[k][2] == dio_events.EPOCH
+                            and seps[k - 1][1] == seps[k][1] == tick)
+            sums, negatives = [0], [0]
+            for i in range(1, len(snaps)):
+                counted = (segment[i] == segment[i - 1] and not dead[i] and not dead[i - 1]
+                           and detailed[key][i] and detailed[key][i - 1])
+                delta = snaps[i][2] - snaps[i - 1][2] if counted else 0
+                sums.append(sums[-1] + delta)
+                negatives.append(negatives[-1] + (delta < 0))
+            self.sums[key], self.negatives[key] = sums, negatives
+
+        self.assoc = {}
+        marker_kinds = {}
+        for pos, r in enumerate(rows):
+            if self._marker(r):
+                marker_kinds.setdefault(r.tick, set()).add(r.kind)
+                if r.kind == "roi_end":
+                    self._associate(r.tick, self._scan(pos, -1))
+                elif r.kind == "step" and self.target:
+                    self._associate(r.tick, self._scan(pos, 1), donor=True)
+                    self._associate(r.tick, self._scan(pos, -1), target=True)
+                else:
+                    self._associate(r.tick, self._scan(pos, 1))
+        for pos, tick, base, _, value in controls:
+            if base.startswith(dio_events.CLOSE_PREFIX) and base.removeprefix(dio_events.CLOSE_PREFIX) in \
+                    marker_kinds.get(value, ()):
+                self._associate(value, self._close_group(pos))
+            elif base == dio_events.EPOCH and tick in marker_kinds:
+                self._associate(tick, self._scan(pos, -1))
+
+    def _separates(self, name, base, replay):
+        if replay and name in self.target:
+            return False
+        if base == dio_events.EPOCH:
+            return True
+        if base == dio_events.EPOCH_CPU:
+            return name in CPU_COUNTERS
+        return base.startswith(dio_events.REBASE_PREFIX) and \
+            name == dio_events.COUNTER_PREFIX + base.removeprefix(dio_events.REBASE_PREFIX)
+
+    @staticmethod
+    def _marker(r):
+        if r.kind in ("span_begin", "span_end"):
+            return r.hart == 0 and r.name.startswith(PART_PREFIX)
+        return r.kind in ("roi_begin", "roi_end", "step") or (r.kind == "layer" and r.hart == 0)
+
+    @staticmethod
+    def _epoch(r):
+        control = dio_events.counter_control(r.name) if r.kind == "counter" else None
+        return bool(control) and (control[0] in (dio_events.EPOCH, dio_events.EPOCH_CPU)
+                                  or control[0].startswith(dio_events.REBASE_PREFIX))
+
+    def _scan(self, pos, step):
+        """Counter rows at the marker's tick on one side of it, skipping other activity rows, up to the next
+        marker, span or epoch row."""
+        tick, found, j = self.rows[pos].tick, [], pos + step
+        while 0 <= j < len(self.rows) and self.rows[j].tick == tick:
+            r = self.rows[j]
+            if r.kind in MARKER_KINDS or self._epoch(r):
+                break
+            if j in self.where:
+                found.append(j)
+            j += step
+        return found
+
+    def _close_group(self, pos):
+        """The counter rows after a close row, up to the next non-counter row of the wired hart or epoch."""
+        tick, found, j = self.rows[pos].tick, [], pos + 1
+        while j < len(self.rows) and self.rows[j].tick == tick:
+            r = self.rows[j]
+            if self._epoch(r) or (r.kind != "counter" and r.hart == WIRED_HART):
+                break
+            if j in self.where:
+                found.append(j)
+            j += 1
+        return found
+
+    def _associate(self, tick, positions, *, donor=False, target=False):
+        group = self.assoc.setdefault(tick, {})
+        for pos in positions:
+            key, index = self.where[pos]
+            if (donor and key[0] in self.target) or (target and key[0] not in self.target):
+                continue
+            group.setdefault(key, []).append(index)
+
+    def _boundary(self, key, tick, start):
+        """Index of the snapshot of `key` that starts (or ends) the windows meeting at `tick`, else None."""
+        seps = [pos for pos, t, _ in self.seps[key] if t == tick]
+        snaps = self.snaps[key]
+        if seps and start:
+            i = bisect_right([pos for pos, _, _ in snaps], max(seps))
+            return i if i < len(snaps) and snaps[i][1] == tick else None
+        group = [i for i in self.assoc.get(tick, {}).get(key, ()) if not seps or snaps[i][0] < min(seps)]
+        return max(group, default=None)
+
+    def delta(self, key, segments):
+        """Sum over `segments` [(begin tick, end tick)] of the pairs each owns; None without a boundary
+        snapshot, INVALID when an owned pair is negative."""
+        total = 0
+        for a, b in segments:
+            s, e = self._boundary(key, a, True), self._boundary(key, b, False)
+            if s is None or e is None or (e < s and a < b):
+                return None
+            if e < s:
+                continue
+            if self.negatives[key][e] - self.negatives[key][s]:
+                return INVALID
+            total += self.sums[key][e] - self.sums[key][s]
+        return total
+
+    def coverage(self, segments):
+        """Detailed share of the segments' ticks outside CPU handoffs; None without detail flags."""
+        if not self.flagged:
+            return None
+        eligible = sum(b - a - self.handoffs.measure(a, b) for a, b in segments)
+        covered = sum(self.covered.measure(a, b) - self.covered_handoff.measure(a, b) for a, b in segments)
+        return covered / eligible if eligible > 0 else None
+
+    def record(self, segments, label, counter_gaps, *, drop=frozenset()):
+        """The counter fields of one window: deltas, why a counter has none (`unavailable`; negative pairs go to
+        `counter_gaps`), coverage and the DRAM/SRAM sums."""
+        counters, reasons, unavailable = {}, {}, {}
+        for key in self.keys:
+            name, hart = key
+            if name in drop:
+                unavailable[name] = "sampled-step-only"
+                continue
+            value = self.delta(key, segments)
+            if value is INVALID:
+                counter_gaps.append({"name": name, "hart": hart, "window": label})
+            elif value is None:
+                unavailable.setdefault(name, "no-boundary-snapshot")
+            else:
+                counters.setdefault(name, {})[hart] = value
+        out: dict = {"counters": counters}
+        if unavailable:
+            out["unavailable"] = unavailable
+        coverage = self.coverage(segments)
+        if coverage is not None:
+            out["counter_coverage"] = coverage
+        partial = coverage is not None and coverage < 1
+        for family, match, field in (("dram", DRAM_ENERGY.fullmatch, "dram_detailed_pj"),
+                                     ("sram", SRAM_ROWS.__contains__, "sram_rows_detailed")):
+            keys = [key for key in self.keys if match(key[0])]
+            if not keys:
+                continue
+            values = [counters.get(name, {}).get(hart) for name, hart in keys]
+            if None not in values:
+                out[field] = sum(values)
+                if family == "dram" and not partial:
+                    out["dram_pj"] = out[field]
+            if partial:
+                reasons[family] = "partial-detail"
+        if reasons:
+            out["reasons"] = reasons
+        return out
+
+
+def _handoffs(controls):
+    """Tick ranges of CPU handoffs: from a `handoff` row to the switch's post-switch snapshot, which follows
+    the `epoch_cpu` row of a `dio_switch` (whose closing snapshot has a close row) or else the `epoch` row."""
+    out = []
+    for i, (_, tick, base, replay, _) in enumerate(controls):
+        if base != dio_events.HANDOFF:
+            continue
+        switch, end = False, tick
+        for _, t, other, again, _ in controls[i + 1:]:
+            if again != replay:
+                continue
+            if other == dio_events.HANDOFF:
+                break
+            switch |= other.startswith(dio_events.CLOSE_PREFIX)
+            if other == dio_events.EPOCH_CPU or (other == dio_events.EPOCH and not switch):
+                end = t
+                break
+        if end > tick:
+            out.append((tick, end))
+    return out
+
+
+class _Intervals:
+    """A union of tick ranges with the measure of its overlap with [a, b]."""
+
+    def __init__(self, ranges):
+        merged = []
+        for a, b in sorted(ranges):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        self.ranges = merged
+        self.starts = [a for a, _ in merged]
+        self.before = list(itertools.accumulate((b - a for a, b in merged), initial=0))
+
+    def _upto(self, x):
+        k = bisect_right(self.starts, x) - 1
+        if k < 0:
+            return 0
+        a, b = self.ranges[k]
+        return self.before[k] + min(x, b) - a
+
+    def measure(self, a, b):
+        return self._upto(b) - self._upto(a)
+
+    def intersect(self, other):
+        out, i, j = [], 0, 0
+        while i < len(self.ranges) and j < len(other.ranges):
+            a, b = max(self.ranges[i][0], other.ranges[j][0]), min(self.ranges[i][1], other.ranges[j][1])
+            if a < b:
+                out.append((a, b))
+            if self.ranges[i][1] < other.ranges[j][1]:
+                i += 1
+            else:
+                j += 1
+        return _Intervals(out)
 
 
 def _span_times(spans):

@@ -93,6 +93,20 @@ class ValidateTest(unittest.TestCase):
         self.assertIn("late", found[1])
 
 
+class CounterNameTest(unittest.TestCase):
+    def test_e_counter_protocol_names(self):
+        """(e) Every counter protocol row name parses; a camel-case DRAM name is rejected."""
+        names = ["cycles", "insts", "gemmini_commands", "gemmini_macs", "gemmini_spad_read_rows",
+                 "gemmini_spad_write_rows", "gemmini_acc_read_rows", "gemmini_acc_write_rows",
+                 "dram_rank0_energy_pj", "dram_rank15_energy_pj", "detailed", "handoff", "epoch", "epoch_cpu",
+                 "close_step", "close_layer", "rebase_gemmini_spad_write_rows", "rebase_dram_rank0_energy_pj",
+                 "epoch_replay", "handoff_replay", "close_step_replay", "close_layer_replay", "detailed_replay"]
+        rows = load(*(f"1\t0\tcounter\tdio.counter.{name}\t0" for name in names))
+        self.assertEqual([r.name for r in rows], [f"dio.counter.{name}" for name in names])
+        with self.assertRaisesRegex(dio_events.FormatError, "bad name"):
+            load("1\t0\tcounter\tdio.counter.dramRank0\t0")
+
+
 class IntervalsTest(unittest.TestCase):
     def test_two_harts_nested(self):
         rows = rows_of((1, 0, "roi_begin", "dio.roi", 0), (2, 0, "step", "dio.step", 0),
@@ -135,14 +149,16 @@ class MergeTest(unittest.TestCase):
                 [(10, 0, "mark", "warm", 0), (900, 0, "step", "dio.step", 1), (905, 0, "mark", "r", 0),
                  (940, 0, "roi_end", "dio.roi", 0), (941, 0, "mark", "late", 0)])
             rows = dio_events.merge(shards)
-            self.assertEqual([(r.tick, r.name) for r in rows],
+            self.assertEqual([(r.tick, r.name) for r in rows if r.kind != "counter"],
                              [(100, "dio.roi"), (130, "l"), (160, "dio.step"), (165, "r"), (200, "dio.roi")])
+            self.assertEqual((rows[2].tick, rows[2].kind, rows[2].name), (160, "counter", dio_events.EPOCH))
 
     def test_boundary_marker_stays_when_different(self):
         with tempfile.TemporaryDirectory() as d:
             shards = self.shards(d, [(160, 0, "mark", "x", 0)], [(900, 0, "mark", "y", 0)])
             rows = dio_events.merge(shards)
-            self.assertEqual([(r.tick, r.name) for r in rows], [(100 + 60, "x"), (160, "y")])
+            self.assertEqual([(r.tick, r.name) for r in rows if r.kind != "counter"], [(100 + 60, "x"), (160, "y")])
+            self.assertEqual((rows[1].tick, rows[1].name), (160, dio_events.EPOCH))
 
     def test_simultaneous_rows_split_at_cut(self):
         with tempfile.TemporaryDirectory() as d:
@@ -150,8 +166,9 @@ class MergeTest(unittest.TestCase):
                 d, [(160, 1, "mark", "other", 0), (160, 0, "step", "dio.step", 2)],
                 [(900, 0, "step", "dio.step", 2), (901, 0, "mark", "z", 0)])
             rows = dio_events.merge(shards)
-            self.assertEqual([(r.tick, r.hart, r.name) for r in rows],
+            self.assertEqual([(r.tick, r.hart, r.name) for r in rows if r.kind != "counter"],
                              [(160, 1, "other"), (160, 0, "dio.step"), (161, 0, "z")])
+            self.assertEqual((rows[1].tick, rows[1].name), (160, dio_events.EPOCH))
 
     def test_merge_keeps_cut_sample_and_drops_warmup_deltas(self) -> None:
         def sample(end: int, duration: int, insts: int) -> list[tuple[int, int, str, str, int]]:
@@ -195,7 +212,10 @@ class MergeTest(unittest.TestCase):
             shards = self.shards(d, [(100, 0, "metric", "m", -1)], [(900, 0, "mark", "x", 0)])
             out = Path(d) / "out.tsv"
             dio_events.write(out, dio_events.merge(shards))
-            self.assertEqual([(r.tick, r.value) for r in dio_events.parse(out)], [(100, -1), (160, 0)])
+            rows = dio_events.parse(out)
+            self.assertEqual([(r.tick, r.value) for r in rows if r.kind != "counter"], [(100, -1), (160, 0)])
+            self.assertEqual([(r.tick, r.kind, r.name) for r in rows],
+                             [(100, "metric", "m"), (160, "counter", dio_events.EPOCH), (160, "mark", "x")])
 
 
 if __name__ == "__main__":

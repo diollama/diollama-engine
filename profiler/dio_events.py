@@ -5,7 +5,7 @@
 `diollama-events.tsv` has the header `tick hart kind name value` (tab separated) and one row per event.
 parse() rejects what the format forbids; validate() reports what a well-formed file may still get wrong
 (span nesting, step/layer order, events outside the ROI); intervals() pairs spans per hart; merge() joins
-the shards of a segmented run, each moved to follow the previous one's end.
+the shards of a segmented run, each moved to follow the previous one's end, with an epoch row at each seam.
 """
 
 import gzip
@@ -29,6 +29,16 @@ CoreState = Literal["run", "wait", "idle"]
 CORE_STATES: tuple[CoreState, ...] = ("run", "wait", "idle")
 STATE_NAMES: dict[str, CoreState] = {"dio.state.run": "run", "dio.state.idle": "idle"}
 TEAM_SUFFIX = ".dio.team"
+PART_PREFIX = "dio.part."
+# Counter protocol control rows (docs/diollama-sdk.md section 5); every other dio.counter.* row is a cumulative value.
+COUNTER_PREFIX = "dio.counter."
+EPOCH = "dio.counter.epoch"
+EPOCH_CPU = "dio.counter.epoch_cpu"
+HANDOFF = "dio.counter.handoff"
+DETAILED = "dio.counter.detailed"
+CLOSE_PREFIX = "dio.counter.close_"
+REBASE_PREFIX = "dio.counter.rebase_"
+REPLAY_SUFFIX = "_replay"
 CoreInterval = tuple[int, int, CoreState]
 NAME = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*")
 UNSIGNED = re.compile(r"[0-9]+")
@@ -38,6 +48,17 @@ Row = namedtuple("Row", "tick hart kind name value line")
 Span = namedtuple("Span", "name hart begin end step layer")
 Window = namedtuple("Window", "step layer begin end")
 Activity = namedtuple("Activity", "hart begin end insts active_ticks")
+MeasuredLayer = namedtuple("MeasuredLayer", "step layer begin end measured_end end_unknown")
+UNKNOWN_LAYER = "unknown"
+
+
+def counter_control(name):
+    """(base name, replay) of a counter protocol control row, None for a cumulative counter value."""
+    replay = name.endswith(REPLAY_SUFFIX)
+    base = name.removesuffix(REPLAY_SUFFIX)
+    if base in (EPOCH, EPOCH_CPU, HANDOFF, DETAILED) or base.startswith((CLOSE_PREFIX, REBASE_PREFIX)):
+        return base, replay
+    return None
 
 
 class FormatError(ValueError):
@@ -257,13 +278,50 @@ def intervals(rows):
     return spans, steps, layers
 
 
+def measured_layers(parts, layers):
+    """Where each layer's own work ends, from the hart-0 `dio.part.*` spans `parts` and the layer windows of
+    intervals(). A part name that occurs in two layers of one step repeats; a layer window that also holds a
+    non-repeating part (e.g. an output head) ends with its last repeating part, otherwise at the next marker.
+    The last layer of a step that holds parts but no repeating one cannot be told apart from a following
+    tail: its end is unknown. Returns (one MeasuredLayer per window, the layer of each part: the measured
+    window holding its begin, None outside every layer, UNKNOWN_LAYER inside a layer whose end is unknown)."""
+    by_step = {}
+    for p in parts:
+        by_step.setdefault(p.step, []).append(p)
+    repeating = {}
+    for step, group in by_step.items():
+        seen = {}
+        for p in group:
+            if p.layer is not None:
+                seen.setdefault(p.name, set()).add(p.layer)
+        repeating[step] = {name for name, in_layers in seen.items() if len(in_layers) > 1}
+    last = {w.step: i for i, w in enumerate(layers)}
+    measured = []
+    for i, w in enumerate(layers):
+        group = by_step.get(w.step, [])
+        inside = [p for p in group if w.begin <= p.begin < w.end]
+        own = [p.end for p in inside if p.name in repeating[w.step]]
+        end = max(own) if own and len(own) < len(inside) else w.end
+        measured.append(MeasuredLayer(w.step, w.layer, w.begin, w.end, end,
+                                      last[w.step] == i and bool(group) and not own))
+    owners = []
+    for p in parts:
+        owner = None
+        for m in measured:
+            if m.step == p.step and m.begin <= p.begin < (m.end if m.end_unknown else m.measured_end):
+                owner = UNKNOWN_LAYER if m.end_unknown else m.layer
+        owners.append(owner)
+    return measured, owners
+
+
 def merge(shards):
     """Rows of one run from shards [(path, a, b)] in logical order: each shard's rows with a <= tick <= b,
     ticks moved by t -> base + (t - a), the first base being a and each next base advancing by b - a.
     The boundary marker belongs to the right shard: the left shard's last row at tick b is dropped when it
-    is the same marker as the right shard's first row."""
+    is the same marker as the right shard's first row. Every counter may jump at a seam, so an epoch row
+    separates the left shard's rows from the right shard's; a close row's value is a tick and moves with it."""
     rows, base, left = [], None, 0
-    for path, a, b in shards:
+    for seam, (path, a, b) in enumerate(shards):
         if b < a:
             raise FormatError(f"{path}: exit tick {b} is before entry tick {a}")
         if base is None:
@@ -280,7 +338,13 @@ def merge(shards):
                     continue
                 if base + r.tick - a >= 1 << 64:
                     raise FormatError(f"{path}:{r.line}: shifted tick overflows 64 bits")
-                kept.append(r._replace(tick=base + r.tick - a))
+                r = r._replace(tick=base + r.tick - a)
+                control = counter_control(r.name) if r.kind == "counter" else None
+                if control and control[0].startswith(CLOSE_PREFIX):
+                    if not 0 <= base + r.value - a < 1 << 64:
+                        raise FormatError(f"{path}:{r.line}: close tick {r.value} leaves the merged run")
+                    r = r._replace(value=base + r.value - a)
+                kept.append(r)
         boundary = next((r for r in kept if r.kind != "state"), None)
         if boundary is not None and boundary.tick == base:
             same = boundary[1:5]
@@ -290,6 +354,8 @@ def merge(shards):
                 if rows[i].kind != "sample" and rows[i][1:5] == same:
                     del rows[i]
                     break
+        if seam:
+            rows.append(Row(base, 0, "counter", EPOCH, seam, 0))
         left = len(rows)
         rows.extend(kept)
         base += b - a
