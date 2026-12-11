@@ -27,7 +27,6 @@ def done(text, code=0):
 
 
 class FakeCacti:
-    """Answers with the SPAD fixture for 65536-byte cfgs and ACC otherwise."""
 
     def __init__(self, spad=SPAD, acc=ACC, code=0):
         self.spad, self.acc, self.code, self.calls, self.cwds = spad, acc, code, [], []

@@ -2207,7 +2207,6 @@ static void functional_preserves_loop_ws_dma_alias_order()
 
 static const char *trace_path = nullptr;   /* argv[1]: where loop_bounds_stable's trace goes */
 
-/* Recorder plus a Chrome trace of the same events. */
 struct Traced
 {
     Recorder           rec;
@@ -2302,7 +2301,6 @@ struct LoopWs
     uint64_t rs1 = 0, rs2 = 0;
 };
 
-/* The five LOOP_WS_CONFIG commands and the LOOP_WS; returns its id. */
 static uint64_t loop_ws(Rig &r, const LoopWs &l)
 {
     r.cmd(9, l.pad_k << 32 | l.pad_j << 16 | l.pad_i, l.k << 32 | l.j << 16 | l.i);
@@ -2596,7 +2594,6 @@ static void case_ws_compute_macs()
     }
 }
 
-/* The same padded LOOP_WS through the timed and the functional path. */
 static void case_functional_vs_timed()
 {
     CommandEvent loops[2];
@@ -2644,7 +2641,6 @@ static void case_queued_at_cut()
     CHECK(has(events[0], "\"posted\":3.000000") && has(events[0], "\"name\":\"LOOP_WS\""));
 }
 
-/* An ACC tile, a MVOUT of @rows of it; returns the MVOUT id. */
 static uint64_t acc_store(Rig &r, uint16_t rows)
 {
     store(r.host, 0x1000, 64, random_matrix(16, 16, 241, -99, 99), 4);

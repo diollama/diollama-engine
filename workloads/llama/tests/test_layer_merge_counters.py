@@ -133,7 +133,6 @@ def standard(out, donor, reuses=2, names=None, layer0=((ATTN, 1, 10),), instruct
 
 
 def windows(rows, sidecar, key=(D, 0)):
-    """The todo-4 rule's delta over each reconstructed interval."""
     cw = dio_report.CounterWindows(rows, True)
     return {w["source"] if w["kind"] == "detailed" else f'{w["step"]}.{w["layer"]}':
             cw.delta(key, [(int(w["begin"]), int(w["end"]))]) for w in sidecar}
@@ -335,7 +334,6 @@ def test_damaged_donor_is_replayed_unsigned_and_reported_as_a_gap(tmp_path, read
         assert dram(output) is None and output["counters"][M][0] == 40
         assert (D, f"{label}/part:output@{output['begin_tick']}") in gaps
         assert (D, label) in gaps and dram(step) is None
-        # A clean neighbour (layer 0) keeps its value.
         assert dram(step["layers"][0]) == 20
     assert all(name == D for name, _ in gaps)
 

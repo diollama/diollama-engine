@@ -494,7 +494,6 @@ def ordered(*groups):
 
 
 class StructureTest(unittest.TestCase):
-    """Report schema 2 fields: structure rows, layer attribution, totals, splits, active cores, host stages."""
 
     def build(self, rows, trace=None):
         if trace is None:
@@ -871,7 +870,6 @@ SHAPE_MACS = 48 * 96 * 64
 
 
 class KernelTest(unittest.TestCase):
-    """Report schema 2: NPU kernels by full GEMM call shape (todo 10)."""
 
     def build(self, rows, trace=(), view=None, hardware=HARDWARE):
         with TemporaryDirectory() as temp:
@@ -934,7 +932,6 @@ class KernelTest(unittest.TestCase):
         layer0 = self.rows(report, layer=0, shape="16x16x16|ws")
         self.assertEqual(sorted((r["node"], r["calls"]) for r in layer0), [("k_proj", 1), ("q_proj", 1)])
         self.assertEqual(sum(r["calls"] for r in layer0), 2)
-        # The same label and shape in layer 1 carries layer 1's own MACs.
         self.assertEqual(self.find(report["kernels"]["prefill"], layer=1, node="q_proj")["macs"], 777)
         self.assertEqual(self.find(report["kernels"]["prefill"], layer=0, node="q_proj")["macs"], 16**3)
 
@@ -1168,7 +1165,6 @@ class KernelTest(unittest.TestCase):
         self.assertEqual(decoded["macs"] / decoded["busy_us"], prefill["macs"] / prefill["busy_us"])
 
     def test_units_mode_step_has_no_kernel_values(self) -> None:
-        """Todo 4 (h2): 1,000 MACs in the atomic stretch, 400 in the detailed unit [110, 500]."""
         rows = events(
             (0, 0, "roi_begin", "dio.roi"), *snap(0, 0, 0), (0, 0, "step", "dio.step"), *snap(0, 0, 0),
             *op(10, 600, "mul_mat", "q", inner=spans((20, 50, "npu.submit"), (200, 300, "npu.submit"))),
@@ -1185,7 +1181,6 @@ class KernelTest(unittest.TestCase):
         self.assertEqual((row["trace"], row["trace_reason"]), (False, "partial-detail"))
 
     def test_atomic_side_drain_work_is_excluded(self) -> None:
-        """Todo 4 (i2): a dio_switch at step 1 whose 100-tick drain [100, 200] runs on the old CPU."""
         def report(before):
             rows = events(
                 (0, 0, "roi_begin", "dio.roi"), *snap(0, before, 0), (0, 0, "step", "dio.step"), *snap(0, before, 0),
@@ -1287,7 +1282,6 @@ def work(ts, posted, name="MVOUT", hart=0, dur=1, rows=NO_ROWS, **args):
 
 
 class EnergyTest(unittest.TestCase):
-    """Report schema 2: memory energy, DRAM + NPU SRAM (todo 11)."""
 
     def build(self, rows, trace=None, *, sram=(COEFFICIENTS, None), counts=True, view=None, **kwargs):
         if trace is None:
@@ -1335,7 +1329,6 @@ class EnergyTest(unittest.TestCase):
         self.assertEqual((energy["dram_pj"], energy["sram_pj"]), ({"prefill": 3600}, {"prefill": 31050}))
         self.assertEqual(energy["coefficients"], COEFFICIENTS)
         self.assertNotIn("reasons", energy)
-        # The increment inside the output part is outside layers and in that part, not in the last layer.
         self.assertEqual(self.find(report["structure_parts"]["prefill"], part="output")["energy"]["dram_pj"], 600)
         self.assertEqual(self.find(report["structure_parts"]["prefill"], part="attn", layer=1)["energy"]["dram_pj"],
                          2000)

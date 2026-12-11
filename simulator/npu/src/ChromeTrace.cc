@@ -48,7 +48,6 @@ int tid(Unit unit) { return int(unit) + 1; }
     va_end(args);
 }
 
-/* ","name":value for a nonzero count. */
 void count_arg(std::string &out, const char *name, uint64_t value, bool always = false)
 {
     if (value || always)

@@ -402,7 +402,6 @@ class CounterProtocolTest(unittest.TestCase):
             self.assertEqual(dram(step), 50)
 
     def test_f9_last_layer_without_repeating_part(self):
-        """(f9) L0: attn, L1: attn, L2: custom, then output with DRAM 50."""
         rows, end = layer_parts(["attn"], ["attn"], ["custom"])
         step = rep(m(0, "roi_begin", dram=0), rows, m(end, "roi_end", dram=50))["steps"][0]
         self.assertEqual([dram(x) for x in step["layers"][:2]], [0, 0])
@@ -412,7 +411,6 @@ class CounterProtocolTest(unittest.TestCase):
         self.assertEqual(dram(step), 50)
 
     def test_f8_distinct_part_names_per_layer(self):
-        """(f8) L0: p0, L1: p1, then output with DRAM 50."""
         rows, end = layer_parts(["p0"], ["p1"])
         step = rep(m(0, "roi_begin", dram=0), rows, m(end, "roi_end", dram=50))["steps"][0]
         self.assertEqual(dram(step["layers"][0]), 0)
@@ -541,7 +539,6 @@ class CounterProtocolTest(unittest.TestCase):
                (50, 0, "roi_end", "dio.roi", 0)]
 
     def test_sampled_layout_is_detected_without_baseline(self):
-        """A sampled reconstruction is recognised from its rows: build() keeps the step target counts."""
         import dio_studio
 
         report, _ = dio_studio.build(rows_of(self.SAMPLED), "", "", ticks_per_second=TPS)
@@ -554,7 +551,6 @@ class CounterProtocolTest(unittest.TestCase):
         self.assertNoGaps(report)
 
     def test_step0_baseline_above_step0_count_is_unavailable(self):
-        """A step0_baseline larger than step 0's own count gives no negative value but a reason."""
         report = rep(self.SAMPLED, step0_baseline={INSTS: {0: 701}})
         step = report["steps"][0]
         self.assertEqual(step["counters"][INSTS], {1: 4000})
@@ -655,7 +651,6 @@ class CounterProtocolTest(unittest.TestCase):
         self.assertNoGaps(report)
 
     def test_j_energy_before_step0_is_e2e_only(self):
-        """(j) DRAM +35 between roi_begin and the step-0 marker."""
         report = rep(m(0, "roi_begin", dram=0), m(10, "step", 0, dram=35), m(100, "roi_end", dram=60))
         self.assertEqual(dram(report["e2e"]), 60)
         self.assertEqual(dram(report["steps"][0]), 25)
