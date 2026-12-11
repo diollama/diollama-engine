@@ -6,6 +6,7 @@ import re
 import shutil
 from collections import defaultdict
 from functools import lru_cache
+from itertools import groupby
 
 import dio_events
 import npu_summary
@@ -36,8 +37,10 @@ def _marker(row, cut, roi):
     return row.kind == kind and row.value == int(cut.split(".")[-1])
 
 
-def _slice(work, w):
-    rows = dio_events.parse(work / dio_events.EVENTS)
+def _slice(work, w, source=None):
+    if source is None:
+        source = dio_events.parse(work / dio_events.EVENTS)
+    rows = [r for r in source if r.name not in dio_events.GROUP_METADATA]
     start = next((i for i, r in enumerate(rows) if _marker(r, w["cut"], "roi_begin")), None)
     if start is None:
         raise Unreconciled(f"{work}: no detailed start at {w['cut']}")
@@ -124,10 +127,12 @@ def reconstruct(out, windows, ticks):
     # Replayed donor rows wait here until a non-donor row is written: those at a step row's tick follow it, so
     # only the target-derived counts sit before step rows (how dio_report tells a reconstruction).
     pending = []
+    output_damage = defaultdict(set)
 
     @lru_cache(maxsize=4)
     def shard(key):
-        return _slice(seg / key, by_key[key])
+        source = dio_events.parse(seg / key / dio_events.EVENTS)
+        return (*_slice(seg / key, by_key[key], source), *dio_events.snapshot_damage(source))
 
     last = seg / windows[-1]["key"]
     # Measured shards share the runner settings; the final run inherits this shard's config.
@@ -151,7 +156,7 @@ def reconstruct(out, windows, ticks):
             anchors = w.get("anchors") if key not in ticks else None
             source = anchors[0] if anchors else w["source"]
             role = "detailed" if key in ticks else "modeled" if anchors else "reused"
-            lo, hi, kept, counters = shard(source)
+            lo, hi, kept, counters, integrity, damage = shard(source)
             duration = w["duration"] if anchors else ticks[source]
             if cursor is None:
                 cursor = lo
@@ -161,6 +166,13 @@ def reconstruct(out, windows, ticks):
                 return begin + (round((t - lo) * duration / (hi - lo)) if anchors else t - lo)
 
             replayed = _replay(counters, running) if record_counters else []
+            replay_scope = f"replay/{key}/{source}" if integrity != "unverified" else ""
+            if record_counters and replay_scope:
+                for (a, _), (b, _), damaged_scope, _ in damage:
+                    if max(a, lo) <= min(b, hi):
+                        damaged = place(max(a, lo)), place(min(b, hi))
+                        scope = f"{replay_scope}/{damaged_scope}"
+                        output_damage[scope].add(damaged)
             edges = {lo: (_marker_kind(w["cut"], "roi_begin"), begin), hi: (_marker_kind(w["end"], "roi_end"), end)}
             mismatch = []
             payload = defaultdict(list)
@@ -173,7 +185,7 @@ def reconstruct(out, windows, ticks):
             replayed.reverse()
             for row in kept:
                 while replayed and replayed[-1][0].line < row.line:
-                    _put_replayed(pending, replayed.pop(), place, edges)
+                    _put_replayed(pending, replayed.pop(), place, edges, replay_scope)
                 tick = place(row.tick)
                 kind, name, value = row.kind, row.name, row.value
                 if role != "detailed" and kind not in ("sample", "state"):
@@ -193,13 +205,14 @@ def reconstruct(out, windows, ticks):
                 if record_counters and kind in ("step", "roi_end"):
                     closing = kind == "roi_end"
                     counts = [a + b for a, b in zip(cumulative, w["instructions"])] if closing else cumulative
+                    scope = f"\ttarget/{key}" if replay_scope else ""
                     for hart, n in enumerate(counts):
-                        text += f"{tick}\t{hart}\tcounter\tdio.counter.insts\t{n}\n"
+                        text += f"{tick}\t{hart}\tcounter\tdio.counter.insts\t{n}{scope}\n"
                     text += (f"{tick}\t0\tcounter\tdio.counter.gemmini_commands\t"
-                             f"{commands + (w['rocc'] if closing else 0)}\n")
+                             f"{commands + (w['rocc'] if closing else 0)}{scope}\n")
                 put(text + f"{tick}\t{row.hart}\t{kind}\t{name}\t{value}\n", tick, kind == "step")
             while replayed:
-                _put_replayed(pending, replayed.pop(), place, edges)
+                _put_replayed(pending, replayed.pop(), place, edges, replay_scope)
             if any(payload.values()):
                 raise Unreconciled(f"{key}: unmatched target SDK events")
             intervals.append((begin, end, w["step"], w["layer"], role, ":".join(anchors) if anchors else source,
@@ -218,6 +231,10 @@ def reconstruct(out, windows, ticks):
                 missing.append((begin / 1e6, end / 1e6))
             cursor = end
         put("")
+    event_path = out / dio_events.EVENTS
+    rows = dio_events.parse(event_path)
+    if output_damage or any(row.scope for row in rows):
+        dio_events.write(event_path, _declare_replay(rows, output_damage))
     npu_summary.merge_summaries(out / npu_summary.FILENAME, sources, missing=missing)
     # source_ticks: the source window's measured length (a sub-window's source length is its reconstructed length
     # x source_ticks / (end - begin)); reason/mismatch_ticks: reconstructed ticks of target part edges with no
@@ -237,7 +254,7 @@ def reconstruct(out, windows, ticks):
         shutil.copyfile(last / name, out / name)
 
 
-def _put_replayed(pending, item, place, edges):
+def _put_replayed(pending, item, place, edges, scope):
     """Queue one replayed row (and its rebase rows) at reconstructed ticks. A close row is rebound to the
     target marker at the window edge it closes, whose kind may differ from the donor's."""
     row, name, value, extra = item
@@ -246,8 +263,33 @@ def _put_replayed(pending, item, place, edges):
         kind, value = edges[row.value] if row.value in edges else (
             name.removeprefix(dio_events.CLOSE_PREFIX).removesuffix(dio_events.REPLAY_SUFFIX), place(row.value))
         name = f"{dio_events.CLOSE_PREFIX}{kind}{dio_events.REPLAY_SUFFIX}"
-    pending.append((tick, f"{tick}\t{row.hart}\tcounter\t{name}\t{value}\n"))
-    pending.extend((place(t), f"{place(t)}\t{h}\tcounter\t{n}\t{v}\n") for t, h, n, v in extra)
+    scope = f"\t{scope}/{row.scope}" if scope and row.scope else ""
+    pending.append((tick, f"{tick}\t{row.hart}\tcounter\t{name}\t{value}{scope}\n"))
+    pending.extend((place(t), f"{place(t)}\t{h}\tcounter\t{n}\t{v}{scope}\n") for t, h, n, v in extra)
+
+
+def _declare_replay(rows, damage):
+    """Seal emitted groups after retiming, when multiple ticks can collapse onto one tick."""
+    seq = defaultdict(int)
+    orphan_ticks = defaultdict(set)
+    for scope, ranges in damage.items():
+        for a, b in ranges:
+            orphan_ticks[a].add(scope)
+            orphan_ticks[b].add(scope)
+    buckets = {tick: list(group) for tick, group in groupby(rows, key=lambda row: row.tick)}
+    for tick in sorted(buckets.keys() | orphan_ticks.keys()):
+        scopes = defaultdict(list)
+        for row in buckets.get(tick, ()):
+            if row.scope:
+                scopes[row.scope].append(dio_events.member_key(row))
+            yield row
+        for scope in sorted(scopes.keys() | orphan_ticks.get(tick, set())):
+            role = "settle" if scope.endswith("/settle") else "replay"
+            index, manifest = dio_events.group_end(tick, scope, seq[scope], role, tuple(scopes[scope]))
+            seq[scope] += 1
+            yield index
+            if not any(a <= tick <= b for a, b in damage.get(scope, ())):
+                yield manifest
 
 
 def _baseline(counts):

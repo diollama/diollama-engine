@@ -67,6 +67,83 @@ def make(specs=SPECS):
 
 
 class ReportTest(unittest.TestCase):
+    def test_incomplete_recorder_group_only_invalidates_its_side_of_seam(self) -> None:
+        rank = "dio.counter.dram_rank0_energy_pj"
+        sram = "dio.counter.gemmini_acc_write_rows"
+        start, end, seam = 100, 300, 200
+
+        def snapshot(tick: int, dram: int, writes: int) -> list[dio_events.Row]:
+            return [dio_events.Row(tick, 0, "counter", rank, dram, 0),
+                    dio_events.Row(tick, 0, "counter", sram, writes, 0)]
+
+        left, right = "shard0/recorder", "shard1/recorder"
+        epoch = dio_events.Row(seam, 0, "counter", dio_events.EPOCH, 1, 0)
+        rows = [
+            dio_events.Row(start, 0, "roi_begin", "dio.roi", 0, 0),
+            dio_events.Row(start, 0, "step", "dio.step", 0, 0),
+            *dio_events.group_rows(snapshot(start, 0, 0), left, "roi_begin"),
+            *dio_events.group_rows(snapshot(seam, 10, 3), left, "close_step", 1),
+            *dio_events.group_rows([epoch], "seam0", "epoch"),
+            dio_events.Row(seam, 0, "step", "dio.step", 1, 0),
+            *dio_events.group_rows(snapshot(seam, 0, 0), right, "close_step"),
+            *dio_events.group_rows(snapshot(end, 20, 7), right, "exit", 1),
+            dio_events.Row(end, 0, "roi_end", "dio.roi", 0, 0),
+        ]
+        baseline = dio_report.report(rows, TPS)["steps"]
+        self.assertEqual([(s["dram_pj"], s["sram_rows_detailed"]) for s in baseline], [(10, 3), (20, 7)])
+        for affected, scope in enumerate((left, right)):
+            with self.subTest(scope=scope):
+                deleted = next(i for i, r in enumerate(rows) if (r.scope, r.tick, r.name) == (scope, seam, rank))
+                damaged = dio_report.report(rows[:deleted] + rows[deleted + 1:], TPS)["steps"]
+                step = damaged[affected]
+                self.assertEqual(step["reasons"], {"dram": "incomplete-snapshot", "sram": "incomplete-snapshot"})
+                self.assertNotIn("dram_pj", step)
+                self.assertNotIn("sram_rows_detailed", step)
+                self.assertEqual(damaged[1 - affected], baseline[1 - affected])
+
+    def test_missing_settlement_rank_does_not_invalidate_opening_side_or_sram(self):
+        rows = rows_of([
+            (100, 0, "roi_begin", "dio.roi", 0),
+            (100, 0, "step", "dio.step", 0),
+            (100, 0, "counter", "dio.counter.dram_rank0_energy_pj", 0, "left"),
+            (100, 0, "counter", "dio.counter.gemmini_acc_write_rows", 0, "left"),
+            (100, 0, "counter", "dio.counter.group_index", 0, "left", "roi_begin"),
+            (100, 0, "counter", "dio.counter.group", 0, "left", "roi_begin",
+             "dram_rank0_energy_pj@0,gemmini_acc_write_rows@0"),
+            (200, 0, "counter", "dio.counter.dram_rank0_energy_pj", 10, "left"),
+            (200, 0, "counter", "dio.counter.gemmini_acc_write_rows", 3, "left"),
+            (200, 0, "counter", "dio.counter.group_index", 1, "left", "close_step"),
+            (200, 0, "counter", "dio.counter.group", 1, "left", "close_step",
+             "dram_rank0_energy_pj@0,gemmini_acc_write_rows@0"),
+            (200, 0, "counter", "dio.counter.close_step", 200, "exit/settle"),
+            (200, 0, "counter", "dio.counter.group_index", 0, "exit/settle", "settle"),
+            (200, 0, "counter", "dio.counter.group", 0, "exit/settle", "settle",
+             "close_step@0,dram_rank0_energy_pj@0"),
+            (200, 0, "counter", "dio.counter.epoch", 1, "seam"),
+            (200, 0, "counter", "dio.counter.group_index", 0, "seam", "epoch"),
+            (200, 0, "counter", "dio.counter.group", 0, "seam", "epoch", "epoch@0"),
+            (200, 0, "step", "dio.step", 1),
+            (200, 0, "counter", "dio.counter.dram_rank0_energy_pj", 0, "right"),
+            (200, 0, "counter", "dio.counter.gemmini_acc_write_rows", 0, "right"),
+            (200, 0, "counter", "dio.counter.group_index", 0, "right", "close_step"),
+            (200, 0, "counter", "dio.counter.group", 0, "right", "close_step",
+             "dram_rank0_energy_pj@0,gemmini_acc_write_rows@0"),
+            (300, 0, "counter", "dio.counter.dram_rank0_energy_pj", 20, "right"),
+            (300, 0, "counter", "dio.counter.gemmini_acc_write_rows", 7, "right"),
+            (300, 0, "roi_end", "dio.roi", 0),
+            (300, 0, "counter", "dio.counter.group_index", 1, "right", "exit"),
+            (300, 0, "counter", "dio.counter.group", 1, "right", "exit",
+             "dram_rank0_energy_pj@0,gemmini_acc_write_rows@0"),
+        ])
+        report = dio_report.report(rows, TPS)
+        left, right = report["steps"]
+        self.assertEqual(left["reasons"]["dram"], "incomplete-snapshot")
+        self.assertNotIn("dram_pj", left)
+        self.assertEqual(left["sram_rows_detailed"], 3)
+        self.assertEqual(right["dram_pj"], 20)
+        self.assertEqual(right["sram_rows_detailed"], 7)
+        self.assertEqual(report["e2e"]["reasons"]["dram"], "incomplete-snapshot")
+
     def test_roi(self):
         self.assertEqual(make()["roi"], {"begin": 100, "end": 400, "us": 300})
 

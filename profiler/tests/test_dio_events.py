@@ -94,6 +94,40 @@ class ValidateTest(unittest.TestCase):
 
 
 class CounterNameTest(unittest.TestCase):
+    def test_independent_index_detects_loss_of_empty_final_or_only_manifest(self):
+        index = "20\t0\tcounter\tdio.counter.group_index\t0\trecorder\texit"
+        manifest = "20\t0\tcounter\tdio.counter.group\t0\trecorder\texit\t"
+        self.assertEqual(dio_events.snapshot_damage(load(index, manifest)), ("verified", []))
+        for survivor in (index, manifest):
+            with self.subTest(survivor=survivor):
+                self.assertEqual(dio_events.snapshot_damage(load(survivor)),
+                                 ("incomplete", [dio_events.SnapshotDamage((20, 0), (20, 0), "recorder", "exit")]))
+
+    def test_membership_counts_same_tick_rows_per_scope_and_preserves_zero(self):
+        rows = load("10\t0\tcounter\tdio.counter.detailed\t0\tshard0/recorder",
+                    "10\t0\tcounter\tdio.counter.detailed\t1\tshard0/recorder",
+                    "10\t0\tcounter\tdio.counter.group_index\t0\tshard0/recorder\thandoff",
+                    "10\t0\tcounter\tdio.counter.group\t0\tshard0/recorder\thandoff\tdetailed@0,detailed@0",
+                    "10\t0\tcounter\tdio.counter.detailed\t1\tshard1/recorder",
+                    "10\t0\tcounter\tdio.counter.group_index\t0\tshard1/recorder\tlayer_begin",
+                    "10\t0\tcounter\tdio.counter.group\t0\tshard1/recorder\tlayer_begin\tdetailed@0")
+        self.assertEqual(dio_events.snapshot_damage(rows), ("verified", []))
+        damage = dio_events.SnapshotDamage((10, 0), (10, 0), "shard0/recorder", "handoff")
+        self.assertEqual(dio_events.snapshot_damage(rows[1:]), ("incomplete", [damage]))
+        extra_hart = rows[2:3] + [rows[1]._replace(hart=1)] + rows[3:]
+        self.assertEqual(dio_events.snapshot_damage(rows[:2] + extra_hart),
+                         ("incomplete", [damage._replace(end=(10, 3))]))
+
+    def test_a_sequence_gap_covers_the_interval_between_neighboring_groups(self):
+        rows = load("10\t0\tcounter\tdio.counter.group_index\t0\ta\tpart_begin",
+                    "10\t0\tcounter\tdio.counter.group\t0\ta\tpart_begin\t",
+                    "20\t0\tcounter\tdio.counter.group_index\t0\tb\tpart_begin",
+                    "20\t0\tcounter\tdio.counter.group\t0\tb\tpart_begin\t",
+                    "30\t0\tcounter\tdio.counter.group_index\t2\ta\tpart_close",
+                    "30\t0\tcounter\tdio.counter.group\t2\ta\tpart_close\t")
+        self.assertEqual(dio_events.snapshot_damage(rows),
+                         ("incomplete", [dio_events.SnapshotDamage((10, 0), (30, 5), "a", "")]))
+
     def test_e_counter_protocol_names(self):
         """(e) Every counter protocol row name parses; a camel-case DRAM name is rejected."""
         names = ["cycles", "insts", "gemmini_commands", "gemmini_macs", "gemmini_spad_read_rows",

@@ -88,6 +88,7 @@ class DioStudioTest(unittest.TestCase):
 
     def test_real_event_only_run(self) -> None:
         report, timeline = dio_studio.build(self.rows, self.simout, PROMPT)
+        self.assertEqual(report["counter_integrity"], "unverified")
         self.assertFalse(report["has_trace"])
         self.assertAlmostEqual(report["ttft_us"], 168587.207, places=6)
         self.assertAlmostEqual(report["tpot_us"], 36704.060, places=6)

@@ -513,9 +513,13 @@ def append_exit_closing(work):
         return False
     close = f"{dio_events.CLOSE_PREFIX}{mark.kind}"
     settled = {f"dio.counter.dram_rank{r}_energy_pj": int(pj) for r, pj in sorted(energy.items())}
+    indexed = dio_events.manifested(rows)
+    if indexed and any(r.tick == mark.tick and r.scope == "exit/settle" for r in rows):
+        return False  # Never re-declare an existing settlement, even if it is damaged.
     for i, r in enumerate(rows):
         if r.kind == "counter" and r.name == close and r.value == mark.tick:
-            group = {g.name for g in itertools.takewhile(lambda g: g.kind == "counter" and g.name != close, rows[i + 1:])}
+            group = {g.name for g in itertools.takewhile(
+                lambda g: g.kind == "counter" and g.name not in (close, *dio_events.GROUP_METADATA), rows[i + 1:])}
             if group - {dio_events.DETAILED} == settled.keys():
                 return False
     flag = next((r for r in reversed(rows) if r.kind == "counter" and r.name == dio_events.DETAILED), None)
@@ -524,6 +528,8 @@ def append_exit_closing(work):
     if flag:
         closing.append(flag._replace(tick=mark.tick))
     closing += [dio_events.Row(mark.tick, hart, "counter", name, pj, 0) for name, pj in settled.items()]
+    if indexed:
+        closing = dio_events.group_rows(closing, "exit/settle", "settle")
     at = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].tick <= mark.tick), -1) + 1
     rows[at:at] = closing
     if path.suffix == ".gz":

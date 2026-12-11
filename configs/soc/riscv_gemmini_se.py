@@ -114,6 +114,8 @@ parser.add_argument("--instrumentation", choices=["on", "off"], default="off",
                     help="record DioLlama SDK events from a matching ELF")
 parser.add_argument("--dio-counters", choices=["on", "off"], default="on",
                     help="record counter and counter-control rows (instrumentation on)")
+parser.add_argument("--dio-no-counter-groups", action="store_true",
+                    help="QA only: write legacy counter rows for the timing A/B")
 parser.add_argument("--dio-states", choices=["on", "off"], default="on",
                     help="record exact per-hart ROI state transitions (instrumentation on)")
 parser.add_argument("--dio-sample-ns", type=int, default=0,
@@ -293,6 +295,7 @@ if instrumentation:
         npu=system.gemmini,
         sdk_version=sdk_version,
         record_counters=args.dio_counters == "on",
+        record_counter_groups=not args.dio_no_counter_groups,
         record_states=args.dio_states == "on",
         sample_period=f"{args.dio_sample_ns}ns",
         switch_step=(args.dio_switch_at or (-1, -1))[0],

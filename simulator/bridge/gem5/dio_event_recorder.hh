@@ -101,8 +101,13 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
 
     // Snapshotted stats (paths relative to the system) and their row names.
     const bool recordCounters;
+    const bool recordCounterGroups;
     const std::vector<std::string> counterStats;
     const std::vector<std::string> counterNames;
+    Tick groupTick = 0;
+    uint64_t groupSeq = 0;
+    std::string groupKind;
+    std::string groupMembers;
     // The wired hart's CPU is timed; written as dio.counter.detailed with every snapshot.
     bool cpuDetailed;
     uint64_t epochs = 0;
@@ -151,7 +156,12 @@ class DioEventRecorder : public SimObject, public RiscvISA::DioEventSink
     void sample();
     void writeState(const HartSample &hart);
     // @cpus: the CPU per thread to read cycles/insts from (nullptr: the current ones).
-    void snapshotCounters(Tick tick, const std::vector<BaseCPU *> *cpus = nullptr);
+    void snapshotCounters(Tick tick, const char *kind,
+                          const std::vector<BaseCPU *> *cpus = nullptr);
+    void advanceGroup(Tick tick);
+    void finishGroup();
+    void writeCounter(Tick tick, ContextID hart, const std::string &name,
+                      uint64_t value);
     void writeControl(const char *name, uint64_t value);
     void closeHandoff();
     void badEvent(ThreadContext *tc, const char *reason);

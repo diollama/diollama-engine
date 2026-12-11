@@ -124,6 +124,7 @@ DioEventRecorder::DioEventRecorder(const Params &p)
       detailedUnits(p.detailed_units.begin(), p.detailed_units.end()),
       currentStep(p.initial_step),
       recordCounters(p.record_counters),
+      recordCounterGroups(p.record_counters && p.record_counter_groups),
       counterStats(p.counter_stats), counterNames(p.counter_names),
       cpuDetailed(p.initial_detailed),
       handoffEvent([this] { closeHandoff(); }, name() + ".handoff", false,
@@ -163,7 +164,7 @@ DioEventRecorder::init()
     fatal_if(!out, "%s: cannot open event file %s", name(), params().file);
     out << "tick\thart\tkind\tname\tvalue\n";
     RiscvISA::registerDioEventSink(system, this);
-    registerExitCallback([this] { flush(); });
+    registerExitCallback([this] { finishGroup(); flush(); });
 }
 
 void
@@ -199,14 +200,60 @@ DioEventRecorder::badEvent(ThreadContext *tc, const char *reason)
 }
 
 void
-DioEventRecorder::snapshotCounters(Tick tick, const std::vector<BaseCPU *> *cpus)
+DioEventRecorder::advanceGroup(Tick tick)
+{
+    if (!groupKind.empty() && tick != groupTick)
+        finishGroup();
+}
+
+void
+DioEventRecorder::finishGroup()
+{
+    if (groupKind.empty())
+        return;
+    // The index witnesses the manifest even when the group has no payload.
+    for (const char *row : {"group_index", "group"}) {
+        out << groupTick << '\t' << wiredHart << "\tcounter\t" << CounterPrefix
+            << row << '\t' << groupSeq << "\trecorder\t" << groupKind;
+        if (std::string_view(row) == "group")
+            out << '\t' << groupMembers;
+        out << '\n';
+    }
+    ++groupSeq;
+    groupKind.clear();
+    groupMembers.clear();
+}
+
+void
+DioEventRecorder::writeCounter(Tick tick, ContextID hart,
+                               const std::string &name, uint64_t value)
+{
+    out << tick << '\t' << hart << "\tcounter\t" << CounterPrefix
+        << name << '\t' << value;
+    if (recordCounterGroups) {
+        out << "\trecorder";
+        if (!groupMembers.empty())
+            groupMembers += ',';
+        groupMembers += name + '@' + std::to_string(hart);
+    }
+    out << '\n';
+}
+
+void
+DioEventRecorder::snapshotCounters(Tick tick, const char *kind,
+                                   const std::vector<BaseCPU *> *cpus)
 {
     if (!recordCounters)
         return;
 
+    if (recordCounterGroups) {
+        advanceGroup(tick);
+        groupTick = tick;
+        if (groupKind.empty() || std::string_view(kind) == "exit")
+            groupKind = kind;
+    }
     auto write = [&](ContextID hart, const char *stat, Counter value) {
-        out << tick << '\t' << hart << "\tcounter\tdio.counter."
-            << stat << '\t' << value << '\n';
+        writeCounter(tick, hart, stat, value);
     };
     size_t thread = 0;
     for (auto *tc : system->threads) {
@@ -229,9 +276,8 @@ DioEventRecorder::snapshotCounters(Tick tick, const std::vector<BaseCPU *> *cpus
         // advances only at DRAMPower updates (refresh start, stats dump,
         // power-state change), so here it lags by the energy since the last
         // such update; that lag has no hard bound.
-        out << tick << '\t' << wiredHart << "\tcounter\t" << CounterPrefix
-            << counterNames[i] << '\t' << uint64_t(std::floor(stat->result()))
-            << '\n';
+        writeCounter(tick, wiredHart, counterNames[i],
+                     uint64_t(std::floor(stat->result())));
     }
     write(wiredHart, "detailed", cpuDetailed ? 1 : 0);
 }
@@ -242,8 +288,14 @@ DioEventRecorder::writeControl(const char *control, uint64_t value)
     if (!recordCounters)
         return;
 
-    out << curTick() << '\t' << wiredHart << "\tcounter\t" << CounterPrefix
-        << control << '\t' << value << '\n';
+    const auto tick = curTick();
+    if (recordCounterGroups) {
+        advanceGroup(tick);
+        groupTick = tick;
+        if (groupKind.empty() || std::string_view(control).substr(0, 6) == "close_")
+            groupKind = control;
+    }
+    writeCounter(tick, wiredHart, control, value);
 }
 
 void
@@ -277,7 +329,7 @@ DioEventRecorder::markCpuEpoch()
 void
 DioEventRecorder::snapshotCountersNow()
 {
-    snapshotCounters(curTick());
+    snapshotCounters(curTick(), "handoff");
 }
 
 void
@@ -293,7 +345,7 @@ DioEventRecorder::snapshotRememberedCpus()
 {
     fatal_if(rememberedCpus.size() != system->threads.size(),
              "%s: snapshot of remembered CPUs before rememberCpus", name());
-    snapshotCounters(curTick(), &rememberedCpus);
+    snapshotCounters(curTick(), "handoff", &rememberedCpus);
 }
 
 void
@@ -326,7 +378,7 @@ DioEventRecorder::closeHandoff()
     else
         markEpoch();
     cpuDetailed = newDetailed;
-    snapshotCounters(curTick());
+    snapshotCounters(curTick(), "handoff");
     flush();
     if (dumpUnits)
         exitSimulationLoopClassicNow("dio_dump");
@@ -352,6 +404,7 @@ DioEventRecorder::HartSample::account(Tick tick)
 void
 DioEventRecorder::writeState(const HartSample &hart)
 {
+    advanceGroup(curTick());
     out << curTick() << '\t' << hart.hart << "\tstate\tdio.state."
         << (hart.active ? "run" : "idle") << "\t0\n";
 }
@@ -408,6 +461,7 @@ DioEventRecorder::sample()
     const Tick end = curTick();
     if (end == sampleBegin)
         return;
+    advanceGroup(end);
     out << end << "\t0\tsample\tdio.sample.duration_ticks\t"
         << end - sampleBegin << '\n';
     for (auto &hart : sampledHarts) {
@@ -508,8 +562,9 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
     }
 
     const auto tick = curTick();
+    advanceGroup(tick);
     if (tag == RoiEnd) {
-        snapshotCounters(tick);
+        snapshotCounters(tick, "exit");
         // Commands still in flight cross the ROI end: their slices are not all ROI work.
         if (npu)
             npu->markTraceUnfinished("roi_end");
@@ -520,7 +575,10 @@ DioEventRecorder::event(ThreadContext *tc, uint64_t name_va, uint64_t word)
     // Layer and part markers have no inRoi gate: restored shards never see RoiBegin.
     const bool part_edge = structure && part && hart == 0;
     if (tag == RoiBegin || tag == Step || (tag == Layer && hart == 0) || part_edge)
-        snapshotCounters(tick);
+        snapshotCounters(tick, tag == RoiBegin ? "roi_begin" :
+                         tag == Step ? "close_step" :
+                         tag == Layer ? "layer_begin" :
+                         tag == SpanBegin ? "part_begin" : "part_close");
     if (tag == RoiBegin)
         startActivity(false, true);
     ++stats.events;

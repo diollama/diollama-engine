@@ -267,7 +267,9 @@ class _Energy:
     family has a reason (`no-counters`, `partial-detail`, `counter-gap`, the counter's unavailable reason,
     `window-too-short` for DRAM, `missing-sram-counters` or a CACTI reason for SRAM)."""
 
-    def __init__(self, keys, sram, scale, provenance):
+    def __init__(self, windows, sram, scale, provenance):
+        self.windows = windows
+        keys = windows.keys
         self.dram_keys = [key for key in keys if dio_report.DRAM_ENERGY.fullmatch(key[0])]
         self.sram_keys = [key for key in keys if key[0] in SRAM_COUNTERS]
         self.coefficients, self.reason = sram
@@ -294,6 +296,8 @@ class _Energy:
         return values, None
 
     def dram(self, record, segments):
+        if record.get("reasons", {}).get("dram") == dio_events.REASON_INCOMPLETE:
+            return None, dio_events.REASON_INCOMPLETE
         values, why = self._values(record, self.dram_keys)
         if values is None:
             return None, why
@@ -309,6 +313,8 @@ class _Energy:
         return self.leak_mw * ticks * self.scale * 1e3  # mW x us = 1e3 pJ
 
     def sram(self, record, segments):
+        if record.get("reasons", {}).get("sram") == dio_events.REASON_INCOMPLETE:
+            return None, dio_events.REASON_INCOMPLETE
         values, why = self._values(record, self.sram_keys)
         if values is None:
             return None, why
@@ -326,7 +332,8 @@ class _Energy:
             for family, measure in (("dram", self.dram), ("sram", self.sram)):
                 value, why = measure(record, segments)
                 if value is None:
-                    reasons.setdefault(family, why)
+                    if family not in reasons or why == dio_events.REASON_INCOMPLETE:
+                        reasons[family] = why
                 else:
                     sums[family] += value
         out.update({f"{family}_pj": sums[family] / n for family in ("dram", "sram") if family not in reasons})
@@ -816,7 +823,8 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
             value, why = energy.dram(found, [(a, b)])
             if value is None:
                 for *_, key in inside:
-                    node_dram_why.setdefault(key, why)
+                    if key not in node_dram_why or why == dio_events.REASON_INCOMPLETE:
+                        node_dram_why[key] = why
                 continue
             if a == b:
                 part_dram_stray[part_key] += value
@@ -840,7 +848,9 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
         else:
             out.update(dram_pj=node_dram[key] / n, dram_apportioned=True)
         flags = [why for why in NODE_SRAM_REASONS if why in node_flags.get(key, ())]
-        if not entry["traced"]:
+        if view is not None and windows.incomplete("sram", covered, windows.coverage_groups(covered)):
+            reasons["sram"] = dio_events.REASON_INCOMPLETE
+        elif not entry["traced"]:
             reasons["sram"] = "partial-detail" if entry.get("why") == "partial-detail" else "no-trace-counts"
         elif counts is None:
             reasons["sram"] = "no-trace-counts"
@@ -1120,6 +1130,8 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
     coefficients or why there are none (sram_energy.coefficients); `intervals` a sampled run's window roles
     (`diollama-intervals.tsv`: begin, end, kind, source_ticks, mismatch_ticks) and `step0_baseline` the target's
     counts before its first step (dio_report.report)."""
+    counter_windows = dio_report.CounterWindows(rows, step0_baseline is not None or dio_report._reconstructed(rows))
+    rows = counter_windows.rows
     problems = dio_events.validate([row for row in rows if row.kind != "layer" or row.hart == 0])
     if problems:
         raise dio_events.FormatError(problems[0])
@@ -1130,7 +1142,6 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
                          and s.name.startswith(dio_report.PART_PREFIX)), key=lambda s: (s.begin, s.end))
     measured, owners = dio_events.measured_layers(part_spans, layers)
     reconstruction = step0_baseline is not None or dio_report._reconstructed(rows)
-    counter_windows = dio_report.CounterWindows(rows, reconstruction)
     geometry = ((run_hardware or {}).get("npu") or {}).get("geometry") or {}
     owner_of = {(s.name, s.begin, s.end): owner for s, owner in zip(part_spans, owners)}
     origin, stop = dio_events.roi_bounds(rows)
@@ -1141,14 +1152,15 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         for hart, spans_us in view["waits_by_hart"].items()
     } if view is not None else {}
     cores = dio_events.core_intervals(rows, (origin, stop), waits)
-    result = dio_report.report(rows, ticks_per_second, cores=cores, step0_baseline=step0_baseline)
+    result = dio_report.report(rows, ticks_per_second, cores=cores, step0_baseline=step0_baseline,
+                               counter_windows=counter_windows)
     _donor_mismatch(result, {t for w in intervals or () for t in w.get("mismatch_ticks", ())})
     if reconstruction and not result["steps"]:
         # The target's counts exist only at step and roi_end markers; E2E is the sum of the steps.
         for name in dio_report.TARGET_COUNTERS & {key[0] for key in counter_windows.keys}:
             result["e2e"].setdefault("unavailable", {})[name] = "no-steps"
     provenance = _Provenance(intervals)
-    energy = _Energy(counter_windows.keys, sram, scale, provenance)
+    energy = _Energy(counter_windows, sram, scale, provenance)
     spans, tokens = _annotations(rows)
 
     def at(tick: int) -> float:

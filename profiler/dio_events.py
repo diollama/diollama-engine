@@ -12,11 +12,11 @@ import gzip
 import re
 import sys
 from bisect import bisect_right
-from collections import namedtuple
+from collections import Counter, defaultdict, namedtuple
 from collections.abc import Mapping, Sequence
 from itertools import groupby, pairwise
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 HEADER = "tick\thart\tkind\tname\tvalue"
 EVENTS = "diollama-events.tsv"
@@ -39,12 +39,17 @@ DETAILED = "dio.counter.detailed"
 CLOSE_PREFIX = "dio.counter.close_"
 REBASE_PREFIX = "dio.counter.rebase_"
 REPLAY_SUFFIX = "_replay"
+GROUP = COUNTER_PREFIX + "group"
+GROUP_INDEX = COUNTER_PREFIX + "group_index"
+GROUP_METADATA = frozenset({GROUP, GROUP_INDEX})
+REASON_INCOMPLETE = "incomplete-snapshot"
 CoreInterval = tuple[int, int, CoreState]
 NAME = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*")
 UNSIGNED = re.compile(r"[0-9]+")
 SIGNED = re.compile(r"-?[0-9]+")
 
-Row = namedtuple("Row", "tick hart kind name value line")
+Row = namedtuple("Row", "tick hart kind name value line scope group_kind members",
+                 defaults=("", "", ()))
 Span = namedtuple("Span", "name hart begin end step layer")
 Window = namedtuple("Window", "step layer begin end")
 Activity = namedtuple("Activity", "hart begin end insts active_ticks")
@@ -87,9 +92,9 @@ def parse(path):
             return FormatError(f"{path}:{n}: {why}")
 
         fields = text.split("\t")
-        if len(fields) != 5:
-            raise bad(f"{len(fields)} fields, not 5")
-        tick, hart, kind, name, value = fields
+        if len(fields) < 5:
+            raise bad(f"{len(fields)} fields, expected at least 5")
+        tick, hart, kind, name, value = fields[:5]
         if not UNSIGNED.fullmatch(tick) or int(tick) >= 1 << 64:
             raise bad(f"tick {tick!r} is not an unsigned 64-bit decimal")
         if not UNSIGNED.fullmatch(hart) or int(hart) >= 1 << 32:
@@ -104,17 +109,114 @@ def parse(path):
             raise bad("invalid simulator sample name or value")
         if kind == "state" and (name not in STATE_NAMES or int(value) != 0):
             raise bad("invalid simulator state name or value")
+        scope, group_kind, members = "", "", ()
+        if kind == "counter" and name in GROUP_METADATA:
+            if len(fields) != (8 if name == GROUP else 7):
+                raise bad("invalid counter group fields")
+            scope, group_kind = fields[5:7]
+            if not scope or not NAME.fullmatch(group_kind):
+                raise bad("missing counter scope or invalid group kind")
+            if name == GROUP and fields[7]:
+                pairs = [key.split("@") for key in fields[7].split(",")]
+                if any(len(pair) != 2 or not NAME.fullmatch(pair[0]) or not UNSIGNED.fullmatch(pair[1])
+                       for pair in pairs):
+                    raise bad("invalid counter group member")
+                members = tuple((name, int(hart)) for name, hart in pairs)
+        elif len(fields) == 6 and kind == "counter" and fields[5]:
+            scope = fields[5]
+        elif len(fields) != 5:
+            raise bad("unexpected event fields")
         if int(tick) < last:
             raise bad(f"tick {tick} goes back from {last}")
         last = int(tick)
-        rows.append(Row(last, int(hart), kind, name, int(value), n))
+        rows.append(Row(last, int(hart), kind, name, int(value), n, scope, group_kind, members))
     return rows
 
 
 def write(path, rows):
     with open(path, "w", encoding="utf-8", newline="\n") as out:
         out.write(HEADER + "\n")
-        out.writelines(f"{r.tick}\t{r.hart}\t{r.kind}\t{r.name}\t{r.value}\n" for r in rows)
+        out.writelines(format_row(r) for r in rows)
+
+
+def format_row(row: Row) -> str:
+    text = f"{row.tick}\t{row.hart}\t{row.kind}\t{row.name}\t{row.value}"
+    if row.scope:
+        text += f"\t{row.scope}"
+    if row.name in GROUP_METADATA:
+        text += f"\t{row.group_kind}"
+        if row.name == GROUP:
+            text += "\t" + ",".join(f"{name}@{hart}" for name, hart in row.members)
+    return text + "\n"
+
+
+def member_key(row: Row) -> tuple[str, int]:
+    return row.name.removeprefix(COUNTER_PREFIX), row.hart
+
+
+def group_end(tick: int, scope: str, seq: int, role: str,
+              members: tuple[tuple[str, int], ...]) -> tuple[Row, Row]:
+    return (Row(tick, 0, "counter", GROUP_INDEX, seq, 0, scope, role),
+            Row(tick, 0, "counter", GROUP, seq, 0, scope, role, members))
+
+
+def group_rows(rows: Sequence[Row], scope: str, role: str, seq: int = 0) -> list[Row]:
+    """Close a post-processor group without changing existing member order."""
+    return [*(r._replace(scope=scope) for r in rows),
+            *group_end(rows[0].tick, scope, seq, role, tuple(map(member_key, rows)))]
+
+
+def manifested(rows: Sequence[Row]) -> bool:
+    return any(r.name in GROUP_METADATA for r in rows)
+
+
+class SnapshotDamage(NamedTuple):
+    begin: tuple[int, int]
+    end: tuple[int, int]
+    scope: str
+    role: str
+
+
+def snapshot_damage(rows: Sequence[Row]) -> tuple[str, list[SnapshotDamage]]:
+    """Return status and damaged intervals in (tick, file position) order, per scope."""
+    if not manifested(rows):
+        return "unverified", []
+    members, metadata, order = defaultdict(list), defaultdict(list), defaultdict(list)
+    for i, r in enumerate(rows):
+        if r.kind != "counter":
+            continue
+        key = r.scope, r.tick
+        if r.name in GROUP_METADATA:
+            metadata[key].append((i, r))
+        else:
+            members[key].append((i, member_key(r)))
+    damage = []
+    for scope, tick in metadata.keys() | members.keys():
+        entries = metadata[scope, tick]
+        trailer = [(i, r) for i, r in entries if r.name == GROUP]
+        index = [(i, r) for i, r in entries if r.name == GROUP_INDEX]
+        role = (trailer or index)[0][1].group_kind if entries else "settle" if scope.endswith("/settle") else ""
+        actual = members[scope, tick]
+        # Prefer payload positions: a manifest does not itself participate in a reset.
+        positions = actual or entries
+        begin, end = (tick, positions[0][0]), (tick, positions[-1][0])
+        if entries:
+            i, descriptor = (trailer or index)[0]
+            order[scope].append((i, descriptor.value, begin, end))
+        if (len(trailer) != 1 or len(index) != 1
+                or trailer[0][1].value != index[0][1].value
+                or trailer[0][1].group_kind != index[0][1].group_kind
+                or any(i >= trailer[0][0] for i, _ in actual)
+                or Counter(k for _, k in actual) != Counter(trailer[0][1].members)):
+            damage.append(SnapshotDamage(begin, end, scope, role))
+    for scope, entries in order.items():
+        previous, expected = (0, -1), 0
+        for _, seq, begin, end in sorted(entries):
+            if seq != expected:
+                damage.append(SnapshotDamage(previous, end, scope,
+                                             "settle" if scope.endswith("/settle") else ""))
+            previous, expected = begin, seq + 1
+    return ("incomplete" if damage else "verified"), sorted(damage)
 
 
 def validate(rows):
@@ -123,6 +225,8 @@ def validate(rows):
     step = layer = roi_begin = None
     previous_sample = 0
     for r in rows:
+        if r.name in GROUP_METADATA:
+            continue  # A manifest may follow the ROI-end marker at the same tick.
         def say(why, r=r):
             found.append(f"line {r.line}: {why}")
 
@@ -321,12 +425,19 @@ def merge(shards):
     is the same marker as the right shard's first row. Every counter may jump at a seam, so an epoch row
     separates the left shard's rows from the right shard's; a close row's value is a tick and moves with it."""
     rows, base, left = [], None, 0
+    indexed, seam_seq = False, 0
     for seam, (path, a, b) in enumerate(shards):
         if b < a:
             raise FormatError(f"{path}: exit tick {b} is before entry tick {a}")
         if base is None:
             base = a
         source = parse(path)
+        indexed = indexed or manifested(source)
+        # Rebase metadata sequences after intentional cropping, not after loss.
+        first = {}
+        for r in source:
+            if r.tick >= a and r.name in GROUP_METADATA:
+                first.setdefault(r.scope, r.value)
         # Keep whole sample windows only. A delta spanning warm-up and measured
         # time cannot be clipped like geometry or assigned wholly to either side.
         measured_samples = {r.tick for r in source if r.kind == "sample" and r.name == SAMPLE_DURATION
@@ -339,13 +450,18 @@ def merge(shards):
                 if base + r.tick - a >= 1 << 64:
                     raise FormatError(f"{path}:{r.line}: shifted tick overflows 64 bits")
                 r = r._replace(tick=base + r.tick - a)
+                if r.scope:
+                    r = r._replace(scope=f"shard{seam}/{r.scope}")
+                if r.name in GROUP_METADATA:
+                    original_scope = r.scope.split("/", 1)[1]
+                    r = r._replace(value=r.value - first[original_scope])
                 control = counter_control(r.name) if r.kind == "counter" else None
                 if control and control[0].startswith(CLOSE_PREFIX):
                     if not 0 <= base + r.value - a < 1 << 64:
                         raise FormatError(f"{path}:{r.line}: close tick {r.value} leaves the merged run")
                     r = r._replace(value=base + r.value - a)
                 kept.append(r)
-        boundary = next((r for r in kept if r.kind != "state"), None)
+        boundary = next((r for r in kept if r.kind != "state" and r.name not in GROUP_METADATA), None)
         if boundary is not None and boundary.tick == base:
             same = boundary[1:5]
             for i in range(len(rows) - 1, left - 1, -1):
@@ -355,7 +471,13 @@ def merge(shards):
                     del rows[i]
                     break
         if seam:
-            rows.append(Row(base, 0, "counter", EPOCH, seam, 0))
+            epoch = Row(base, 0, "counter", EPOCH, seam, 0)
+            if indexed:
+                # Each seam is its own stream; several zero-length shards may meet at one tick.
+                rows.extend(group_rows([epoch], f"seam{seam_seq}", "epoch"))
+                seam_seq += 1
+            else:
+                rows.append(epoch)
         left = len(rows)
         rows.extend(kept)
         base += b - a
