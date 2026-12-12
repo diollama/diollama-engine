@@ -417,6 +417,11 @@ def run(a, runner, bench_argv):
     progress.set(phase="merge")
     ran = [k for k in range(len(starts)) if codes.get(k) == 0]
     merge(outdir, ran, starts, ends, seg_records, None if dio else Path(records))
+    # A failed segment's own exit line and stderr say why the run failed, not the last good segment's.
+    broken = next((k for k in sorted(codes) if codes[k] not in (0, None)), None)
+    for name in ("simout.txt", "simerr.txt") if broken is not None else ():
+        if (outdir / "seg" / f"s{broken}" / name).is_file():
+            shutil.copyfile(outdir / "seg" / f"s{broken}" / name, outdir / name)
     # What one run leaves stays; the segments' traces and checkpoints are merged or spent.
     shutil.rmtree(outdir / "seg" / "cpt", ignore_errors=True)
     shutil.rmtree(outdir / "seg" / "load", ignore_errors=True)
