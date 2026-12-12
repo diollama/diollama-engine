@@ -11,10 +11,30 @@ sys.path[:0] = [str(ROOT / "workloads/llama"), str(ROOT / "profiler")]
 
 import dio_events
 import layer_run
+from fastforward import Machine, EVENT_KINDS, parse_markers
 import npu_summary
 import segments
 
 C = "counter"
+
+
+def test_cuts_and_checkpoints_select_occurrences_not_numeric_layer_order():
+    rows = [dict(step=3, layer=i % 3, cut=f"3.{i % 3}" if i else None, instructions=[100])
+            for i in range(9)]
+    rows += [dict(step=4, layer=70, cut="4", instructions=[1])]
+    steps, cuts, ends, checkpoints = segments.dio_plan(rows, 2, 4)
+    assert steps == [3, 3, 3, 4]
+    assert cuts == [None, "3.1", "3.2", "4"]
+    assert ends == ["3.1@2", "3.2@2", "4", None]
+    assert checkpoints == ["3.0@2", "3.1@2", "3.2"]
+    machine = Machine.__new__(Machine)
+    machine.step, machine.matches, machine.cur = 3, 0, 0
+    machine.events, machine.markers = {}, []
+    machine.pending = parse_markers(",".join(checkpoints))
+    tag = EVENT_KINDS.index("layer") << 60
+    assert [i for i in range(9) if machine.event(3 << 12, tag | i % 3)] == [3, 7, 8]
+    # Balanced planning also spends the job budget across repeated passes.
+    assert segments.dio_plan(rows, 3, 0)[0].count(3) == 3
 
 
 def stats(blocks):

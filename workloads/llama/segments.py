@@ -159,6 +159,10 @@ def balanced_starts(layers, steps, n_prompt, segments):
     prefill = max(1.0, PREFILL_LAYER_PER_TOKEN * n_prompt)
     units = [(-1 if l == 0 else l, prefill, PASS_PREFILL_LAYER_PER_TOKEN * n_prompt) for l in range(layers)]
     units += [(s * 256 + l, 1.0, PASS_DECODE_LAYER) for s in range(1, steps) for l in range(layers)]
+    return balance(units, segments)
+
+
+def balance(units, segments):
     units[-1] = (units[-1][0], units[-1][1] + TAIL, units[-1][2])
     reached = [0.0]
     for _, _, pass_cost in units:
@@ -195,17 +199,31 @@ def plan(layers, starts):
     return starts, [before(e) for e in starts[1:]]
 
 
-def marker(event, layer=False):
-    """The marker tuple of an event: "S" for a step's start, "S.L" for a layer (always, with `layer`)."""
-    step, at = divmod(event, 256)
-    return f"{step}.{at}" if at or layer or not step else f"{step}"
-
-
-def dio_plan(layers, starts):
-    """plan() as marker tuples: the starts (events), each segment's cut (None for the first, which starts
-    at the ROI begin) and the warm-up marker one layer before each later cut."""
-    starts, checkpoints = plan(layers, starts)
-    return starts, [None, *(marker(e) for e in starts[1:])], [marker(e, layer=True) for e in checkpoints]
+def dio_plan(rows, jobs, per):
+    """Plan in observed window order. A cut and its warm checkpoint are independent
+    selectors: checkpoint occurrences count from the previous export, exits from restore."""
+    if not rows:
+        return [0], [None], [None], []
+    layers = [f"{w['step']}.{w['layer']}" for w in rows]
+    if per:
+        starts = [i for i, w in enumerate(rows) if
+                  (w["step"] == rows[0]["step"] and i % per == 0) or
+                  (i and w["step"] != rows[i - 1]["step"])]
+    else:
+        work = [max(1, sum(w["instructions"])) for w in rows]
+        scale = min(work)
+        starts = balance([(i, cost / scale, PASS_DECODE_LAYER * cost / scale)
+                          for i, cost in enumerate(work)], jobs)
+    def qualified(mark, count):
+        return f"{mark}@{count}" if count > 1 else mark
+    cuts = [rows[i]["cut"] for i in starts]
+    exits, checkpoints = [], []
+    for i, j in zip(starts, starts[1:]):
+        mark = layers[j - 1]
+        checkpoints.append(qualified(mark, layers[i:j].count(mark)))
+        cut = rows[j]["cut"]
+        exits.append(qualified(cut, layers[i:j + 1].count(cut)))
+    return [rows[i]["step"] for i in starts], cuts, [*exits, None], checkpoints
 
 
 def instrumented(bench):
@@ -295,30 +313,25 @@ def run(a, runner, bench_argv):
     steps = int(option(run_args, "-n", "16"))
     limit = default_jobs(model)
     jobs = min(max(1, a.jobs), limit) if a.jobs else limit
-    # Full-detail cuts; layer sampling cuts at the observed SDK markers instead and falls back to these.
-    layers = gguf_layers(model)
-    if a.layers_per:
-        chosen = fixed_starts(layers, steps, a.layers_per)
-    else:
-        # A prompt given as text has no token count yet: about 4 characters a token.
-        n_prompt = int(option(run_args, "--n-prompt", 0)) or max(1, len(option(run_args, "-p", "")) // 4)
-        chosen = balanced_starts(layers, steps, n_prompt, jobs)
     dio = instrumented(bench)
     if a.sampling == "layer" and not dio:
         raise SystemExit("Layer sampling requires an SDK-instrumented bench.")
     if dio:
         # The runner's preflight refuses an instrumented bench without it, the load included.
         runner = [*without(runner, {"--instrumentation": 1}), "--instrumentation", "on"]
-        starts, cuts, checkpoints = dio_plan(layers, chosen)
+        starts, cuts, exits, checkpoints = dio_plan([], jobs, a.layers_per)
         seg_records = None
         request = [*run_args, *(["--records", records] if "--records" in bench_argv else [])]
     else:
+        layers = gguf_layers(model)
+        n_prompt = int(option(run_args, "--n-prompt", 0)) or max(1, len(option(run_args, "-p", "")) // 4)
+        chosen = (fixed_starts(layers, steps, a.layers_per) if a.layers_per else
+                  balanced_starts(layers, steps, n_prompt, jobs))
         starts, checkpoints = plan(layers, chosen)
         seg_records = outdir / "seg" / "rec.tsv"
         request = [*run_args, "--records", str(seg_records)]
         if checkpoints:
             request += ["--checkpoints", ",".join(map(str, checkpoints))]
-    ends = [*starts[1:], -1]
     Path(REQUEST).write_bytes(b"".join(arg.encode() + b"\0" for arg in request))
     quiet = without(runner, TRACE_ARGS)
     if dio:
@@ -341,12 +354,32 @@ def run(a, runner, bench_argv):
         if code is not None:
             return code
 
+    if dio and (jobs > 1 or a.layers_per):
+        seg = outdir / "seg"
+        def layout(path):
+            rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+            return rows if rows and rows[-1]["end"] is None else []
+        rows = layout(seg / "layers/windows.jsonl")
+        if not rows:
+            scan = seg / "layout"
+            scan.mkdir()
+            config = gem5_config(a, quiet, outdir, home, load_argv)
+            code = gem5([sys.executable, str(Path(__file__).with_name("layer_pass.py")), str(home), bench,
+                         str(config), str(scan), "--layout-only"], seg / "layout.log").wait()
+            if code not in (0, 4):
+                raise SystemExit(f"layer discovery failed (see {seg / 'layout.log'})")
+            # An unsupported layout has no safe cut: measure continuously.
+            rows = layout(scan / "windows.jsonl") if code == 0 else []
+        starts, cuts, exits, checkpoints = dio_plan(rows, jobs, a.layers_per)
+        progress.set(segments=len(starts))
+    ends = [*starts[1:], -1]
+
     def segment(k):
         restore = home if k == 0 else outdir / "seg" / "cpt" / f"cpt.{k - 1}"
         if dio:
             # The first segment switches at the ROI begin (workbegin), the last runs to the end.
             cut = [*(["--dio-switch-at", cuts[k]] if k else []),
-                   *(["--dio-exit-at", cuts[k + 1]] if k + 1 < len(cuts) else [])]
+                   *(["--dio-exit-at", exits[k]] if exits[k] is not None else [])]
         else:
             cut = ["--init-param", str(1 << 32 | (starts[k] + 1) << 16 | (ends[k] + 1))]
         work = outdir / "seg" / f"s{k}"
@@ -369,7 +402,7 @@ def run(a, runner, bench_argv):
                       outdir / "seg" / "ck.log")
         fast = True
     ready, running, codes, atomic_code = 1, {}, {}, 0
-    order = launch_order(starts)
+    order = launch_order(starts, dio)
     # One streaming reducer overlaps gem5 without a pool of simultaneous trace readers.
     with ProcessPoolExecutor(max_workers=1) as reducer:
         pending = []
@@ -609,10 +642,11 @@ def write_seg_energy(path, rows):
         out.writelines("\t".join(text(row[f]) for f in SEG_ENERGY_FIELDS) + "\n" for row in rows)
 
 
-def launch_order(starts):
+def launch_order(starts, dio=False):
     # The final shard runs through program exit; prefill shards cost roughly twice a decode shard.
     # Keep checkpoint order within each priority, and let the launcher skip not-ready shards.
-    return sorted(range(len(starts)), key=lambda k: (k != len(starts) - 1, starts[k] >= 256))
+    return sorted(range(len(starts)), key=lambda k: (k != len(starts) - 1,
+                                                      starts[k] != starts[0] if dio else starts[k] >= 256))
 
 
 def legacy_bounds(rows, start, end):
@@ -721,7 +755,7 @@ def merge(outdir, ran, starts, ends, seg_records, records):
         event_file = dio_events.event_path(seg / f"s{k}")
         if a is not None and b is not None and event_file.is_file():
             shards.append((event_file, at, b))
-        step = 0 if starts[k] < 0 else starts[k] // 256
+        step = starts[k] if seg_records is None else max(0, starts[k] // 256)
         # The blocks the timed CPU ran: the warm-up layer may close an earlier step's block first.
         for b in (b for b in blocks if stat(b, "finalTick") > at):
             by_step[step] = by_step.get(step, 0.0) + stat(b, "gemmini.commands")

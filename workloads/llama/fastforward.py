@@ -82,19 +82,19 @@ def up(x):
 
 
 def marker_name(key):
-    return str(key[0]) if key[1] is None else f"{key[0]}.{key[1]}"
+    marker = str(key[0]) if key[1] is None else f"{key[0]}.{key[1]}"
+    return marker + (f"@{key[2]}" if key[2] > 1 else "")
 
 
 def parse_markers(text):
     """--checkpoint-at: "S" (step S) or "S.L" (layer L of step S), comma separated, in program order."""
     keys = []
     for item in text.split(","):
-        m = re.fullmatch(r"(\d+)(?:\.(\d+))?", item.strip())
+        m = re.fullmatch(r"(\d+)(?:\.(\d+))?(?:@([1-9]\d*))?", item.strip())
         if not m:
             raise argparse.ArgumentTypeError(f"bad marker {item!r}: expected S or S.L with decimal integers")
-        key = (int(m[1]), None if m[2] is None else int(m[2]))
-        # A step event precedes the layer events of its step.
-        if keys and (key[0], -1 if key[1] is None else key[1]) <= (keys[-1][0], -1 if keys[-1][1] is None else keys[-1][1]):
+        key = (int(m[1]), None if m[2] is None else int(m[2]), int(m[3] or 1))
+        if keys and (key[0] < keys[-1][0] or (key[0] == keys[-1][0] and key[1] is None)):
             raise argparse.ArgumentTypeError(
                 f"marker {marker_name(key)} does not come after {marker_name(keys[-1])} in program order")
         keys.append(key)
@@ -235,6 +235,7 @@ class Machine:
         self.events = {}  # event kind -> executed count, malformed ones included
         self.markers = []  # coordinator markers in execution order: ("roi_begin",), ("step", n), ("layer", n)
         self.pending = []  # --checkpoint-at tuples not yet reached, in program order
+        self.matches = 0
         self.step = None  # the coordinator's current step
         self.hit = None  # the tuple whose event retired last and asks for a checkpoint
         self.clone_leak = clone_leak_pages(exe)
@@ -397,9 +398,12 @@ class Machine:
                 if kind == "step":
                     self.step = value
                 key = (self.step, None) if kind == "step" else (self.step, value)
-                if self.pending and self.pending[0] == key:
-                    self.hit = self.pending.pop(0)
-                    return True
+                if self.pending and self.pending[0][:2] == key:
+                    self.matches += 1
+                    if self.matches == self.pending[0][2]:
+                        self.matches = 0
+                        self.hit = self.pending.pop(0)
+                        return True
         return False
 
     def alloc_page(self):

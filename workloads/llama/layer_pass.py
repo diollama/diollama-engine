@@ -68,7 +68,7 @@ def equivalent(a, b):
                                           zip(a["instructions"], b["instructions"], strict=True))
 
 
-def produce(home, bench, config, directory):
+def produce(home, bench, config, directory, layout_only=False):
     m = Observer(home, {}, 0, bench, config)
     m.payload = []
     step = layer = warm = last_layer = start = baseline = None
@@ -109,14 +109,15 @@ def produce(home, bench, config, directory):
                     # A step boundary includes work before its first layer, and the last
                     # layer includes the step's tail. Do not borrow an interior window for it.
                     shape = (start is None, start is not None and "." not in start, new_step, final)
-                    donor = next((r for s, r in reps if s == shape and equivalent(row, r)), None)
-                    row["source"] = donor["key"] if donor else key
-                    if not donor:
-                        reps.append((shape, row))
-                    if warm is not None:
-                        release(forks.pop(warm), donor is None)
-                    payload = m.payload if final else m.payload[:-1]
-                    (directory / f"{key}.events").write_text(json.dumps(payload, separators=(",", ":")))
+                    if not layout_only:
+                        donor = next((r for s, r in reps if s == shape and equivalent(row, r)), None)
+                        row["source"] = donor["key"] if donor else key
+                        if not donor:
+                            reps.append((shape, row))
+                        if warm is not None:
+                            release(forks.pop(warm), donor is None)
+                        payload = m.payload if final else m.payload[:-1]
+                        (directory / f"{key}.events").write_text(json.dumps(payload, separators=(",", ":")))
                     # Publish only after both checkpoint and target payload are complete.
                     with (directory / "windows.jsonl").open("a") as stream:
                         print(json.dumps(row), file=stream)
@@ -135,7 +136,8 @@ def produce(home, bench, config, directory):
                     layer_pass += 1
                 layer = value
                 last_layer = f"{step}.{layer}" + (f"~{layer_pass}" if layer_pass else "")
-                forks[last_layer] = snapshot(m, home, directory / last_layer, ordinal)
+                if not layout_only:
+                    forks[last_layer] = snapshot(m, home, directory / last_layer, ordinal)
                 ordinal += 1
             if final:
                 # The final detailed shard runs through process exit. Let it alone
@@ -150,7 +152,7 @@ def produce(home, bench, config, directory):
 
 if __name__ == "__main__":
     try:
-        produce(sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]))
+        produce(sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]), "--layout-only" in sys.argv[5:])
     except Unsupported as exc:
         print(f"Cannot sample this run: {exc}", file=sys.stderr)
         sys.exit(4)
