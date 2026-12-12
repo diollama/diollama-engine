@@ -12,7 +12,7 @@ sys.path[:0] = [str(ROOT / "workloads/llama"), str(ROOT / "profiler")]
 
 import dio_events
 import layer_pass
-from layer_merge import reconstruct
+from layer_merge import Unreconciled, measured_bounds, reconstruct
 from layer_pass import equivalent
 from layer_series import refine
 
@@ -49,6 +49,18 @@ def test_matching_uses_each_hart_and_exact_command_count():
     assert not equivalent({"rocc": 3, "instructions": [1006, 4994, 0]}, donor)
     assert not equivalent({"rocc": 4, "instructions": donor["instructions"]}, donor)
     assert not equivalent({"rocc": 3, "instructions": [1000, 5000, 1]}, donor)
+
+
+def test_equal_closing_layer_must_reach_its_selected_occurrence(tmp_path):
+    window = {"cut": None, "end": "3.5@2"}
+    rows = [dio_events.Row(t, 0, k, f"dio.{k}", v, 0)
+            for t, k, v in [(1, "roi_begin", 0), (2, "step", 3), (3, "layer", 5), (7, "layer", 5)]]
+    path = tmp_path / dio_events.EVENTS
+    dio_events.write(path, rows[:-1])
+    with pytest.raises(Unreconciled, match="no detailed end"):
+        measured_bounds(tmp_path, window)
+    dio_events.write(path, rows)
+    assert measured_bounds(tmp_path, window) == (1, 7)
 
 
 def test_nonlinear_middle_requires_two_more_measurements_before_fill():
