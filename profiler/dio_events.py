@@ -222,7 +222,7 @@ def snapshot_damage(rows: Sequence[Row]) -> tuple[str, list[SnapshotDamage]]:
 def validate(rows):
     """Diagnostics (strings, each with its line) of a parsed file; an empty list means it is consistent."""
     found, stacks, in_roi = [], {}, False
-    step = layer = roi_begin = None
+    step = roi_begin = None
     previous_sample = 0
     for r in rows:
         if r.name in GROUP_METADATA:
@@ -252,13 +252,10 @@ def validate(rows):
         elif r.kind == "step":
             if step is not None and r.value <= step:
                 say(f"step {r.value} does not exceed {step}")
-            step, layer = r.value, None
+            step = r.value
         elif r.kind == "layer":
             if step is None:
                 say(f"layer {r.value} before any step")
-            if layer is not None and r.value <= layer:
-                say(f"layer {r.value} does not exceed {layer}")
-            layer = r.value
         elif r.kind == "roi_end":
             for hart, stack in sorted(stacks.items()):
                 found.extend(f"line {s.line}: span {s.name} on hart {hart} unclosed at roi_end" for s in stack)

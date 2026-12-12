@@ -34,7 +34,7 @@ def _marker(row, cut, roi):
     if cut is None:
         return row.kind == roi
     kind = "layer" if "." in cut else "step"
-    return row.kind == kind and row.value == int(cut.split(".")[-1])
+    return row.kind == kind and row.value == int(cut.partition("@")[0].split(".")[-1])
 
 
 def _slice(work, w, source=None):
@@ -44,7 +44,9 @@ def _slice(work, w, source=None):
     start = next((i for i, r in enumerate(rows) if _marker(r, w["cut"], "roi_begin")), None)
     if start is None:
         raise Unreconciled(f"{work}: no detailed start at {w['cut']}")
-    end = next((i for i in range(start + 1, len(rows)) if _marker(rows[i], w["end"], "roi_end")), None)
+    # A qualified exit can also match the first layer after a step/ROI opening.
+    indices = range(len(rows) - 1, start, -1) if w["end"] and "@" in w["end"] else range(start + 1, len(rows))
+    end = next((i for i in indices if _marker(rows[i], w["end"], "roi_end")), None)
     if end is None or rows[end].tick <= rows[start].tick:
         raise Unreconciled(f"{work}: no detailed end at {w['end']}")
     if w["end"] is None and any(r.kind == "roi_begin" for r in rows[end + 1:]):

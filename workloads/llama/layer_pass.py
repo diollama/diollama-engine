@@ -75,6 +75,7 @@ def produce(home, bench, config, directory):
     before, commands = [], 0
     forks, reps = {}, []
     ordinal = 0
+    layer_pass = 0
     try:
         while True:
             stop = m.run()
@@ -88,18 +89,20 @@ def produce(home, bench, config, directory):
             final = kind == "roi_end"
             new_step = kind == "step" and step is not None
             new_layer = kind == "layer" and layer is not None
-            if ((kind == "step" and step is not None and value <= step)
-                    or (kind == "layer" and layer is not None and value <= layer)):
+            if kind == "step" and step is not None and value <= step:
                 raise Unsupported("non-increasing coordinator markers")
             if first or new_step or new_layer or final:
                 if not first:
                     if step is None or layer is None:
                         raise Unsupported("no coordinator step/layer markers")
-                    key = f"{step}.{layer}"
+                    key = last_layer
                     end = None if final else str(value) if new_step else f"{step}.{value}"
                     row: dict[str, object] = dict(
                         key=key, step=step, layer=layer, cut=start, end=end, warm=warm,
                         instructions=[v - u for u, v in zip(before, m.retired, strict=True)], rocc=m.rocc - commands)
+                    # From the preceding warm layer both occurrences are still ahead.
+                    if new_layer and value == layer:
+                        row["end"] = f"{end}@2"
                     if start is None:
                         # The first window counts from roi_begin; the report takes the part before step 0 out.
                         row["step0_baseline"] = baseline
@@ -124,12 +127,14 @@ def produce(home, bench, config, directory):
                 if step is None:
                     baseline = dict(instructions=[v - u for u, v in zip(before, m.retired, strict=True)],
                                     rocc=m.rocc - commands)
-                step, layer = value, None
+                step, layer, layer_pass = value, None, 0
             if kind == "layer":
                 if step is None:
                     raise Unsupported("layer outside a step")
+                if layer is not None and value <= layer:
+                    layer_pass += 1
                 layer = value
-                last_layer = f"{step}.{layer}"
+                last_layer = f"{step}.{layer}" + (f"~{layer_pass}" if layer_pass else "")
                 forks[last_layer] = snapshot(m, home, directory / last_layer, ordinal)
                 ordinal += 1
             if final:

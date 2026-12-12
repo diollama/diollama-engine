@@ -62,6 +62,13 @@ def dio_marker(text: str) -> tuple[int, int]:
     return step, layer
 
 
+def dio_exit_marker(text):
+    marker, at, count = text.partition("@")
+    if at and not re.fullmatch(r"[1-9][0-9]*", count):
+        raise argparse.ArgumentTypeError("expected a positive marker occurrence after @")
+    return dio_marker(marker), int(count) if at else 1
+
+
 def dio_units(text: str) -> tuple[int, list[int]]:
     """Parse DEPTH:N[,N-M...] into a span depth and the unit ordinals it selects."""
     match = re.fullmatch(r"([1-9][0-9]*):([0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*)", text)
@@ -125,7 +132,7 @@ parser.add_argument("--dio-switch-at", type=dio_marker, metavar="S[.L]",
 parser.add_argument("--dio-units", type=dio_units, metavar="DEPTH:N[,N-M...]",
                     help="in the --dio-switch-at layer, run only these coordinator spans at DEPTH "
                          "(ordinals from 0) on the switch CPU, the rest on --cpu")
-parser.add_argument("--dio-exit-at", type=dio_marker, metavar="S[.L]",
+parser.add_argument("--dio-exit-at", type=dio_exit_marker, metavar="S[.L][@N]",
                     help="exit at this coordinator marker (instrumentation on)")
 # QA-only options (default off): settled readings and cut evidence for the counter protocol.
 parser.add_argument("--dio-dump-at-roi-end", action="store_true",
@@ -200,6 +207,7 @@ add_gemmini_options(parser)
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
+args.dio_exit_at, exit_remaining = args.dio_exit_at or (None, 0)
 if args.num_cores < 1:
     parser.error("--num-cores must be at least 1")
 if args.dio_sample_ns < 0:
@@ -449,6 +457,16 @@ checkpoints = 0
 while True:
     event = m5.simulate()
     cause = event.getCause()
+    if cause == "dio_exit":
+        exit_remaining -= 1
+        if exit_remaining:
+            # The recorder prioritizes exit over switch when both name this marker.
+            if args.dio_exit_at == args.dio_switch_at and not switched:
+                cause = "dio_switch"
+            else:
+                continue
+    elif cause == "dio_switch" and switched:
+        continue  # Same-valued layer in a later pass, not a second handoff.
     if cause == "dio_exit":
         system.dio_events.stopActivity()
         # Close the cut marker after any same-tick work its in-event snapshot missed.

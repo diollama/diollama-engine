@@ -81,7 +81,9 @@ class ValidateTest(unittest.TestCase):
                        (3, 0, "step", "dio.step", 1), (4, 0, "step", "dio.step", 1),
                        (5, 0, "layer", "dio.layer", 2), (6, 0, "layer", "dio.layer", 2))
         found = dio_events.validate(rows)
-        self.assertEqual([f.split(":")[0] for f in found], ["line 3", "line 5", "line 7"])
+        self.assertEqual([f.split(":")[0] for f in found], ["line 3", "line 5"])
+        self.assertEqual([(w.layer, w.begin, w.end) for w in dio_events.intervals(rows)[2]][-2:],
+                         [(2, 5, 6), (2, 6, 6)])
 
     def test_outside_roi(self):
         rows = rows_of((1, 0, "version", "dio.version", 1), (2, 0, "mark", "early", 0),

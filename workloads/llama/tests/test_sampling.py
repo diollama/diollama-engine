@@ -11,9 +11,36 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "workloads/llama"), str(ROOT / "profiler")]
 
 import dio_events
+import layer_pass
 from layer_merge import reconstruct
 from layer_pass import equivalent
 from layer_series import refine
+
+
+def test_equal_and_reset_layers_have_distinct_payloads_and_warm_snapshots(tmp_path, monkeypatch):
+    events = iter([("roi_begin", 0), ("step", 0), *(("layer", i) for i in [0, 1, 0, 0, 1]), ("roi_end", 0)])
+
+    class Machine:
+        payload: list
+        retired, rocc = [0], 0
+        gemmini = None
+        lib = type("Lib", (), {"ffg_faults": staticmethod(lambda _: 0)})
+
+        def run(self):
+            kind, value = next(events)
+            self.payload.append((0, kind, "dio." + kind, value))
+            self.retired[0] += 100
+            return {"why": "checkpoint"}
+
+    monkeypatch.setattr(layer_pass, "Observer", lambda *args: Machine())
+    monkeypatch.setattr(layer_pass, "snapshot", lambda m, h, path, n: path)
+    monkeypatch.setattr(layer_pass, "release", lambda child, export: None)
+    layer_pass.produce(None, None, None, tmp_path)
+    windows = [json.loads(line) for line in (tmp_path / "windows.jsonl").read_text().splitlines()]
+    assert [w["key"] for w in windows] == ["0.0", "0.1", "0.0~1", "0.0~2", "0.1~2"]
+    assert [w["warm"] for w in windows] == [None, "0.0", "0.1", "0.0~1", "0.0~2"]
+    assert windows[2]["end"] == "0.0@2" and windows[2]["source"] == "0.1"
+    assert json.loads((tmp_path / "0.0~2.events").read_text()) == [[0, "layer", "dio.layer", 0]]
 
 
 def test_matching_uses_each_hart_and_exact_command_count():
@@ -42,14 +69,15 @@ def test_reused_window_keeps_target_metrics_and_honors_counter_setting(
     seg = tmp_path / "seg"
     (seg / "layers").mkdir(parents=True)
     windows = []
+    keys = ["0.0", "0.1", "0.0~1", "0.1~1"]
     for layer, donor in enumerate((0, 1, 1, 3)):
-        key = f"0.{layer}"
+        key = keys[layer]
         final = layer == 3
-        start = f"0.{layer}" if layer else None
-        end = None if final else f"0.{layer + 1}"
-        windows.append(dict(key=key, source=f"0.{donor}", cut=start, end=end, step=0, layer=layer,
+        start = f"0.{layer % 2}" if layer else None
+        end = None if final else f"0.{(layer + 1) % 2}"
+        windows.append(dict(key=key, source=keys[donor], cut=start, end=end, step=0, layer=layer % 2,
                             rocc=1, instructions=[1000 + layer]))
-        payload = [(0, "layer", "dio.layer", layer), (0, "metric", "user.observation", 101 + layer)]
+        payload = [(0, "layer", "dio.layer", layer % 2), (0, "metric", "user.observation", 101 + layer)]
         if layer != donor:
             (seg / "layers" / f"{key}.events").write_text(json.dumps(payload))
             continue
@@ -59,13 +87,13 @@ def test_reused_window_keeps_target_metrics_and_honors_counter_setting(
             (work / "config.ini").write_text(f"[system.dio]\nrecord_counters={str(record_counters).lower()}\n")
         events = [(0, "roi_begin", "dio.roi", 0), (0, "step", "dio.step", 0)] if not layer else []
         events += [(0, *payload[0][1:]), (35, *payload[1][1:])]
-        events += [(75, "roi_end", "dio.roi", 0) if final else (75, "layer", "dio.layer", layer + 1)]
+        events += [(75, "roi_end", "dio.roi", 0) if final else (75, "layer", "dio.layer", (layer + 1) % 2)]
         dio_events.write(work / dio_events.EVENTS, [dio_events.Row(t, 0, k, n, v, 0) for t, k, n, v in events])
     for name in ("simout.txt", "simerr.txt", "config.json", "config.ini"):
-        (seg / "0.3" / name).touch()
-    (seg / "0.3/stats.txt").write_text("---------- Begin Simulation Statistics ----------\nsystem.clk_domain.clock 10\n")
+        (seg / keys[-1] / name).touch()
+    (seg / keys[-1] / "stats.txt").write_text("---------- Begin Simulation Statistics ----------\nsystem.clk_domain.clock 10\n")
     windows[0]["step0_baseline"] = {"instructions": [5], "rocc": 0}
-    reconstruct(tmp_path, windows, {"0.0": 75, "0.1": 75, "0.3": 75})
+    reconstruct(tmp_path, windows, dict.fromkeys((keys[0], keys[1], keys[3]), 75))
     rows = dio_events.parse(tmp_path / dio_events.EVENTS)
     assert [(r.tick, r.value) for r in rows if r.kind == "metric"] == [
         (35, 101), (110, 102), (185, 103), (260, 104)]
@@ -74,7 +102,8 @@ def test_reused_window_keeps_target_metrics_and_honors_counter_setting(
     with (tmp_path / "diollama-intervals.tsv").open() as stream:
         intervals = list(csv.DictReader(stream, delimiter="\t"))
     assert tuple(intervals[2][k] for k in ("begin", "end", "step", "layer", "kind", "source")) == (
-        "150", "225", "0", "2", "reused", "0.1")
+        "150", "225", "0", "0", "reused", "0.1")
+    assert [(r.tick, r.value) for r in rows if r.kind == "layer"] == [(0, 0), (75, 1), (150, 0), (225, 1)]
     if record_counters is False:
         assert counters == []
         assert all(not (w["step0_baseline"] or w["reason"] or w["mismatch_ticks"]) for w in intervals)
