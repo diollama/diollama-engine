@@ -157,6 +157,10 @@ parser.add_argument("--iocache-latency", type=int, default=50,
 parser.add_argument("--caches", action="store_true",
                     help="private L1I/L1D + shared L2; DMA via an IOCache on the "
                      "shared L2 bus")
+parser.add_argument("--mem-size", choices=["2GiB", "4GiB", "8GiB"], default="2GiB",
+                    help="physical memory; the program's image, a model's weights "
+                         "and its buffers must fit (one DDR3_1600_8x8 channel "
+                         "holds 8GiB)")
 parser.add_argument("--trace", default="",
                     help="write a Chrome/Perfetto trace JSON to this file "
                          "in the output directory")
@@ -231,7 +235,7 @@ system.clk_domain = SrcClockDomain(clock=args.clock,
                                    voltage_domain=VoltageDomain())
 system.mem_mode = "atomic" if args.cpu == "atomic" else "timing"
 system.mem_ranges = [AddrRange(0x80000000 if args.bare_metal else 0,
-                               size="2GiB")]
+                               size=args.mem_size)]
 
 cpu_class = {"atomic": RiscvAtomicSimpleCPU, "minor": RiscvMinorCPU,
              "timing": RiscvTimingSimpleCPU, "o3": RiscvO3CPU}
