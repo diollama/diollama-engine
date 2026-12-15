@@ -260,7 +260,7 @@ def test_sampled_donors_get_closing_rows_and_sidecar(tmp_path, monkeypatch):
                         lambda out, shards, missing=(): seen.update(shards=shards, missing=missing))
     (tmp_path / "seg").mkdir()
     a = SimpleNamespace(outdir=str(tmp_path), gem5="gem5", runner="runner.py")
-    progress = SimpleNamespace(set=lambda **_: None)
+    progress = SimpleNamespace(set=lambda **_: None, started=lambda *_: None, ended=lambda _: None, windows={})
     assert layer_run.sampled_run(a, [], ["bench", "-m", "m.gguf"], tmp_path, tmp_path / "config.json", 2,
                                  progress, 0.0) == 0
     closing = [r for r in handed["events"] if r.name.startswith("dio.counter.close_")]
@@ -271,3 +271,21 @@ def test_sampled_donors_get_closing_rows_and_sidecar(tmp_path, monkeypatch):
             for r in rows] == [("0.0", "0", "75", "roi", "marker", "2009"), ("0.1", "100", "300", "cut", "exit", "70")]
     # Neither donor wrote a summary: both reconstructed windows are passed as missing.
     assert seen["missing"] == [(0.0, 0.000075), (0.000075, 0.00015)]
+
+
+def test_progress_records_each_segment_and_writes_only_on_change(tmp_path, monkeypatch):
+    clock = iter([100.0, 101.0, 105.0, 130.0])
+    monkeypatch.setattr(segments.time, "time", lambda: next(clock))
+    progress = segments.Progress(tmp_path, 2)
+    progress.started("0.0", 0)
+    progress.set(phase="segments", done=0, running=1, jobs=4)
+    path = tmp_path / "progress.json"
+    path.write_text("unchanged")
+    progress.set(phase="segments", done=0, running=1, jobs=4)
+    assert path.read_text() == "unchanged"
+    progress.ended("0.0")
+    progress.set(done=1, running=0)
+    state = json.loads(path.read_text())
+    assert state["since"] == {"load": 100.0, "segments": 105.0}
+    assert state["windows"] == [{"key": "0.0", "step": 0, "start": 101.0, "end": 130.0}]
+    assert (state["done"], state["running"], state["jobs"]) == (1, 0, 4)

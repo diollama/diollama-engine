@@ -35,6 +35,7 @@ def sampled_run(a, runner, argv, home, config, jobs, progress, began):
         restore = snapshots / w["warm"] if w["warm"] is not None else home
         running[key] = w, gem5([a.gem5, "-re", f"--outdir={work}", a.runner, *runner,
                                  "--restore", str(restore), *args, *argv], seg / f"{key}.log", nice=SEGMENT_NICE)
+        progress.started(key, w["step"])
 
     def dispatch(batch):
         for key, (w, job) in list(running.items()):
@@ -58,12 +59,15 @@ def sampled_run(a, runner, argv, home, config, jobs, progress, began):
             if w["warm"] is not None:
                 shutil.rmtree(snapshots / w["warm"])
             del running[key]
+            progress.ended(key)
         for w in batch:
             if len(running) == jobs:
                 break
             if w["key"] not in ticks and w["key"] not in running:
                 launch(w)
-        progress.set(phase="segments", segments=len(batch), done=len(ticks), running=len(running))
+        waiting = [w["step"] for w in batch if w["key"] not in ticks and w["key"] not in running]
+        progress.set(phase="segments", segments=len(batch), done=len(ticks), running=len(running), waiting=waiting,
+                     jobs=jobs)
 
     fallback = None
     try:
@@ -89,6 +93,8 @@ def sampled_run(a, runner, argv, home, config, jobs, progress, began):
                         if w["step"] != rows[0]["step"]:
                             seen.add(w["layer"])
                     dispatch(ready)
+                # How far the layer pass has read the program; the window list is complete once it ends.
+                progress.set(pass_step=rows[-1]["step"] if rows else None, pass_ended=ended)
                 if ended:
                     if producer.returncode == 4:
                         raise Unreconciled((seg / "pass.log").read_text().splitlines()[-1])
@@ -126,7 +132,8 @@ def sampled_run(a, runner, argv, home, config, jobs, progress, began):
             if child.is_dir():
                 shutil.rmtree(child)
     if fallback:
-        # No projection survives an unreconciled cut: the caller measures every layer.
+        # No projection survives an unreconciled cut: the caller measures every layer, in its own segments.
+        progress.windows.clear()
         (out / "sampling-status.json").write_text(json.dumps({"mode": "layer", "fallback": fallback, "estimated": False}))
         return None
     progress.set(phase="done", segments=len(ticks), done=len(ticks), running=0, wall_s=round(time.monotonic() - began))

@@ -236,12 +236,28 @@ def instrumented(bench):
 
 
 class Progress:
+    """progress.json: the phase and when it began (since, epoch seconds), the segment counts, the steps of the
+    segments still waiting, and per started segment (windows) its key, step and the wall times it started and
+    ended. Written only on a change."""
+
     def __init__(self, outdir, segments):
         self.path, self.state = outdir / "progress.json", {"phase": "load", "segments": segments, "done": 0,
-                                                            "running": 0}
+                                                            "running": 0, "since": {"load": round(time.time(), 1)}}
+        self.windows = {}
+
+    def started(self, key, step):
+        self.windows[key] = {"key": key, "step": step, "start": round(time.time(), 1), "end": None}
+
+    def ended(self, key):
+        self.windows[key]["end"] = round(time.time(), 1)
 
     def set(self, **change):
-        self.state.update(change)
+        if "phase" in change and change["phase"] != self.state["phase"]:
+            change["since"] = {**self.state["since"], change["phase"]: round(time.time(), 1)}
+        state = {**self.state, **change, "windows": list(self.windows.values())}
+        if state == self.state and self.path.exists():
+            return
+        self.state = json.loads(json.dumps(state))
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state))
         tmp.replace(self.path)
@@ -430,6 +446,7 @@ def run(a, runner, bench_argv):
                 if p.poll() is not None:
                     codes[k] = p.returncode
                     del running[k]
+                    progress.ended(f"s{k}")
                     work = outdir / "seg" / f"s{k}"
                     if p.returncode == 0 and (work / trace_name).is_file():
                         future = reducer.submit(reduce_segment, work / trace_name, starts[k], ends[k], seg_records)
@@ -441,7 +458,9 @@ def run(a, runner, bench_argv):
                     break
                 if k < ready and k not in running and k not in codes:
                     running[k] = segment(k)
-            progress.set(phase="segments", done=len(codes), running=len(running), ready=ready)
+                    progress.started(f"s{k}", starts[k] if dio else starts[k] // 256)
+            waiting = [starts[k] if dio else starts[k] // 256 for k in range(len(starts)) if k not in running and k not in codes]
+            progress.set(phase="segments", done=len(codes), running=len(running), ready=ready, jobs=jobs, waiting=waiting)
             if len(codes) < len(starts) or atomic is not None:
                 time.sleep(1)
         for future in pending:
