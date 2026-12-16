@@ -18,9 +18,9 @@ void * tail_mapping(size_t bytes) {
 int check(const char * name, int I, int J, int K, bool tail_weights) {
     std::vector<float> input(size_t(I)*K);
     for (size_t n = 0; n < input.size(); ++n) input[n] = 1 + n % 7;
-    auto * weights = static_cast<float *>(tail_weights ? tail_mapping(size_t(J)*K*sizeof(float)) : nullptr);
     std::vector<float> own(tail_weights ? 0 : size_t(J)*K);
-    if (!weights) weights = own.data();
+    auto * weights = tail_weights ? static_cast<float *>(tail_mapping(size_t(J)*K*sizeof(float))) : own.data();
+    if (!weights) return 5;
     for (size_t n = 0; n < size_t(J)*K; ++n) weights[n] = 1 + n % 11;
 
     auto * ctx = ggml_init({3 * ggml_tensor_overhead(), nullptr, true});
@@ -58,8 +58,8 @@ int check(const char * name, int I, int J, int K, bool tail_weights) {
 int main() {
     if (gemmini_hw_config_check(gemmini_hw_config_build()) != GEMMINI_OK) return 4;
     if (int rc = check("mm", 16, 128, 16, false)) return rc;
-    // B row counts not divisible by DIM, for the transposed and the packed (kq-) layout.
+    // B row counts not divisible by DIM. The packed (kq-) B is staged by the backend; at this size malloc maps it alone.
+    if (int rc = check("kq-rows", 1, 4096, 17, false)) return 10 + rc;
     if (int rc = check("mm-rows", 1, 17, 1024, true)) return rc;
-    if (int rc = check("kq-rows", 1, 1024, 17, false)) return 10 + rc;
     return 0;
 }
