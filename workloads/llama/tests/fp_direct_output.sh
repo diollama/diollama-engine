@@ -15,9 +15,10 @@ cmake -S "$src" -B "$work/build" -G Ninja \
     -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
     -DGGML_RVV=OFF -DGGML_RV_ZFH=OFF -DGGML_RV_ZICBOP=OFF -DGGML_RV_ZIHINTPAUSE=OFF \
     -DGGML_GEMMINI=ON -DNPU_PRECISION=FP32 -DGGML_GEMMINI_ENABLE_OPENMP=OFF \
-    -DGGML_GEMMINI_DEDICATED_ISSUER=OFF
+    -DGGML_GEMMINI_DEDICATED_ISSUER=OFF -DGGML_GEMMINI_OFFLOAD_ATTENTION=ON
 cmake --build "$work/build" --target ggml-gemmini -j6
 riscv64-linux-gnu-g++ -O2 -std=c++17 -static -I"$src/ggml/include" -I"$src/ggml/src/ggml-gemmini" \
+    -I"$src/ggml/src/ggml-gemmini/api/include" \
     "$here/fp_direct_output.cpp" "$work/build/ggml/src/ggml-gemmini/libggml-gemmini.a" \
     "$work/build/ggml/src/libggml-base.a" -o "$work/guest"
 
