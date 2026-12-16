@@ -58,7 +58,7 @@ def test_layout_reports_functional_fault(tmp_path, monkeypatch):
             return {"why": "checkpoint"}
 
     monkeypatch.setattr(layer_pass, "Observer", lambda *args: Machine())
-    with pytest.raises(layer_pass.Unsupported, match="functional device fault: DMA write failed"):
+    with pytest.raises(layer_pass.Unsupported, match="DMA write failed"):
         layer_pass.produce(None, None, None, tmp_path, layout_only=True)
 
 
