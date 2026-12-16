@@ -2914,6 +2914,39 @@ static void mesh_compute_retirement()
     }
 }
 
+static void functional_fp32_loop_ws_output_backing()
+{
+    // First FP32 LOOP_WS tile: 4 rows, 128 columns, K=896, full C,
+    // transposed B. Relocate DRAM bases but retain the output page offset.
+    auto t = timing(32);
+    t.functional = true;
+    for (bool backed : {false, true}) {
+        constexpr uint64_t output = 0x80780;
+        Rig rig(fp_config(Precision::Fp32, 16), t, backed ? 0x84000 : 0x81000, 1000);
+        rig.next_id = 0;
+        rig.cmd(7, 0, 0);
+        rig.config_ex(1, 1, false, true);
+        rig.config_st(896 * 4);
+        rig.config_ld(0, 896 * 4, 16);
+        rig.config_ld(1, 896 * 4, 16);
+        rig.config_ld(2, 0, 16);
+        rig.cmd(9, 12, 0x3800080001ull);
+        rig.cmd(10, 0x1000, 0x8000);
+        rig.cmd(11, 0, output);
+        rig.cmd(12, 896, 896);
+        rig.cmd(13, 0, 896);
+        rig.cmd(8, 0x40002, 2);
+        rig.host.run();
+        CHECK(rig.device.quiescent());
+        // Only row zero fits on the first page. Each other row needs eight writes.
+        CHECK(rig.host.faults.size() == (backed ? 0 : 24));
+        for (const auto &fault : rig.host.faults) {
+            CHECK(fault.command_id == 11);
+            CHECK(fault.reason == "DMA write failed");
+        }
+    }
+}
+
 static void fp_ws(Precision fmt, unsigned dim)
 {
     const auto c = fp_config(fmt, dim);
@@ -3044,6 +3077,7 @@ int main(int argc, char **argv)
     if (argc > 1)
         trace_path = argv[1];
     run_case("mesh_compute_retirement", mesh_compute_retirement);
+    run_case("functional_fp32_loop_ws_output_backing", functional_fp32_loop_ws_output_backing);
     run_case("bf16_ws_16x16", [] { fp_ws(Precision::Bf16, 16); });
     run_case("bf16_ws_4x4", [] { fp_ws(Precision::Bf16, 4); });
     run_case("fp16_ws_16x16", [] { fp_ws(Precision::Fp16, 16); });

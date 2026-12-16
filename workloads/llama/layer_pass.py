@@ -143,7 +143,8 @@ def produce(home, bench, config, directory, layout_only=False):
                 # The final detailed shard runs through process exit. Let it alone
                 # perform post-ROI effects (e.g. writing the guest's report).
                 if m.lib.ffg_faults(m.gemmini):
-                    raise Unsupported("functional device fault")
+                    reason = m.lib.ffg_last_fault(m.gemmini).decode()
+                    raise Unsupported(f"functional device fault: {reason}")
                 break
     finally:
         for child in forks.values():

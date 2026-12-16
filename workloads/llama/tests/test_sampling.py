@@ -43,6 +43,25 @@ def test_equal_and_reset_layers_have_distinct_payloads_and_warm_snapshots(tmp_pa
     assert json.loads((tmp_path / "0.0~2.events").read_text()) == [[0, "layer", "dio.layer", 0]]
 
 
+def test_layout_reports_functional_fault(tmp_path, monkeypatch):
+    events = iter(("roi_begin", "step", "layer", "roi_end"))
+
+    class Machine:
+        payload: list
+        retired, rocc = [0], 0
+        gemmini = None
+        lib = type("Lib", (), {"ffg_faults": staticmethod(lambda _: 24),
+                               "ffg_last_fault": staticmethod(lambda _: b"DMA write failed")})
+
+        def run(self):
+            self.payload.append((0, next(events), "", 0))
+            return {"why": "checkpoint"}
+
+    monkeypatch.setattr(layer_pass, "Observer", lambda *args: Machine())
+    with pytest.raises(layer_pass.Unsupported, match="functional device fault: DMA write failed"):
+        layer_pass.produce(None, None, None, tmp_path, layout_only=True)
+
+
 def test_matching_uses_each_hart_and_exact_command_count():
     donor = {"rocc": 3, "instructions": [1000, 5000, 0]}
     assert equivalent({"rocc": 3, "instructions": [1005, 4975, 0]}, donor)
