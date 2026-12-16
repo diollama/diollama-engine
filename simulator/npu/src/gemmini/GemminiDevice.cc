@@ -150,6 +150,13 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         timing.xacts_per_stream == 0 || timing.ex_in_flight == 0)
         throw std::invalid_argument("GemminiTiming queue sizes must be positive");
 
+    const bool fp = config_.is_float();
+    if (timing_.mesh_hop_cycles == 0)
+        timing_.mesh_hop_cycles = fp ? 3 : 1;
+    if (timing_.mesh_output_delay == UINT32_MAX)
+        timing_.mesh_output_delay = fp ? 0 : 1;
+    mesh_extra_cycles_ = timing_.mesh_extra_cycles(config_.dim, fp);
+
     const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;
     const std::pair<Queue, uint32_t> slots[] = {
         {Queue::Load,    timing.load_commands_in_flight ? timing.load_commands_in_flight : dma_commands},
@@ -1520,9 +1527,8 @@ void GemminiDevice::start_unit(Unit &unit)
 void GemminiDevice::mesh_edge()
 {
     auto &x = cur();
-    const int64_t hop_latency = timing_.mesh_extra_cycles(config_.dim, config_.is_float());
     if (!x.mesh_rows) { // PRELOAD consumed on preceding mul_pre
-        schedule_finish(uint64_t(int64_t(timing_.ex_latency_cycles) + hop_latency));
+        schedule_finish(uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_));
         return;
     }
     while (!sp_writes_.empty() && sp_writes_.front().edge < now())
@@ -1556,7 +1562,7 @@ void GemminiDevice::mesh_edge()
     }
     port_free_[int(Queue::Execute)] = edge_after_cycles(1);
     if (done)
-        schedule_finish(uint64_t(int64_t(1 + timing_.ex_latency_cycles) + hop_latency));
+        schedule_finish(uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_ + 1));
     else {
         active_->phase = Phase::Mesh;
         active_->event = edge_after_cycles(1);

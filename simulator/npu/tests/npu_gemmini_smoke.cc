@@ -2881,6 +2881,39 @@ static NpuConfig fp_config(Precision fmt, unsigned dim)
     return c;
 }
 
+static void mesh_compute_retirement()
+{
+    for (const uint16_t dim : {16, 4}) {
+        auto int8 = gemmini_d16();
+        int8.dim = dim;
+        int8.dataflow = Dataflow::WeightStationary;
+        const auto fp16 = fp_config(Precision::Fp16, dim);
+        auto retire = [dim](const NpuConfig &config, uint32_t hop, uint32_t delay) {
+            auto t = timing(16);
+            t.ex_latency_cycles = 37;
+            t.mesh_hop_cycles = hop;
+            t.mesh_output_delay = delay;
+            Rig r(config, t, 4096, 100);
+            Recorder rec;
+            r.device.set_trace(&rec);
+            r.config_ex();
+            r.preload(spad(dim), dim, dim, acc(0), dim, dim);
+            const auto id = r.next_id;
+            r.compute(true, spad(0), dim, dim);
+            r.run_clean();
+            return event_tick(rec, id, Stage::Retired);
+        };
+
+        // Rig submits every command at tick zero on a 1000-tick clock.
+        const Tick baseline = retire(int8, 1, 1);
+        const Tick fp = retire(fp16, 3, 0);
+        CHECK(baseline == (dim == 16 ? 76 : 52) * 1000);
+        CHECK(fp == baseline + (dim == 16 ? 61 : 13) * 1000);
+        CHECK(retire(fp16, 0, UINT32_MAX) == fp);
+        CHECK(retire(int8, 0, UINT32_MAX) == baseline);
+    }
+}
+
 static void fp_ws(Precision fmt, unsigned dim)
 {
     const auto c = fp_config(fmt, dim);
@@ -3010,6 +3043,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1)
         trace_path = argv[1];
+    run_case("mesh_compute_retirement", mesh_compute_retirement);
     run_case("bf16_ws_16x16", [] { fp_ws(Precision::Bf16, 16); });
     run_case("bf16_ws_4x4", [] { fp_ws(Precision::Bf16, 4); });
     run_case("fp16_ws_16x16", [] { fp_ws(Precision::Fp16, 16); });
