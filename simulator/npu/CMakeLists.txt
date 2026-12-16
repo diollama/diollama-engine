@@ -74,4 +74,12 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
     else()
         message(STATUS "Gemmini golden streams not found; golden decoder test skipped")
     endif()
+
+    # Like the golden streams, the guest needs a separate llama.cpp checkout.
+    set(DIOLLAMA_FP_GUEST_SRC "" CACHE PATH "llama.cpp source for the FP guest test inside diollama-engine")
+    if(DIOLLAMA_FP_GUEST_SRC)
+        add_test(NAME gemmini_fp_direct_output
+                 COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../../workloads/llama/tests/fp_direct_output.sh"
+                         "${DIOLLAMA_FP_GUEST_SRC}")
+    endif()
 endif()
