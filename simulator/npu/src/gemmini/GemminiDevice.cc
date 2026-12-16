@@ -2106,7 +2106,7 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
 
     cur().dst          = dst;
     cur().elem_bits    = elem_bits;
-    cur().wide_mvin    = to_acc && !ld.shrink;
+    cur().wide_mvin    = to_acc && (config_.is_float() ? !ld.shrink : elem_bits == config_.accumulator_bits);
     cur().block_stride = ld.block_stride;
     cur().pixel_repeats = pixel_repeats;
     if (scaled)

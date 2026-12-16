@@ -2907,6 +2907,26 @@ static void fp_mvin_broadcast_retirement()
     }
 }
 
+static void int8_equal_width_mvin_retirement()
+{
+    auto config = gemmini_d16();
+    config.array_output_bits = config.accumulator_bits = 8;
+    auto retire = [&](bool shrink, uint16_t rows) {
+        Rig r(16, config);
+        Recorder rec;
+        r.device.set_trace(&rec);
+        r.config_ld(0, 16, 16, shrink);
+        const auto id = r.next_id;
+        r.mvin(0x1000, acc(0), 16, rows);
+        r.run_clean();
+        return event_tick(rec, id, Stage::Retired);
+    };
+    for (const bool shrink : {false, true}) {
+        CHECK(retire(shrink, 1) == 12000);
+        CHECK(retire(shrink, 16) == 27000);
+    }
+}
+
 static void mesh_compute_retirement()
 {
     for (const uint16_t dim : {16, 4}) {
@@ -3104,6 +3124,7 @@ int main(int argc, char **argv)
         trace_path = argv[1];
     run_case("mesh_compute_retirement", mesh_compute_retirement);
     run_case("fp_mvin_broadcast_retirement", fp_mvin_broadcast_retirement);
+    run_case("int8_equal_width_mvin_retirement", int8_equal_width_mvin_retirement);
     run_case("functional_fp32_loop_ws_output_backing", functional_fp32_loop_ws_output_backing);
     run_case("bf16_ws_16x16", [] { fp_ws(Precision::Bf16, 16); });
     run_case("bf16_ws_4x4", [] { fp_ws(Precision::Bf16, 4); });
