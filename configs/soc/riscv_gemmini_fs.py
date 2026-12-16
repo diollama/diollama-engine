@@ -67,6 +67,7 @@ mode.add_argument("--checkpoint-out", type=Path)
 mode.add_argument("--restore", type=Path)
 parser.add_argument("binaries", nargs="+", type=Path)
 args = parser.parse_args()
+gemmini_params = gemmini_overrides(args)
 
 
 def guest_script(binaries):
@@ -140,7 +141,7 @@ board.gemmini = GemminiRocc(
     togsim_trace_file=args.togsim_trace,
     serial=args.serial,
     host_context=0,
-    **gemmini_overrides(args),
+    **gemmini_params,
 )
 board.gemmini.dma = board.get_io_bus().cpu_side_ports
 

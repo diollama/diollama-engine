@@ -33,6 +33,17 @@ configFrom(const NpuBridgeParams &p)
     c.acc_rows          = p.acc_rows;
     c.dma_max_bytes     = p.dma_max_bytes;
     c.dma_bus_bits      = p.dma_bus_bits;
+    if (p.precision == "int8")
+        c.precision = npu::Precision::Int8;
+    else if (p.precision == "fp32")
+        c.precision = npu::Precision::Fp32;
+    else if (p.precision == "fp16")
+        c.precision = npu::Precision::Fp16;
+    else if (p.precision == "bf16")
+        c.precision = npu::Precision::Bf16;
+    else
+        fatal("%s: invalid Gemmini configuration: precision must be int8, "
+              "fp32, fp16 or bf16, not '%s'", p.name, p.precision);
     if (p.dataflow == "both")
         c.dataflow = npu::Dataflow::Both;
     else if (p.dataflow == "ws")
@@ -69,6 +80,13 @@ timingFrom(const NpuBridgeParams &p, Tick period)
     t.ex_in_flight             = p.ex_in_flight;
     t.ex_min_rows              = p.ex_min_rows;
     t.ex_latency_cycles        = p.ex_latency_cycles;
+    if (p.mesh_output_delay < -1)
+        fatal("%s: mesh_output_delay must be -1 or nonnegative", p.name);
+    const bool fp = p.precision != "int8";
+    t.mesh_hop_cycles = p.mesh_hop_cycles ? p.mesh_hop_cycles : (fp ? 3 : 1);
+    t.mesh_output_delay = static_cast<uint32_t>(p.mesh_output_delay);
+    if (t.mesh_output_delay == UINT32_MAX)
+        t.mesh_output_delay = fp ? 0 : 1;
     return t;
 }
 

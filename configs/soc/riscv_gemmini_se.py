@@ -95,7 +95,8 @@ def dio_preflight(binary: str, instrumentation: bool,
         if preflight.read_npu_profile(binary) is not None:
             config = preflight.npu_config
             fields = {"isa_revision": config.ISA_GEMMINI_AISA_V1,
-                      "wired_hart": int(gemmini.host_context)}
+                      "wired_hart": int(gemmini.host_context),
+                      "precision": str(gemmini.precision)}
             fields.update({key: getattr(gemmini, key)
                            for key in config.CONFIG_FIELDS
                            if key not in fields})
@@ -211,6 +212,7 @@ add_gemmini_options(parser)
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
+gemmini_params = gemmini_overrides(args)
 args.dio_exit_at, exit_remaining = args.dio_exit_at or (None, 0)
 if args.num_cores < 1:
     parser.error("--num-cores must be at least 1")
@@ -294,7 +296,7 @@ system.gemmini = GemminiRocc(
                               serial=args.serial,
                               host_context=0,
                               qa_stop_after_post=args.dio_qa_stop_after_post,
-                              **gemmini_overrides(args))
+                              **gemmini_params)
 
 sdk_version = dio_preflight(args.binary, instrumentation, system.gemmini)
 if instrumentation:

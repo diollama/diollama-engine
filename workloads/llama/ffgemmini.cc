@@ -190,7 +190,8 @@ extern "C" {
 // acc_rows, dma_max_bytes, dma_bus_bits, dataflow (0 both, 1 ws, 2 os), period, rs_entries_load,
 // rs_entries_execute, rs_entries_store, serial, dma_requests_in_flight, xacts_per_stream,
 // sp_read_delay, acc_scale_latency, config_cycles, load_commands_in_flight,
-// store_commands_in_flight, ex_in_flight, ex_min_rows, ex_latency_cycles
+// store_commands_in_flight, ex_in_flight, ex_min_rows, ex_latency_cycles,
+// precision (0 int8, 1 fp32, 2 fp16, 3 bf16), mesh_hop_cycles (0 auto), mesh_output_delay (-1 auto)
 void *ffg_create(const int64_t *p, uint8_t *phys, uint64_t phys_size, ffg_translate tr, char *err, int err_len)
 {
     npu::NpuConfig c;
@@ -223,6 +224,9 @@ void *ffg_create(const int64_t *p, uint8_t *phys, uint64_t phys_size, ffg_transl
     t.ex_in_flight = p[23];
     t.ex_min_rows = p[24];
     t.ex_latency_cycles = p[25];
+    c.precision = static_cast<npu::Precision>(p[26]);
+    t.mesh_hop_cycles = p[27] ? p[27] : (c.is_float() ? 3 : 1);
+    t.mesh_output_delay = p[28] == -1 ? (c.is_float() ? 0 : 1) : p[28];
     const char *timed = std::getenv("DIOLLAMA_FFG_TIMED");
     t.functional = !timed || std::strcmp(timed, "1") != 0;
     try {

@@ -24,9 +24,10 @@ class NpuBridge(ClockedObject):
 
     # Gemmini baselineInferenceConfig (RTL 185293e, gemmini_params.h).
     dim = Param.Unsigned(16, "Systolic array rows and columns")
-    input_bits = Param.Unsigned(8, "Signed scratchpad element width")
-    array_output_bits = Param.Unsigned(20, "Signed array result width")
-    accumulator_bits = Param.Unsigned(32, "Signed accumulator element width")
+    precision = Param.String("int8", "Element precision: int8, fp32, fp16 or bf16 (fp fixes the widths)")
+    input_bits = Param.Unsigned(8, "Scratchpad element width (int8; fixed by precision otherwise)")
+    array_output_bits = Param.Unsigned(20, "Array result width (int8; fixed by precision otherwise)")
+    accumulator_bits = Param.Unsigned(32, "Accumulator element width (int8; fixed by precision otherwise)")
     spad_banks = Param.Unsigned(4, "Scratchpad banks")
     spad_bank_rows = Param.Unsigned(4096, "Rows per scratchpad bank")
     acc_banks = Param.Unsigned(2, "Accumulator banks")
@@ -58,6 +59,8 @@ class NpuBridge(ClockedObject):
     )
     ex_in_flight = Param.Unsigned(5, "Overlapping mesh operations (RTL >= 5)")
     ex_min_rows = Param.Unsigned(4, "Mesh rows per COMPUTE floor (RTL 4)")
+    mesh_hop_cycles = Param.Unsigned(0, "Cycles per PE hop (0 = 1 for int8, 3 for fp)")
+    mesh_output_delay = Param.Int(-1, "Mesh output delay stages (-1 = 1 for int8, 0 for fp)")
     ex_latency_cycles = Param.Unsigned(
         37,
         "D16 last input edge to tagged EX completion: 38 clocks measured "
