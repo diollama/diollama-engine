@@ -82,11 +82,8 @@ timingFrom(const NpuBridgeParams &p, Tick period)
     t.ex_latency_cycles        = p.ex_latency_cycles;
     if (p.mesh_output_delay < -1)
         fatal("%s: mesh_output_delay must be -1 or nonnegative", p.name);
-    const bool fp = p.precision != "int8";
-    t.mesh_hop_cycles = p.mesh_hop_cycles ? p.mesh_hop_cycles : (fp ? 3 : 1);
+    t.mesh_hop_cycles = p.mesh_hop_cycles;
     t.mesh_output_delay = static_cast<uint32_t>(p.mesh_output_delay);
-    if (t.mesh_output_delay == UINT32_MAX)
-        t.mesh_output_delay = fp ? 0 : 1;
     return t;
 }
 

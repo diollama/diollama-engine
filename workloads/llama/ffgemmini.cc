@@ -11,6 +11,7 @@
 #include <deque>
 #include <limits>
 #include <queue>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -225,11 +226,15 @@ void *ffg_create(const int64_t *p, uint8_t *phys, uint64_t phys_size, ffg_transl
     t.ex_min_rows = p[24];
     t.ex_latency_cycles = p[25];
     c.precision = static_cast<npu::Precision>(p[26]);
-    t.mesh_hop_cycles = p[27] ? p[27] : (c.is_float() ? 3 : 1);
-    t.mesh_output_delay = p[28] == -1 ? (c.is_float() ? 0 : 1) : p[28];
     const char *timed = std::getenv("DIOLLAMA_FFG_TIMED");
     t.functional = !timed || std::strcmp(timed, "1") != 0;
     try {
+        if (p[27] < 0 || p[27] > UINT32_MAX)
+            throw std::invalid_argument("mesh_hop_cycles must fit an unsigned 32-bit value");
+        if (p[28] < -1 || p[28] >= UINT32_MAX)
+            throw std::invalid_argument("mesh_output_delay must be -1 or in 0..4294967294");
+        t.mesh_hop_cycles = static_cast<uint32_t>(p[27]);
+        t.mesh_output_delay = static_cast<uint32_t>(p[28]);
         c.validate_gemmini();
         return new Shim(phys, phys_size, tr, c, t);
     } catch (const std::exception &e) {
