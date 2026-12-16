@@ -2,10 +2,11 @@
  * npu_gemmini_smoke.cc - Gemmini model end to end under StandaloneHost.
  *
  * Commands are encoded by hand from the RTL bit layout (isa-contract.md),
- * data moves through real DRAM bytes, and every matrix result is compared
- * with an independent triple-loop integer oracle written here.
+ * data moves through real DRAM bytes. Matrix references use integer
+ * arithmetic or FloatFormat primitives in PE order.
  */
 #include "npu/ChromeTrace.h"
+#include "npu/FloatFormat.h"
 #include "npu/StandaloneHost.h"
 #include "npu/TogsimTrace.h"
 #include "npu/gemmini/GemminiDevice.h"
@@ -1454,6 +1455,12 @@ static void compute_adds_partial_bias()
     rig.mvout(0x2000, acc(0), 4, 4);
     rig.run_clean();
 
+    // Raw MVOUT bytes captured before adding the FP datapath.
+    const std::vector<std::vector<uint8_t>> baseline = {
+        {0x03, 0x09, 0x02, 0x0e}, {0xfc, 0x02, 0x05, 0xf0},
+        {0x0c, 0xef, 0x03, 0xf9}, {0x07, 0x04, 0x04, 0x02}};
+    for (unsigned r = 0; r < 4; ++r)
+        CHECK(rig.host.read_bytes(0x2000 + 16 * r, 4) == baseline[r]);
     const Matrix got = load(rig.host, 0x2000, 16, 4, 4, 1);
     for (uint32_t i = 0; i < 4; ++i)
         for (uint32_t j = 0; j < 4; ++j) {
@@ -2864,6 +2871,133 @@ static void case_loop_df_pending_config()
     CHECK(has(s, "\"df\":\"os\""));
 }
 
+static NpuConfig fp_config(Precision fmt, unsigned dim)
+{
+    auto c = gemmini_d16();
+    c.dataflow = Dataflow::WeightStationary;
+    c.precision = fmt;
+    c.dim = dim;
+    c.input_bits = c.array_output_bits = fmt == Precision::Fp32 ? 32 : 16;
+    return c;
+}
+
+static void fp_ws(Precision fmt, unsigned dim)
+{
+    const auto c = fp_config(fmt, dim);
+    const unsigned bytes = c.element_bytes(), stride = dim * bytes;
+    Rig rig(16, c);
+    auto encode = [fmt](uint32_t bits) { return to_format(fmt, Precision::Fp32, bits); };
+    Matrix a(dim, std::vector<int64_t>(dim)), b = a, d = a;
+    // First dot product adds half an ulp to one at every PE. RNE keeps
+    // one; accumulating in FP32 and narrowing once changes the low bits.
+    const auto half_ulp = fmt == Precision::Fp32 ? 0x33800000u :
+                          fmt == Precision::Fp16 ? 0x3a000000u : 0x3b800000u;
+    for (unsigned i = 0; i < dim; ++i)
+        for (unsigned j = 0; j < dim; ++j) {
+            a[i][j] = encode(i ? 0x3f012345 + 0x12345 * (3*i + j) : half_ulp);
+            b[i][j] = encode(j ? 0xbf723456 - 0x23456 * (i + 2*j) : FP32_ONE);
+            d[i][j] = encode(FP32_ONE + 0x10203 * (i + j));
+        }
+    store(rig.host, 0x1000, stride, a, bytes);
+    store(rig.host, 0x2000, stride, b, bytes);
+    store(rig.host, 0x3000, stride, d, bytes);
+    rig.config_ex();
+    const uint64_t one = fmt == Precision::Fp16 ? 0x3c00 : FP32_ONE;
+    rig.cmd(0, one << 32 | 1u << 8 | 1, stride);
+    rig.mvin(0x1000, spad(0), dim, dim);
+    rig.mvin(0x2000, spad(dim), dim, dim);
+    rig.mvin(0x3000, spad(2 * dim), dim, dim);
+    rig.preload(spad(dim), dim, dim, acc(0), dim, dim);
+    rig.compute(true, spad(0), dim, dim, spad(2 * dim), dim, dim);
+    rig.config_st(stride);
+    rig.mvout(0x4000, acc(0), dim, dim);
+    rig.config_st(dim * 4);
+    rig.mvout(0x5000, acc(0, false, true), dim, dim);
+    rig.run_clean();
+    CHECK(rig.device.macs_total() == dim * dim * dim);
+
+    Matrix wide = d;
+    for (unsigned i = 0; i < dim; ++i)
+        for (unsigned j = 0; j < dim; ++j) {
+            uint32_t p = d[i][j];
+            for (unsigned k = 0; k < dim; ++k)
+                p = mac(fmt, p, a[i][k], b[k][j]);
+            wide[i][j] = to_format(Precision::Fp32, fmt, p);
+            d[i][j] = encode(scale(Precision::Fp32, wide[i][j], Precision::Fp32, FP32_ONE));
+        }
+    store(rig.host, 0x6000, stride, d, bytes);
+    store(rig.host, 0x7000, dim * 4, wide, 4);
+    CHECK(rig.host.read_bytes(0x4000, dim * stride) == rig.host.read_bytes(0x6000, dim * stride));
+    CHECK(rig.host.read_bytes(0x5000, dim * dim * 4) == rig.host.read_bytes(0x7000, dim * dim * 4));
+}
+
+static void fp_transfers()
+{
+    Rig rig(16, fp_config(Precision::Fp16, 4));
+    store(rig.host, 0x1000, 8, {{0x8000, 0x3c00, 0xbc00, 0x7e00}}, 2);
+    store(rig.host, 0x1100, 16, {{0x47000000, 0x3f800000, 0xbf800000, 0}}, 4);
+    rig.cmd(0, 0x3c00ull << 32 | 0x101, 8);
+    rig.mvin(0x1000, spad(0), 4, 1);
+    rig.cmd(0, 0xdead4000ull << 32 | 0x105, 8); // shrink, low half = 2
+    rig.mvin(0x1000, acc(0), 4, 1);
+    rig.cmd(0, 0xdead4000ull << 32 | 0x101, 16);
+    rig.mvin(0x1100, acc(1), 4, 1);
+    rig.cmd(0, 0x7c00ull << 32 | 0x101, 8);
+    rig.mvin(0, spad(1), 4, 1); // zero writer bypasses +Inf
+    rig.config_st(8);
+    rig.mvout(0x2000, spad(0), 4, 2);
+    rig.mvout(0x2100, acc(1), 4, 1);
+    rig.config_st(16, 1, 0xbf000000); // ReLU before -0.5; full reads bypass both
+    rig.mvout(0x2200, acc(0, false, true), 4, 2);
+    rig.mvout(0x2300, acc(0), 4, 1);
+    rig.run_clean();
+    CHECK(load(rig.host, 0x2000, 8, 2, 4, 2) ==
+          Matrix({{0, 0x3c00, -0x4400, 0x7e00}, {0, 0, 0, 0}}));
+    CHECK(load(rig.host, 0x2100, 8, 1, 4, 2) == Matrix({{0x7c00, 0x4000, -0x4000, 0}}));
+    CHECK(load(rig.host, 0x2200, 16, 2, 4, 4) ==
+          Matrix({{0, 0x40000000, -0x40000000, 0x7fc00000},
+                  {0x47800000, 0x40000000, -0x40000000, 0}}));
+    CHECK(load(rig.host, 0x2300, 8, 1, 4, 2) == Matrix({{0, -0x4400, 0, 0x7e00}}));
+
+    // EX small read: ReLU, then -0.5. Padded +0 times NaN must still propagate.
+    rig.cmd(0, 0xbf000000ull << 32 | 1u << 16 | 1u << 3 | 4, 1ull << 48 | 3);
+    rig.preload(spad(0), 4, 1, acc(2), 4, 2);
+    rig.compute(true, acc(0), 1, 1, acc(0), 3, 1);
+    rig.config_st(16);
+    rig.mvout(0x2400, acc(2, false, true), 4, 2);
+    rig.run_clean();
+    CHECK(load(rig.host, 0x2400, 16, 2, 4, 4) ==
+          Matrix({{0, -0x40800000, 0, 0x7fc00000}, {0, 0, 0, 0x7fc00000}}));
+
+    // Negative encodings sort in reverse magnitude order. Pool a 2x2 window.
+    store(rig.host, 0x3000, 2, {{0xc000}, {0xbc00}, {0xc200}, {0xc400}}, 2);
+    rig.cmd(0, 0x3c00ull << 32 | 0x101, 2);
+    rig.mvin(0x3000, spad(8), 1, 4);
+    rig.cmd(0, 2ull << 56 | 2ull << 48 | 1ull << 40 | 1ull << 32 | 1ull << 24 |
+               2u << 6 | 1u << 4 | 2, FP32_ONE << 32 | 2);
+    rig.mvout(0x3100, spad(8), 1, 0);
+    rig.run_clean();
+    CHECK(rig.host.read_bytes(0x3100, 2) == std::vector<uint8_t>({0, 0xbc}));
+}
+
+static void fp_os_shift()
+{
+    auto c = fp_config(Precision::Fp32, 4);
+    c.dataflow = Dataflow::OutputStationary;
+    Rig rig(16, c);
+    store(rig.host, 0x1000, 4, {{0x40000000}}, 4);
+    rig.config_ld(0, 4);
+    rig.mvin(0x1000, spad(0), 1, 1);
+    rig.mvin(0x1000, acc(0), 1, 1);
+    rig.cmd(0, FP32_ONE << 32 | 1u << 16, 1ull << 48 | 1);
+    rig.preload(spad(0), 1, 1, acc(0, true), 1, 1);
+    rig.compute(true, spad(0), 1, 1, spad(0), 1, 1);
+    rig.config_st(4);
+    rig.mvout(0x2000, acc(0, false, true), 1, 1);
+    rig.run_clean();
+    CHECK(load(rig.host, 0x2000, 4, 1, 1, 4)[0][0] == 0x40a00000); // 2 + (2 + 2*2)/2
+}
+
 static void run_case(const char *name, void (*body)())
 {
     current_case = name;
@@ -2876,6 +3010,14 @@ int main(int argc, char **argv)
 {
     if (argc > 1)
         trace_path = argv[1];
+    run_case("bf16_ws_16x16", [] { fp_ws(Precision::Bf16, 16); });
+    run_case("bf16_ws_4x4", [] { fp_ws(Precision::Bf16, 4); });
+    run_case("fp16_ws_16x16", [] { fp_ws(Precision::Fp16, 16); });
+    run_case("fp16_ws_4x4", [] { fp_ws(Precision::Fp16, 4); });
+    run_case("fp32_ws_16x16", [] { fp_ws(Precision::Fp32, 16); });
+    run_case("fp32_ws_4x4", [] { fp_ws(Precision::Fp32, 4); });
+    run_case("fp_transfers", fp_transfers);
+    run_case("fp_os_shift", fp_os_shift);
     functional_matches_drained_timed_commands();
     functional_preserves_loop_ws_dma_alias_order();
     loop_ws_resadd_matches_oracle();

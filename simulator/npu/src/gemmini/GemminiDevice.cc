@@ -11,6 +11,7 @@
  *                              command, lift a Stall, start the next one
  */
 #include "npu/gemmini/GemminiDevice.h"
+#include "npu/FloatFormat.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -2057,10 +2058,11 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
     const bool     to_acc    = dst.address.is_acc;
     const uint32_t elem_bits = to_acc && !ld.shrink ? config_.accumulator_bits
                                                     : config_.input_bits;
-    /* Scratchpad.scala: SPAD and narrow ACC use the input scaler before
-     * PixelRepeater. Full-width ACC and the zero writer bypass it. */
-    const bool scaled = cmd.rs1 != 0 && (!to_acc || ld.shrink) && ld.scale_bits != FP32_ONE;
-    if (scaled && elem_bits != 8)
+    /* FP has no identity bypass, even for full ACC loads. Only the
+     * zero writer skips the multiplier (including its +0 addend). */
+    const bool scaled = cmd.rs1 != 0 && (config_.is_float() ||
+        ((!to_acc || ld.shrink) && ld.scale_bits != FP32_ONE));
+    if (!config_.is_float() && scaled && elem_bits != 8)
         return reject("MVIN scaling only modeled for INT8 inputs");
     const uint32_t blocks    = blocks_for(dst.cols, config_.dim);
     const uint64_t available = to_acc ? mem_.acc_rows() : mem_.spad_rows();
@@ -2100,8 +2102,19 @@ void GemminiDevice::apply_mvin()
     std::vector<int64_t> elems(dst.cols);
 
     for (uint32_t r = 0; r < dst.rows; ++r) {
-        unpack_elements(cur().rows[cur().broadcast ? 0 : r].data(), elems.data(), dst.cols, cur().elem_bits);
-        if (cur().mvin_scale_bits)
+        unpack_elements(cur().rows[cur().broadcast ? 0 : r].data(), elems.data(), dst.cols,
+                        cur().elem_bits, !config_.is_float());
+        if (cur().mvin_scale_bits && config_.is_float()) {
+            const auto fmt = config_.precision;
+            const auto scale_fmt = fmt == Precision::Fp16 ? fmt : Precision::Fp32;
+            const auto bits = *cur().mvin_scale_bits;
+            const auto src = cur().elem_bits == 32 ? Precision::Fp32 : fmt;
+            for (auto &v : elems) {
+                v = scale(src, v, scale_fmt, bits);
+                if (dst.address.is_acc && src != Precision::Fp32)
+                    v = to_format(Precision::Fp32, src, v);
+            }
+        } else if (cur().mvin_scale_bits)
             scale_row(elems, *cur().mvin_scale_bits, 8);
 
         for (uint32_t b = 0; b * dim < dst.cols; ++b) {
@@ -2125,6 +2138,18 @@ void GemminiDevice::apply_mvin()
                 }
             }
         }
+    }
+}
+
+/* EX and ST have separate controls but share the small ACC read path. */
+void GemminiDevice::narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation,
+                                  uint32_t scale_bits) const
+{
+    for (auto &v : row) {
+        if (activation == 1)
+            v = relu(Precision::Fp32, v);
+        const auto scaled = scale(Precision::Fp32, v, Precision::Fp32, scale_bits);
+        v = to_format(config_.precision, Precision::Fp32, scaled);
     }
 }
 
@@ -2185,7 +2210,9 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
             mem_.read_spad(row, block.data());
         else {
             mem_.read_acc(row, block.data());
-            if (!full) {
+            if (!full && config_.is_float())
+                narrow_fp_acc(block, st.activation, scale_bits);
+            else if (!full) {
                 for (auto &v : block)
                     if (st.activation == 1)
                         v = std::max<int64_t>(v, 0);
@@ -2210,7 +2237,7 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
             pack_elements(out.data(), values.data(), src.cols, elem_bits);
             continue;
         }
-        /* StreamWriter compares DIM signed input-width lanes, even on a
+        /* StreamWriter compares DIM input-width lanes, even on a
          * full ACC read. Higher bits retain the FIRST sample in the window;
          * the LAST request (possibly garbage) determines the write length. */
         for (int wy = 0; wy < st.pool_size; ++wy)
@@ -2226,12 +2253,18 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
                     pack_elements(sample.data(), block.data(), dim, elem_bits);
                     if (!wy && !wx)
                         std::copy_n(sample.begin(), out.size(), out.begin());
-                    unpack_elements(sample.data(), block.data(), dim, config_.input_bits);
+                    unpack_elements(sample.data(), block.data(), dim, config_.input_bits,
+                                    !config_.is_float());
                     if (pad && wy + 1 == st.pool_size && wx + 1 == st.pool_size)
                         out.resize(packed_bytes(src.cols, config_.input_bits));
                 }
-                for (uint32_t i = 0; i < dim; ++i)
-                    values[i] = !wy && !wx ? block[i] : std::max(values[i], block[i]);
+                for (uint32_t i = 0; i < dim; ++i) {
+                    if (config_.is_float()) {
+                        if ((!wy && !wx) || greater(config_.precision, block[i], values[i]))
+                            values[i] = block[i];
+                    } else
+                        values[i] = !wy && !wx ? block[i] : std::max(values[i], block[i]);
+                }
             }
         const auto lanes = std::min<std::size_t>(dim, out.size() * 8 / config_.input_bits);
         pack_elements(out.data(), values.data(), lanes, config_.input_bits);
@@ -2345,10 +2378,14 @@ bool GemminiDevice::read_tile(MatrixOperand m, bool transpose, uint16_t stride, 
             /* EX always requests the small result, even with read_full set.
              * AccumulatorScale: activation, EX fp32 scale/RNE, input clip. */
             mem_.read_acc(address % mem_.acc_rows(), row.data());
-            if (exec_.activation == 1)
-                for (auto &v : row)
-                    v = std::max<int64_t>(0, v);
-            scale_row(row, exec_.scale_bits, config_.input_bits);
+            if (config_.is_float())
+                narrow_fp_acc(row, exec_.activation, exec_.scale_bits);
+            else {
+                if (exec_.activation == 1)
+                    for (auto &v : row)
+                        v = std::max<int64_t>(0, v);
+                scale_row(row, exec_.scale_bits, config_.input_bits);
+            }
         } else {
             mem_.read_spad(address % mem_.spad_rows(), row.data());
         }
@@ -2390,6 +2427,19 @@ void GemminiDevice::write_tile(const MatrixOperand &c, const Tile &tile, uint32_
         const uint64_t offset = uint64_t(counter) * exec_.c_stride;
         const uint64_t addr = c.address.row + (exec_.weight_stationary ? offset : rows - 1 - offset);
         for (uint32_t j = 0; j < c.cols; ++j) {
+            if (config_.is_float()) {
+                const auto fmt = config_.precision;
+                uint32_t bits = tile[i * config_.dim + j];
+                // OS is FP32; Arithmetic.scala shifts by multiplying by 2^-shift.
+                if (!exec_.weight_stationary)
+                    bits = scale(fmt, bits, Precision::Fp32, (127u - shift) << 23);
+                if (c.address.is_acc)
+                    bits = to_format(Precision::Fp32, fmt, bits);
+                else if (exec_.activation == 1)
+                    bits = relu(fmt, bits);
+                row[j] = bits;
+                continue;
+            }
             const auto v = rounded_shift(tile[i * config_.dim + j], shift);
             row[j] = saturate_signed(v, c.address.is_acc ? config_.array_output_bits : config_.input_bits);
             if (!c.address.is_acc && exec_.activation == 1)
@@ -2483,6 +2533,14 @@ GemminiDevice::Tile GemminiDevice::mesh_product(const Tile &a, const Tile &b, co
     Tile result = d;
     for (uint32_t i = 0; i < dim; ++i)
         for (uint32_t j = 0; j < dim; ++j) {
+            if (config_.is_float()) {
+                // D enters the top PE. Each hop rounds before the next MAC.
+                uint32_t p = d[i * dim + j];
+                for (uint32_t k = 0; k < dim; ++k)
+                    p = mac(config_.precision, p, a[i * dim + k], b[k * dim + j]);
+                result[i * dim + j] = p;
+                continue;
+            }
             uint64_t sum = uint64_t(d[i * dim + j]);
             for (uint32_t k = 0; k < dim; ++k)
                 sum += uint64_t(a[i * dim + k]) * uint64_t(b[k * dim + j]);
@@ -2545,8 +2603,9 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
     if (ws) {
         /* On a dataflow switch the selected register may contain an OS
          * sum. PE.scala:121,127 reinterprets its low inputType bits. */
-        for (auto &w : held_)
-            w = wrap_signed(w, config_.input_bits);
+        if (!config_.is_float())
+            for (auto &w : held_)
+                w = wrap_signed(w, config_.input_bits);
         const bool feeding_d = next && !isa::decode_matrix_operand(next->q.command.rs1, layout_).address.garbage;
         const uint32_t rows = feeding_d || exec_.a_transpose || exec_.b_transpose ? dim :
             std::min(dim, std::max<uint32_t>({a.address.garbage ? 1u : a.rows,

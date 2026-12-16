@@ -354,6 +354,7 @@ private:
     void start_mvin(const RawCommand &cmd, const LoadState &ld);
     void start_mvout(const RawCommand &cmd);
     void apply_mvin();
+    void narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation, uint32_t scale_bits) const;
     bool plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
                        uint32_t tile_cols = 0, uint32_t image_cols = 0);
     void dma_edge();
