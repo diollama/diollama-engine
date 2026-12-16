@@ -6,6 +6,7 @@
  * edge rounding shows up as a wrong tick.
  */
 #include "npu/StandaloneHost.h"
+#include "npu/gemmini/GemminiDevice.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -163,10 +164,23 @@ static void contract()
     CHECK(refused);
 }
 
+static void fp_mesh_hop_latency()
+{
+    using namespace diollama::npu::gemmini;
+    GemminiTiming t;
+    t.mesh_hop_cycles = 3;
+    t.mesh_output_delay = 0;
+    for (const uint32_t dim : {16u, 4u}) {
+        CHECK(t.mesh_extra_cycles(dim, true) == (dim == 16 ? 61 : 13));
+        CHECK(t.mesh_extra_cycles(dim, false) == 0);
+    }
+}
+
 int main()
 {
     clock_edges();
     contract();
+    fp_mesh_hop_latency();
     std::cout << "NPU_TIME_PASS\n";
     return 0;
 }

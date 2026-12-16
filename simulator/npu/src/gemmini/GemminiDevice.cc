@@ -1520,8 +1520,9 @@ void GemminiDevice::start_unit(Unit &unit)
 void GemminiDevice::mesh_edge()
 {
     auto &x = cur();
+    const int64_t hop_latency = timing_.mesh_extra_cycles(config_.dim, config_.is_float());
     if (!x.mesh_rows) { // PRELOAD consumed on preceding mul_pre
-        schedule_finish(timing_.ex_latency_cycles);
+        schedule_finish(uint64_t(int64_t(timing_.ex_latency_cycles) + hop_latency));
         return;
     }
     while (!sp_writes_.empty() && sp_writes_.front().edge < now())
@@ -1555,7 +1556,7 @@ void GemminiDevice::mesh_edge()
     }
     port_free_[int(Queue::Execute)] = edge_after_cycles(1);
     if (done)
-        schedule_finish(1 + timing_.ex_latency_cycles);
+        schedule_finish(uint64_t(int64_t(1 + timing_.ex_latency_cycles) + hop_latency));
     else {
         active_->phase = Phase::Mesh;
         active_->event = edge_after_cycles(1);

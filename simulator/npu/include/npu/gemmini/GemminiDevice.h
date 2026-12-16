@@ -99,6 +99,17 @@ struct GemminiTiming
     uint32_t ex_in_flight             = 0;
     uint32_t ex_min_rows              = 0;
     uint32_t ex_latency_cycles        = 0;
+    /* Cycles per PE hop: RTL tile_latency + 1 (INT8 1, FP 3).
+     * Structural model, not calibrated. */
+    uint32_t mesh_hop_cycles          = 1;
+    uint32_t mesh_output_delay        = 1; /* RTL output delay: INT8 1, FP 0 */
+
+    int64_t mesh_extra_cycles(uint32_t dim, bool floating_point) const
+    {
+        const uint32_t hops = floating_point ? mesh_hop_cycles : 1;
+        const uint32_t output_delay = floating_point ? mesh_output_delay : 1;
+        return int64_t(2 * dim - 1) * (hops - 1) + int64_t(output_delay) - 1;
+    }
 
     bool     serial                 = false; /* one command at a time        */
     bool     functional             = false; /* host drains each raw command */
