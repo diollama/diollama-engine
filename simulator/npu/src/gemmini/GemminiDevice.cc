@@ -1028,17 +1028,35 @@ void GemminiDevice::memory_responded()
         const auto blocks = (chunk.offset + chunk.size - 1) / row_bytes - chunk.offset / row_bytes + 1;
         // BeatMerger output register, scaler input register; narrow identity
         // goes through the scale reorder entry and PixelRepeater as well.
-        const bool wide = cur().dst.address.is_acc && cur().elem_bits == config_.accumulator_bits;
+        const bool wide = cur().wide_mvin;
         if (cur().mvin_scale_bits) {
             const Tick period = timing_.clock.period;
             const uint32_t repeats = cur().broadcast ? cur().dst.rows : 1;
             Tick input = timing_.clock.edge_at_or_after(last) + period;
+            auto &fp = fp_scalers_[wide];
+            Tick &input_free = config_.is_float() ? fp.input_free : scale_input_free_;
             for (uint32_t b = 0; b < blocks; ++b) {
-                input = std::max(input, scale_input_free_);
+                input = std::max(input, input_free);
                 // BeatMerger can accept the first beat of the next packet
                 // on the edge its last local block enters the scaler.
                 last_d_beat_ = std::max(last_d_beat_, input);
                 for (uint32_t i = 0; i < repeats; ++i) {
+                    if (config_.is_float()) {
+                        // ConfigsFP: num_scale_units = -1. Each input register
+                        // feeds a full vector per edge, even for scale 1.
+                        // Only the narrow path passes through PixelRepeater.
+                        const unsigned stages = wide ? 4 : 5;
+                        input += period;
+                        if (fp.writes.size() == stages) {
+                            input = std::max(input, fp.writes.front());
+                            fp.writes.pop_front();
+                        }
+                        reserve_local_writes(input + stages * period, 1, chunk.row + repeats - 1 - i,
+                                             chunk.offset / row_bytes + b);
+                        fp.writes.push_back(cur().local_done - period);
+                        input_free = input;
+                        continue;
+                    }
                     Tick tag = std::max(input + period, scale_tags_free_[scale_tail_]);
                     const Tick lanes = std::max(tag + period, scale_lanes_free_);
                     scale_lanes_free_ = lanes + ((config_.dim + 3) / 4) * period;
@@ -1049,7 +1067,7 @@ void GemminiDevice::memory_responded()
                                          chunk.offset / row_bytes + b);
                     scale_tags_free_[scale_tail_] = std::max(out + period, cur().local_done - period);
                     scale_tail_ = (scale_tail_ + 1) % 3;
-                    scale_input_free_ = tag;
+                    input_free = tag;
                     input = tag;
                 }
             }
@@ -2088,6 +2106,7 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
 
     cur().dst          = dst;
     cur().elem_bits    = elem_bits;
+    cur().wide_mvin    = to_acc && !ld.shrink;
     cur().block_stride = ld.block_stride;
     cur().pixel_repeats = pixel_repeats;
     if (scaled)

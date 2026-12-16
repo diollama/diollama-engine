@@ -2881,6 +2881,32 @@ static NpuConfig fp_config(Precision fmt, unsigned dim)
     return c;
 }
 
+static void fp_mvin_broadcast_retirement()
+{
+    for (const auto fmt : {Precision::Fp32, Precision::Fp16, Precision::Bf16}) {
+        const auto config = fp_config(fmt, 16);
+        auto retire = [&](uint32_t dst, bool shrink, uint16_t rows) {
+            Rig r(16, config);
+            Recorder rec;
+            r.device.set_trace(&rec);
+            const uint64_t one = fmt == Precision::Fp16 ? 0x3c00 : FP32_ONE;
+            r.cmd(0, one << 32 | 0x101 | uint64_t(shrink) << 2, 0);
+            const auto id = r.next_id;
+            r.mvin(0x1000, dst, 16, rows);
+            r.run_clean();
+            return event_tick(rec, id, Stage::Retired);
+        };
+        // Four-beat Get: last beat aligns to cycle 12. BeatMerger, input
+        // register, four multiply stages, optional PixelRepeater, write.
+        const Tick narrow = (fmt == Precision::Fp32 ? 20 : 18) * 1000;
+        CHECK(retire(spad(0), false, 1) == narrow);
+        CHECK(retire(spad(0), false, 16) == narrow + 15000);
+        CHECK(retire(acc(0), true, 16) == narrow + 15000);
+        CHECK(retire(acc(0), false, 1) == 19000);
+        CHECK(retire(acc(0), false, 16) == 34000);
+    }
+}
+
 static void mesh_compute_retirement()
 {
     for (const uint16_t dim : {16, 4}) {
@@ -3077,6 +3103,7 @@ int main(int argc, char **argv)
     if (argc > 1)
         trace_path = argv[1];
     run_case("mesh_compute_retirement", mesh_compute_retirement);
+    run_case("fp_mvin_broadcast_retirement", fp_mvin_broadcast_retirement);
     run_case("functional_fp32_loop_ws_output_backing", functional_fp32_loop_ws_output_backing);
     run_case("bf16_ws_16x16", [] { fp_ws(Precision::Bf16, 16); });
     run_case("bf16_ws_4x4", [] { fp_ws(Precision::Bf16, 4); });

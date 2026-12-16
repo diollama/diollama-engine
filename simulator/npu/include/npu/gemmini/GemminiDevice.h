@@ -204,6 +204,7 @@ private:
         /* MVIN destination, applied when the last read returns. */
         isa::MatrixOperand dst;
         uint32_t           elem_bits    = 0;
+        bool               wide_mvin    = false; // LoadController.has_acc_bitwidth
         uint16_t           block_stride = 0;
         uint8_t            pixel_repeats = 1;
         std::optional<uint32_t> mvin_scale_bits;
@@ -447,7 +448,12 @@ private:
     struct DReturn { Tick at; Unit *unit; uint64_t id; bool ok; };
     std::deque<DReturn> d_returns_;
     Tick last_d_beat_ = 0;
-    // Narrow mvin scaler: input register, three in-order vector tags and
+    // Independent input-width and full ACC pipelines, including write backpressure.
+    struct FpScaler {
+        Tick input_free = 0;
+        std::deque<Tick> writes;
+    } fp_scalers_[2];
+    // INT8 mvin scaler: input register, three in-order vector tags and
     // four pipelined lanes (VectorScalarMultiplier.scala:65-67,100-121,
     // 158-179; Configs.scala:106). Edges at which each can be reused.
     Tick scale_input_free_ = 0, scale_lanes_free_ = 0, scale_tags_free_[3] = {};
