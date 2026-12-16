@@ -2,6 +2,7 @@
  * LocalMemory.cc - SPAD/ACC storage and the generic bit-packing codec.
  */
 #include "npu/LocalMemory.h"
+#include "npu/FloatFormat.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -77,7 +78,7 @@ void pack_elements(uint8_t *row, const int64_t *values, std::size_t count,
 }
 
 void unpack_elements(const uint8_t *row, int64_t *out, std::size_t count,
-                     uint32_t bits)
+                     uint32_t bits, bool is_signed)
 {
     for (std::size_t i = 0; i < count; ++i) {
         uint64_t raw = 0;
@@ -93,14 +94,16 @@ void unpack_elements(const uint8_t *row, int64_t *out, std::size_t count,
             done += take;
             pos  += take;
         }
-        out[i] = wrap_signed(static_cast<int64_t>(raw), bits);
+        out[i] = is_signed ? wrap_signed(static_cast<int64_t>(raw), bits)
+                           : static_cast<int64_t>(raw);
     }
 }
 
 /* ---- storage -------------------------------------------------------------- */
 
 LocalMemory::LocalMemory(const NpuConfig &config, AccumulatePolicy policy)
-    : dim_(config.dim),
+    : precision_(config.precision),
+      dim_(config.dim),
       input_bits_(config.input_bits),
       acc_bits_(config.accumulator_bits),
       spad_rows_(config.spad_rows()),
@@ -125,11 +128,19 @@ void LocalMemory::check_count(uint32_t count) const
         throw std::out_of_range("LocalMemory column count exceeds DIM");
 }
 
+bool LocalMemory::fits_element(int64_t value, uint32_t bits) const noexcept
+{
+    if (precision_ == Precision::Int8)
+        return fits_signed(value, bits);
+    return value >= 0 && value < (int64_t{1} << bits);
+}
+
 void LocalMemory::read_spad(uint64_t row, int64_t *out, bool count) const
 {
     check_row(row, spad_rows_);
     accesses_.spad_reads += count;
-    unpack_elements(&spad_[row * spad_row_bytes_], out, dim_, input_bits_);
+    unpack_elements(&spad_[row * spad_row_bytes_], out, dim_, input_bits_,
+                    precision_ == Precision::Int8);
 }
 
 void LocalMemory::write_spad(uint64_t row, const int64_t *values, uint32_t count)
@@ -137,7 +148,7 @@ void LocalMemory::write_spad(uint64_t row, const int64_t *values, uint32_t count
     check_row(row, spad_rows_);
     check_count(count);
     for (uint32_t i = 0; i < count; ++i)
-        if (!fits_signed(values[i], input_bits_))
+        if (!fits_element(values[i], input_bits_))
             throw std::logic_error("SPAD value exceeds input width");
 
     pack_elements(&spad_[row * spad_row_bytes_], values, count, input_bits_);
@@ -161,10 +172,15 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
 
     int64_t *stored = &acc_[row * dim_];
     for (uint32_t i = 0; i < count; ++i) {
-        if (!fits_signed(values[i], acc_bits_))
+        if (!fits_element(values[i], acc_bits_))
             throw std::logic_error("ACC value exceeds accumulator width");
         if (!accumulate) {
             stored[i] = values[i];
+            continue;
+        }
+        if (precision_ != Precision::Int8) {
+            stored[i] = acc_add(static_cast<uint32_t>(stored[i]),
+                                static_cast<uint32_t>(values[i]));
             continue;
         }
 

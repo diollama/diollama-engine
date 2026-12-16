@@ -3,8 +3,8 @@
  *
  * Sizes come only from a validated NpuConfig; nothing is fixed in source.
  *
- * Element values are signed integers carried as int64_t. Storage keeps the
- * hardware layout where it matters:
+ * int64_t carries signed integers in integer modes. In floating-point modes
+ * it carries unsigned raw bits: input precision in SPAD and FP32 in ACC.
  *
  *   SPAD  bit-packed rows: element i of a row occupies bits
  *         [i*input_bits, (i+1)*input_bits), little-endian within the row.
@@ -13,7 +13,7 @@
  *         high nibble, two's complement). Any width 1..32 works the same way.
  *   ACC   one value per element, always kept within accumulator_bits.
  *
- * What happens when an ACC add overflows is an architecture policy:
+ * FP accumulation uses FP32 addition. Integer overflow follows the policy:
  * Gemmini wraps (Chisel SInt +), PoTAL saturates (Sat32).
  *
  * Row indices and value ranges are checked: a violation means the caller
@@ -54,9 +54,9 @@ std::size_t packed_bytes(std::size_t count, uint32_t bits) noexcept;
 void pack_elements(uint8_t *row, const int64_t *values, std::size_t count,
                    uint32_t bits);
 
-/* Read @count sign-extended elements of @bits bits from @row into @out. */
+/* Read @count elements, sign-extending only when @is_signed is true. */
 void unpack_elements(const uint8_t *row, int64_t *out, std::size_t count,
-                     uint32_t bits);
+                     uint32_t bits, bool is_signed = true);
 
 /* ---- storage -------------------------------------------------------------- */
 
@@ -103,7 +103,7 @@ public:
 
     /*
      * Write columns [0, @count) of ACC @row. With @accumulate, each value is
-     * added to the stored one under the policy; otherwise it overwrites.
+     * added in FP32 or under the integer policy; otherwise it overwrites.
      */
     void write_acc(uint64_t row, const int64_t *values, uint32_t count,
                    bool accumulate);
@@ -111,7 +111,9 @@ public:
 private:
     void check_row(uint64_t row, uint64_t rows) const;
     void check_count(uint32_t count) const;
+    bool fits_element(int64_t value, uint32_t bits) const noexcept;
 
+    Precision            precision_;
     uint32_t             dim_;
     uint32_t             input_bits_;
     uint32_t             acc_bits_;

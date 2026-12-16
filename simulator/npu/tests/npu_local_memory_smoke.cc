@@ -166,6 +166,51 @@ static void accumulator()
     CHECK(throws([&] { sat.read_acc(1024, out.data()); }));
 }
 
+static void fp_elements()
+{
+    auto cfg = geometry(IsaRevision::GemminiAisaV1, 16, 16, 4096, 1024);
+    cfg.precision = Precision::Fp16;
+    cfg.array_output_bits = 16;
+    cfg.dataflow = Dataflow::WeightStationary;
+    LocalMemory mem(cfg, AccumulatePolicy::Wrap);
+    std::vector<int64_t> out(cfg.dim);
+
+    const int64_t input[] = {0x8000, 0xffff};
+    mem.write_spad(0, input, 2);
+    mem.read_spad(0, out.data());
+    CHECK(out[0] == 0x8000);
+    CHECK(out[1] == 0xffff);
+
+    const int64_t initial[] = {0x3f800001, 0xffffffff};
+    const int64_t half_ulp[] = {0x33800000};
+    mem.write_acc(0, initial, 2, false);
+    mem.write_acc(0, half_ulp, 1, true);
+    mem.read_acc(0, out.data());
+    CHECK(out[0] == 0x3f800002);   /* tie rounds to even in FP32 */
+    CHECK(out[1] == 0xffffffff);
+
+    const int64_t negative = -1, wide16 = 0x10000, wide32 = 0x100000000;
+    CHECK(throws([&] { mem.write_spad(0, &negative, 1); }));
+    CHECK(throws([&] { mem.write_spad(0, &wide16, 1); }));
+    CHECK(throws([&] { mem.write_acc(0, &negative, 1, false); }));
+    CHECK(throws([&] { mem.write_acc(0, &wide32, 1, true); }));
+}
+
+static void int8_signed_accumulation()
+{
+    LocalMemory mem(geometry(IsaRevision::GemminiAisaV1, 8, 16, 4096, 1024),
+                    AccumulatePolicy::Wrap);
+    std::vector<int64_t> out(mem.dim());
+    const int64_t input = -128, initial = INT32_MIN;
+    mem.write_spad(0, &input, 1);
+    mem.read_spad(0, out.data());
+    CHECK(out[0] == -128);
+    mem.write_acc(0, &initial, 1, false);
+    mem.write_acc(0, out.data(), 1, true);
+    mem.read_acc(0, out.data());
+    CHECK(out[0] == INT32_MAX - 127);
+}
+
 int main()
 {
     widths();
@@ -173,6 +218,8 @@ int main()
     spad_int8();
     spad_int4();
     accumulator();
+    fp_elements();
+    int8_signed_accumulation();
     std::cout << "NPU_LOCAL_MEMORY_PASS\n";
     return 0;
 }
