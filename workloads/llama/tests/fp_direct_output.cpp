@@ -57,6 +57,12 @@ int check(const char * name, int I, int J, int K, bool tail_weights) {
 
 int main() {
     if (gemmini_hw_config_check(gemmini_hw_config_build()) != GEMMINI_OK) return 4;
+    const uint32_t widths[][3] = {{16, 4, 4}, {32, 2, 4}, {12, 2, 4}, {32, 4, 2}, {8, 0x20000001u, 4}};
+    for (const auto & w : widths) {
+        gemmini_hw_config_t bad = *gemmini_hw_config_build();
+        bad.input_bits = w[0]; bad.input_bytes = w[1]; bad.acc_bytes = w[2];
+        if (gemmini_hw_config_check(&bad) != GEMMINI_ERR_INVALID_ARGUMENT) return 6;
+    }
     if (int rc = check("mm", 16, 128, 16, false)) return rc;
     // B row counts not divisible by DIM. The packed (kq-) B is staged by the backend; at this size malloc maps it alone.
     if (int rc = check("kq-rows", 1, 4096, 17, false)) return 10 + rc;
