@@ -12,6 +12,7 @@ namespace diollama::npu
     // CONFIG_EX sets; a fixed dataflow ignores the CONFIG_EX bit
     // (ExecuteController.scala:77,559).
     enum class Dataflow : uint8_t { Both, WeightStationary, OutputStationary };
+    enum class Precision : uint8_t { Int8, Fp32, Fp16, Bf16 };
 
     struct PoTALMetadataConfig
     {
@@ -35,7 +36,18 @@ namespace diollama::npu
         uint32_t acc_banks = 0, acc_rows = 0; // acc_rows = TOTAL
         uint32_t dma_max_bytes = 0, dma_bus_bits = 0;
         Dataflow dataflow = Dataflow::Both;
+        Precision precision = Precision::Int8;
         std::optional<PoTALMetadataConfig> potal;
+
+        bool is_float() const
+        {
+            return precision != Precision::Int8;
+        }
+
+        uint32_t element_bytes() const
+        {
+            return input_bits / 8;
+        }
 
         Architecture architecture() const
         {
@@ -81,6 +93,27 @@ namespace diollama::npu
         void validate() const
         {
             const auto arch = architecture();
+
+            if (is_float())
+            {
+                const bool valid_widths =
+                    (precision == Precision::Fp32 &&
+                     input_bits == 32 && array_output_bits == 32 &&
+                     accumulator_bits == 32) ||
+                    ((precision == Precision::Fp16 ||
+                      precision == Precision::Bf16) &&
+                     input_bits == 16 && array_output_bits == 16 &&
+                     accumulator_bits == 32);
+                if (!valid_widths)
+                    throw std::invalid_argument(
+                        "Floating-point precision fixes the element widths");
+
+                if ((precision == Precision::Fp16 ||
+                     precision == Precision::Bf16) &&
+                    dataflow != Dataflow::WeightStationary)
+                    throw std::invalid_argument(
+                        "FP16 and BF16 need the WS dataflow");
+            }
 
             if (input_bits == 0 || input_bits > 32 ||
                 array_output_bits == 0 || array_output_bits > 64 ||

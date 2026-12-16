@@ -97,6 +97,73 @@ int main() {
   const NpuConfig gemmini = cases[0].config;
   const NpuConfig potal = cases[1].config;
 
+  NpuConfig fp32 = gemmini;
+  fp32.precision = Precision::Fp32;
+  fp32.input_bits = 32;
+  fp32.array_output_bits = 32;
+  check(fp32.is_float(), "FP32 is floating point");
+  check(fp32.element_bytes() == 4, "FP32 element width");
+  fp32.validate();
+  fp32.dataflow = Dataflow::OutputStationary;
+  fp32.validate();
+
+  for (const Precision precision : {Precision::Fp16, Precision::Bf16}) {
+    NpuConfig fp16 = gemmini;
+    fp16.precision = precision;
+    fp16.input_bits = 16;
+    fp16.array_output_bits = 16;
+    fp16.dataflow = Dataflow::WeightStationary;
+    check(fp16.is_float(), "FP16/BF16 is floating point");
+    check(fp16.element_bytes() == 2, "FP16/BF16 element width");
+    fp16.validate();
+    for (const Dataflow dataflow : {Dataflow::Both, Dataflow::OutputStationary}) {
+      NpuConfig invalid = fp16;
+      invalid.dataflow = dataflow;
+      try {
+        invalid.validate();
+      } catch (const std::invalid_argument& error) {
+        check(std::string(error.what()) == "FP16 and BF16 need the WS dataflow",
+              "FP16/BF16 dataflow validation message");
+        continue;
+      }
+      throw std::runtime_error("Accepted FP16/BF16 non-WS dataflow");
+    }
+  }
+
+  NpuConfig bad_fp_widths = fp32;
+  bad_fp_widths.input_bits = 16;
+  bad_fp_widths.array_output_bits = 16;
+  bool fp_width_rejected = false;
+  try {
+    bad_fp_widths.validate();
+  } catch (const std::invalid_argument& error) {
+    check(std::string(error.what()) ==
+              "Floating-point precision fixes the element widths",
+          "floating-point width validation message");
+    fp_width_rejected = true;
+  }
+  check(fp_width_rejected, "FP32 wrong widths rejected");
+
+  NpuConfig bad_fp16_accumulator = gemmini;
+  bad_fp16_accumulator.precision = Precision::Fp16;
+  bad_fp16_accumulator.input_bits = 16;
+  bad_fp16_accumulator.array_output_bits = 16;
+  bad_fp16_accumulator.accumulator_bits = 16;
+  bad_fp16_accumulator.dataflow = Dataflow::WeightStationary;
+  bool fp16_width_rejected = false;
+  try {
+    bad_fp16_accumulator.validate();
+  } catch (const std::invalid_argument& error) {
+    check(std::string(error.what()) ==
+              "Floating-point precision fixes the element widths",
+          "FP16 width validation message");
+    fp16_width_rejected = true;
+  }
+  check(fp16_width_rejected, "FP16 wrong accumulator width rejected");
+  check(!gemmini.is_float(), "INT8 is not floating point");
+  check(gemmini.element_bytes() == 1, "INT8 element width");
+  check(NpuConfig{}.precision == Precision::Int8, "default precision is INT8");
+
   expect_invalid(NpuConfig{}, "all fields missing", [](NpuConfig&) {});
   expect_invalid(gemmini, "missing revision",
                  [](NpuConfig& c) { c.isa_revision = IsaRevision::Unspecified; });
