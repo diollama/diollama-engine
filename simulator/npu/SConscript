@@ -1,8 +1,9 @@
 Import('*')
 
 # Built into gem5 when DioLlama/simulator is passed as EXTRAS.
-env.Append(CPPPATH=[Dir('include').srcnode()])
+env.Append(CPPPATH=[Dir('include').srcnode(), Dir('#ext/softfloat').srcnode()])
 
-for src in ['ChromeTrace.cc', 'Device.cc', 'LocalMemory.cc', 'MemoryPort.cc', 'TogsimTrace.cc',
+for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
+            'MemoryPort.cc', 'TogsimTrace.cc',
             'gemmini/GemminiDevice.cc', 'gemmini/LoopConv.cc', 'isa/Decoder.cc']:
     Source('src/' + src)

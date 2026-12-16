@@ -1,11 +1,29 @@
 cmake_minimum_required(VERSION 3.15)
-project(diollama_npu LANGUAGES CXX)
+project(diollama_npu LANGUAGES C CXX)
 
-# ISA-driven NPU model. No third-party dependencies and no forced C++ ABI,
-# so it can be linked into gem5 or built standalone.
+# Standalone builds use the FP16/FP32 subset of gem5's SoftFloat.
+# gem5 itself links its own copy through ext/softfloat/SConscript.
+set(softfloat_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../gem5/ext/softfloat")
+set(softfloat_sources
+    f16_mulAdd.c f32_mulAdd.c f16_to_f32.c f32_to_f16.c f32_lt_quiet.c
+    s_mulAddF16.c s_mulAddF32.c s_roundPackToF16.c s_roundPackToF32.c
+    s_normSubnormalF16Sig.c s_normSubnormalF32Sig.c
+    s_propagateNaNF16UI.c s_propagateNaNF32UI.c
+    s_countLeadingZeros8.c s_countLeadingZeros16.c
+    s_countLeadingZeros32.c s_countLeadingZeros64.c
+    s_shiftRightJam32.c s_shiftRightJam64.c s_shortShiftRightJam64.c
+    softfloat_raiseFlags.c softfloat_state.c
+)
+list(TRANSFORM softfloat_sources PREPEND "${softfloat_dir}/")
+add_library(diollama_softfloat STATIC ${softfloat_sources})
+target_compile_definitions(diollama_softfloat PRIVATE SOFTFLOAT_FAST_INT64)
+target_include_directories(diollama_softfloat PUBLIC "${softfloat_dir}")
+set_target_properties(diollama_softfloat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(diollama_npu STATIC
     src/ChromeTrace.cc
     src/Device.cc
+    src/FloatFormat.cc
     src/LocalMemory.cc
     src/MemoryPort.cc
     src/StandaloneHost.cc
@@ -19,6 +37,7 @@ target_include_directories(diollama_npu PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+target_link_libraries(diollama_npu PUBLIC diollama_softfloat)
 target_compile_features(diollama_npu PUBLIC cxx_std_17)
 
 set_target_properties(diollama_npu PROPERTIES
@@ -33,7 +52,7 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
 
     # Self-contained tests: one executable per file, run by ctest.
     foreach(test_name memory_port_smoke npu_config_smoke npu_decoder_smoke
-                     npu_time_smoke npu_local_memory_smoke
+                     npu_time_smoke npu_local_memory_smoke npu_float_smoke
                      npu_gemmini_smoke)
         add_executable(${test_name} tests/${test_name}.cc)
         target_link_libraries(${test_name} PRIVATE diollama_npu)
