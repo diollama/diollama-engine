@@ -186,7 +186,6 @@ endif
 all: $(TESTS:%=$(OUT)/%) $(LOCAL_TESTS:%=$(OUT)/%)
 ifneq ($(FP),)
 	@echo "Skipped (integer saturation or non-PE reference): $(filter-out $(EXCLUDED) $(TESTS),$(ALL_TESTS)) $(if $(filter 1,$(BAREMETAL)),multicore)"
-	@printf '%s\n' $(TESTS) $(LOCAL_TESTS) > $(OUT)/checks.list
 endif
 
 $(OUT)/%: %.c gemmini_cycles.c $(PARAM_HEADER) | $(OUT)/inc/include
