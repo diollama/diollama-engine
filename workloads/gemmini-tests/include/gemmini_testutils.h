@@ -32,9 +32,16 @@
 static void matmul(elem_t A[DIM][DIM], elem_t B[DIM][DIM], elem_t D[DIM][DIM], full_t C_full[DIM][DIM]) {
   for (size_t r = 0; r < DIM; r++)
     for (size_t c = 0; c < DIM; c++) {
+#ifdef ELEM_T_IS_FLOAT
+      elem_t p = D[r][c];
+      for (size_t k = 0; k < DIM; k++)
+        p = pe_mac(A[r][k], B[k][c], p);
+      C_full[r][c] = decode(p);
+#else
       C_full[r][c] = D[r][c];
       for (size_t k = 0; k < DIM; k++)
         C_full[r][c] += A[r][k]*B[k][c];
+#endif
     }
 }
 
@@ -180,7 +187,11 @@ static void matscale(full_t full[DIM][DIM], elem_t out[DIM][DIM], acc_scale_t sc
 static void matrelu(elem_t in[DIM][DIM], elem_t out[DIM][DIM]) {
   for (size_t r = 0; r < DIM; r++)
     for (size_t c = 0; c < DIM; c++)
+#ifdef ELEM_T_IS_LOWPREC_FLOAT
+      out[r][c] = decode(in[r][c]) > 0 ? in[r][c] : 0;
+#else
       out[r][c] = in[r][c] > 0 ? in[r][c] : 0;
+#endif
 }
 
 static void transpose(elem_t in[DIM][DIM], elem_t out[DIM][DIM]) {
@@ -234,10 +245,7 @@ static int is_equal(elem_t x[DIM][DIM], elem_t y[DIM][DIM]) {
 #ifndef ELEM_T_IS_FLOAT
       if (x[i][j] != y[i][j])
 #else
-      bool isnanx = elem_t_isnan(x[i][j]);
-      bool isnany = elem_t_isnan(y[i][j]);
-
-      if (x[i][j] != y[i][j] && !(isnanx && isnany))
+      if (elem_t_to_elem_t_bits(x[i][j]) != elem_t_to_elem_t_bits(y[i][j]))
 #endif
           return 0;
     }
