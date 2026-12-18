@@ -34,12 +34,16 @@ import argparse
 import json
 import re
 import sys
+from array import array
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from heapq import merge
+from itertools import chain, pairwise
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyze import UNIT_TRACKS, CommandRecords, intersect, length, load_stats, load_trace, stat, union
+from analyze import UNIT_TRACKS, CommandRecords, load_stats, load_trace, stat, union
+from npu_stream import Columns, compact, union_sorted, write_array
 from npu_summary import DMA_OPS, FILENAME, RECORD_LISTS, UNITS, NpuView, load_view, trace_input
 
 LAYER_SUFFIX = re.compile(r"^(.*?)(?:-|_l)(\d+)$")
@@ -162,7 +166,8 @@ def npu_in(view, lo, hi):
         # The unioned lane is sorted by end. Don't scan its full prefix for every op.
         first = bisect_right(spans, lo, key=lambda span: span[1])
         last = bisect_left(spans, hi, lo=first, key=lambda span: span[0])
-        return length(intersect(spans[first:last], [[lo, hi]]))
+        return sum(end - start for i in range(first, last)
+                   if (start := max(spans[i][0], lo)) < (end := min(spans[i][1], hi)))
 
     def overlaps(ranges):
         return any(begin < hi and end > lo for begin, end, _ in ranges)
@@ -178,9 +183,12 @@ def npu_in(view, lo, hi):
         for op in DMA_OPS:
             d = view[op]
             first, last = bisect_left(d["starts"], lo), bisect_left(d["starts"], hi)
-            out[op] = {"us": busy(d["busy"]),
-                       "bytes": sum(b for _, _, b, _ in d["spans"][first:last]),
-                       "requests": sum(n for _, _, _, n in d["spans"][first:last])}
+            size = requests = 0
+            for i in range(first, last):
+                _, _, b, n = d["spans"][i]
+                size += b
+                requests += n
+            out[op] = {"us": busy(d["busy"]), "bytes": size, "requests": requests}
         out["dma_bytes"] = out["DMA_READ"]["bytes"] + out["DMA_WRITE"]["bytes"]
     # No counts at all (old trace) differs from counts missing somewhere: only the latter says where.
     if (view["counts_recorded"] or view["counts_missing"]) and not overlaps(view["counts_missing"]):
@@ -335,22 +343,22 @@ def hardware_perfetto(timeline, origin_us, pid=9100):
     """A timeline's hardware lanes as Perfetto tracks (one per lane, busy intervals) plus a DMA
     bandwidth counter, at origin_us + the lanes' ROI-relative us: the summary a run keeps instead
     of the per-command Gemmini trace."""
-    from studio_timeline import coalesce, rebin
+    from studio_timeline import joined_rows, rebinned
 
     lanes = timeline.get("lanes", {})
-    events = [{"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "Gemmini"}}]
+    yield {"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "Gemmini"}}
     for tid, (key, label) in enumerate(HARDWARE_TRACKS, start=1):
         if not lanes.get(key):
             continue
-        events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": label}})
-        events += [{"ph": "X", "pid": pid, "tid": tid, "name": label, "ts": origin_us + a, "dur": b - a}
-                   for a, b in coalesce(lanes[key], 1.0)]
+        yield {"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": label}}
+        for a, b in joined_rows(lanes[key], 1.0):
+            yield {"ph": "X", "pid": pid, "tid": tid, "name": label, "ts": origin_us + a, "dur": b - a}
     fine = timeline.get("dma_bin_us", DMA_BIN_US)
     factor = max(1, round(10 / fine))
     width = fine * factor
-    events += [{"ph": "C", "pid": pid, "name": "DMA bytes per us", "ts": origin_us + i * width,
-                "args": {"bytes": size / width}} for i, size in rebin(timeline.get("dma", []), factor)]
-    return events
+    for i, size in rebinned(timeline.get("dma", []), factor):
+        yield {"ph": "C", "pid": pid, "name": "DMA bytes per us", "ts": origin_us + i * width,
+               "args": {"bytes": size / width}}
 
 
 def perfetto(r, stats_path, timeline, out):
@@ -373,8 +381,9 @@ def perfetto(r, stats_path, timeline, out):
                                     "shape": n["shape"], "insts": n["insts"]}})
     # The timeline is in us from the first step's start; the tracks above are absolute.
     origin = next((e["ts"] for e in events if e.get("tid") == 1 and e.get("ph") == "X"), 0.0)
-    events += hardware_perfetto(timeline, origin - timeline["steps"][0][0] if timeline.get("steps") else origin)
-    Path(out).write_text(json.dumps(events, separators=(",", ":")))
+    hardware = hardware_perfetto(timeline, origin - timeline["steps"][0][0] if timeline.get("steps") else origin)
+    with Path(out).open("w") as stream:
+        write_array(stream, chain(events, hardware))
 
 
 DMA_BIN_US = 1.0
@@ -438,23 +447,25 @@ def _layer_label(node):
 def hardware_lanes(view, origin, cpu):
     """Shared trace projection: ROI-relative hardware intervals, commands per interval and DMA bandwidth bins."""
     def rel(spans):
-        return [[round(a - origin, 3), round(b - origin, 3)] for a, b in spans]
+        return compact("dd", ([round(a - origin, 3), round(b - origin, 3)] for a, b in spans))
 
     def bins(sizes):
         return [[i, round(v)] for i, v in sorted(sizes.items()) if v >= 0.5]
 
     def commands(lane):
         # A command starts in the interval its own is joined into, so each interval has those from its start on.
-        firsts = [bisect_left(lane["starts"], a) for a, _ in lane["busy"]]
-        return [stop - first for first, stop in zip(firsts, [*firsts[1:], len(lane["starts"])])]
+        starts = lane["starts"]
+        firsts = (bisect_left(starts, a) for a, _ in lane["busy"])
+        counts = (b - a for a, b in pairwise(chain(firsts, [len(starts)])))
+        return array("Q", counts) if isinstance(lane["busy"], Columns) else list(counts)
 
-    lanes = {"cpu": union(cpu)}
+    lanes: dict[str, list | Columns] = {"cpu": union(cpu)}
     if not view:
         return {"lanes": lanes, "dma_bin_us": DMA_BIN_US, "dma": []}
     lanes["npu"] = rel(view["busy"])
     for name in UNITS + DMA_OPS:
         lanes[name] = rel(view[name]["busy"])
-    lanes["waits"] = rel(union([span for spans in view["waits"].values() for span in spans]))
+    lanes["waits"] = rel(union_sorted(merge(*view["waits"].values(), key=lambda row: row[0])))
     dma, written = defaultdict(float), defaultdict(float)
     for op in DMA_OPS:
         ways = (dma, written) if op == "DMA_WRITE" else (dma,)

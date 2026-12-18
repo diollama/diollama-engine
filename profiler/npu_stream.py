@@ -3,7 +3,7 @@
 import json
 from array import array
 from heapq import merge
-from itertools import islice
+from itertools import chain, islice
 
 
 def union_sorted(rows):
@@ -47,18 +47,109 @@ class Columns:
         return zip(*self.columns)
 
     def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
         return tuple(col[index] for col in self.columns)
 
 
-def donor(path):
+def compact_times(rows):
+    it = iter(rows)
+    head = list(islice(it, 8192))
+    return head if len(head) < 8192 else array("d", chain(head, it))
+
+
+def compact(types, rows):
+    """Keep small lanes as native rows, pack large ones for random-access range queries."""
+    it = iter(rows)
+    head = list(islice(it, 8192))
+    if len(head) < 8192:
+        return head
+    return Columns(types, chain(head, it))
+
+
+class _Reader:
+    """Decode the view's two levels of maps, one array element at a time."""
+
+    def __init__(self, src):
+        self.src = src
+        self.decoder = json.JSONDecoder()
+        self.buf = ""
+        self.pos = 0
+
+    def refill(self):
+        chunk = self.src.read(256 * 1024)
+        self.buf = self.buf[self.pos:] + chunk
+        self.pos = 0
+        return bool(chunk)
+
+    def peek(self):
+        while True:
+            if self.pos == len(self.buf) and not self.refill():
+                return ""
+            c = self.buf[self.pos]
+            if not c.isspace():
+                return c
+            self.pos += 1
+
+    def take(self, c):
+        if self.peek() != c:
+            raise json.JSONDecodeError(f"expected {c}", self.buf, self.pos)
+        self.pos += 1
+
+    def value(self):
+        self.peek()
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buf, self.pos)
+            except json.JSONDecodeError:
+                if not self.refill():
+                    raise
+                continue
+            # A number can parse successfully at a buffer boundary, even mid-exponent.
+            if end == len(self.buf) or self.buf[end] in ".eE":
+                if self.refill():
+                    continue
+                raise json.JSONDecodeError("unfinished value", self.buf, self.pos)
+            self.pos = end
+            return value
+
+    def entries(self, opening, closing):
+        self.take(opening)
+        if self.peek() != closing:
+            while True:
+                yield
+                if self.peek() == closing:
+                    break
+                self.take(",")
+        self.take(closing)
+
+    def mapping(self, types=None, *, donor=False):
+        result = {}
+        interval = "ddd" if donor else "dd"
+        channels = {"busy": interval, "waits": interval, "waits_by_hart": interval, "starts": "d", "dma": "ddQQ"}
+        for _ in self.entries("{", "}"):
+            key = self.value()
+            self.take(":")
+            if types:
+                rows = (self.value() for _ in self.entries("[", "]"))
+                result[key] = (compact_times(rows) if types == "d" else
+                               compact(types, map(tuple, rows) if types == "ddQQ" else rows))
+            elif key in channels:
+                result[key] = self.mapping(channels[key])
+            elif self.peek() == "[":
+                result[key] = [self.value() for _ in self.entries("[", "]")]
+            else:
+                result[key] = self.value()
+        return result
+
+
+def read_view(path, *, donor=False):
     with path.open() as src:
-        data = json.load(src)
-    for key, types in (("busy", "ddd"), ("waits", "ddd"), ("waits_by_hart", "ddd"), ("dma", "ddQQ")):
-        for name, rows in data.get(key, {}).items():
-            data[key][name] = Columns(types, rows)
-    for name, times in data["starts"].items():
-        data["starts"][name] = array("d", times)
-    return data
+        reader = _Reader(src)
+        data = reader.mapping(donor=donor)
+        if reader.peek():
+            raise json.JSONDecodeError("extra data", reader.buf, reader.pos)
+        return data
 
 
 class Window:

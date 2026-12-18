@@ -1,13 +1,14 @@
 """Reduce gem5's Chrome trace to the inputs used by the llama report."""
 
 import json
+from array import array
 from collections import defaultdict
 from heapq import merge
 from pathlib import Path
 from typing import TypedDict
 
-from analyze import HART_TID_BASE, LOOP_NAMES, UNIT_TRACKS, CommandRecords, union
-from npu_stream import Window, donor, write_array, write_channels
+from analyze import HART_TID_BASE, LOOP_NAMES, UNIT_TRACKS, CommandRecords
+from npu_stream import Columns, Window, compact, compact_times, read_view, union_sorted, write_array, write_channels
 
 FILENAME = "npu-view.json"
 UNITS = ("LOAD", "EXECUTE", "STORE")
@@ -15,7 +16,7 @@ DMA_OPS = ("DMA_READ", "DMA_WRITE")
 
 
 class NpuView(TypedDict):
-    busy: list[list[float]]
+    busy: list[list[float]] | Columns
     LOAD: dict
     EXECUTE: dict
     STORE: dict
@@ -23,7 +24,7 @@ class NpuView(TypedDict):
     DMA_WRITE: dict
     waits: dict[str, list[list[float]]]
     waits_by_hart: dict[str, list[list[float]]]
-    commands: list[float]
+    commands: list[float] | array
     kernels: list  # LOOP_WS rows, see CommandRecords.result
     conv: list
     work: list
@@ -145,7 +146,7 @@ def merge_summaries(out: Path, shards, missing=()) -> None:
     donors = {}
     for path, shift_ticks, *model in shards:
         if path not in donors:
-            donors[path] = donor(path)
+            donors[path] = read_view(path, donor=True)
             for key in RECORD_LISTS:
                 donors[path].get(key, []).sort(key=_timestamp)
         data = donors[path]
@@ -181,24 +182,30 @@ def merge_summaries(out: Path, shards, missing=()) -> None:
 
 
 def load_view(path: Path) -> NpuView:
-    data = json.loads(path.read_text())
+    data = read_view(path)
     busy, starts, dma = (data[k] for k in ("busy", "starts", "dma"))
     lanes = {name: {"busy": busy[name], "starts": starts[name]} for name in UNITS}
     for name in DMA_OPS:
-        spans = [tuple(span) for span in dma[name]]
-        lanes[name] = {"busy": union([(a, b) for a, b, *_ in spans]),
-                       "starts": [a for a, *_ in spans], "spans": spans}
+        spans = dma[name]
+        lanes[name] = {"busy": compact("dd", union_sorted((a, b) for a, b, *_ in spans)),
+                       "starts": spans.columns[0] if isinstance(spans, Columns) else [a for a, *_ in spans],
+                       "spans": spans}
+    ordered = merge(*(lane["busy"] for lane in lanes.values()), key=lambda row: row[0])
     return {
         "LOAD": lanes["LOAD"],
         "EXECUTE": lanes["EXECUTE"],
         "STORE": lanes["STORE"],
         "DMA_READ": lanes["DMA_READ"],
         "DMA_WRITE": lanes["DMA_WRITE"],
-        "busy": union([span for lane in lanes.values() for span in lane["busy"]]),
-        "commands": sorted(s for values in starts.values() for s in values),
+        "busy": compact("dd", union_sorted(ordered)),
+        "commands": compact_times(merge(*starts.values())),
         "waits": data["waits"],
         "waits_by_hart": data.get("waits_by_hart", {}),
-        **{key: data.get(key, []) for key in RECORD_LISTS},
+        "kernels": data.get("kernels", []),
+        "conv": data.get("conv", []),
+        "work": data.get("work", []),
+        "posts": data.get("posts", []),
+        "placeholders": data.get("placeholders", []),
         "counts_recorded": data.get("counts_recorded", False),
         "counts_missing": data.get("counts_missing", []),
         "trace_missing": data.get("trace_missing", []),

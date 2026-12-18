@@ -8,18 +8,26 @@ from math import ceil, floor, fsum
 from uuid import uuid4
 
 from dio_events import CORE_STATES, CoreState
+from npu_stream import Columns
 
 CoreRow = tuple[float, float, CoreState]
 
 def coalesce(intervals, gap):
     """Join intervals for drawing, not measurement. Exact threshold gaps remain separate."""
-    out = []
+    return list(joined_rows(intervals, gap))
+
+
+def joined_rows(intervals, gap):
+    pending = None
     for a, b in intervals:
-        if out and a - out[-1][1] < gap:
-            out[-1][1] = max(out[-1][1], b)
+        if pending and a - pending[1] < gap:
+            pending[1] = max(pending[1], b)
         else:
-            out.append([a, b])
-    return out
+            if pending:
+                yield pending
+            pending = [a, b]
+    if pending:
+        yield pending
 
 
 def _joined_counts(rows, joined, counts):
@@ -48,8 +56,12 @@ def _lane_profile(rows, joined, width):
 
 
 def rebin(bins, factor):
-    return [[index, sum(size for _, size in group)]
-            for index, group in groupby(bins, lambda row: row[0] // factor)]
+    return list(rebinned(bins, factor))
+
+
+def rebinned(bins, factor):
+    for index, group in groupby(bins, lambda row: row[0] // factor):
+        yield [index, sum(size for _, size in group)]
 
 
 def _hart_overview(rows, width):
@@ -186,6 +198,17 @@ def write_timeline(run, timeline):
     chunks = defaultdict(dict)
 
     def add(group, rows, bounds, name=None, values=None):
+        if isinstance(rows, Columns):
+            # Sorted, disjoint lanes: each chunk intersects a contiguous slice.
+            # Keep only offsets until encoding that chunk, including both seam copies.
+            source = rows if values is None else values
+            for i, row in enumerate(rows):
+                a, b = bounds(row)
+                first = floor(a / width)
+                for index in range(first, max(first + 1, ceil(b / width))):
+                    target = chunks[index].setdefault(group, {})
+                    target.setdefault(name, [source, i, i])[2] = i + 1
+            return
         for row, value in zip(rows, rows if values is None else values, strict=True):
             a, b = bounds(row)
             first = floor(a / width)
@@ -224,9 +247,15 @@ def write_timeline(run, timeline):
     directory = run / f"timeline-detail-{uuid4().hex}"
     directory.mkdir()
     for index, content in chunks.items():
+        for group in ("lanes", "lane_commands"):
+            for name, rows in content.get(group, {}).items():
+                if isinstance(lanes[name], Columns):
+                    source, start, stop = rows
+                    content[group][name] = list(source[start:stop])
         (directory / f"{index}.json.gz").write_bytes(
             gzip.compress(json.dumps(content, separators=(",", ":")).encode(), compresslevel=1),
         )
+        content.clear()
     joined = {key: coalesce(rows, gap) for key, rows in lanes.items()}
     # Stages and parts, like steps and layers, are whole in the index and need no per-window chunk copies.
     overview = {

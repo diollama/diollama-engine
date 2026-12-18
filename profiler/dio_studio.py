@@ -5,7 +5,7 @@ import json
 import shutil
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from itertools import accumulate, pairwise
+from itertools import accumulate, chain, pairwise
 from pathlib import Path
 
 import dio_events
@@ -15,6 +15,7 @@ import sram_energy
 from analyze import length, load_stats, stat, union
 from llama_breakdown import COUNT_KEYS, aggregate, hardware_lanes, hardware_perfetto, npu_in, npu_view
 from npu_summary import trace_input
+from npu_stream import write_array
 from studio_timeline import write_timeline
 
 FORMAT = "diollama"
@@ -533,7 +534,7 @@ def _structure(spans, result, measured, part_spans, view, cores, bounds, scale, 
             else:  # an accepted standalone command cut before it retired
                 t = (holder["ts"] if holder["posted"] is None else holder["posted"]) * to_ticks
                 owned.append((active(holder["hart"], t), t, None, None, True))
-        for row in (*view["conv"], *view["work"]):
+        for row in chain(view["conv"], view["work"]):
             if contributing is None or _inside(contributing, row[TS] * to_ticks):
                 t = posted(row)
                 owned.append((active(row[HART], t), t, counts_of(row, slice(4, 9)),
@@ -1360,7 +1361,6 @@ def write_reports(run: Path, prefix: str, model: Path | None = None, prompt: str
                              step0_baseline=baseline)
     add_text(report, model, prefix, prompt)
     origin = report["roi"]["begin"] * (1e6 / freq)
-    events = hardware_perfetto(timeline, origin)
     if (run / "sampling-status.json").is_file():
         report["sampling"] = json.loads((run / "sampling-status.json").read_text())
     if windows:
@@ -1370,29 +1370,38 @@ def write_reports(run: Path, prefix: str, model: Path | None = None, prompt: str
                               "detailed_pct": 100 * detailed / total}
         timeline["sampling"] = [[(int(w[k]) - report["roi"]["begin"]) * 1e6 / freq for k in ("begin", "end")]
                                 + [w["kind"], w["source"]] for w in windows]
-        events.append({"ph": "M", "name": "thread_name", "pid": 9001, "tid": 0,
-                       "args": {"name": "Layer sampling"}})
-        events.extend({"ph": "X", "pid": 9001, "tid": 0, "ts": origin + a, "dur": b - a,
-                       "name": kind, "args": {"source": source}} for a, b, kind, source in timeline["sampling"])
+    write_timeline(run, timeline)
+    with (run / "perfetto.json").open("w") as stream:
+        write_array(stream, _perfetto(timeline, origin))
+        stream.write("\n")
+    with (run / "report.json").open("w") as stream:
+        json.dump(report, stream, separators=(",", ":"))
+        stream.write("\n")
+
+
+def _perfetto(timeline, origin):
+    yield from hardware_perfetto(timeline, origin)
+    if "sampling" in timeline:
+        yield {"ph": "M", "name": "thread_name", "pid": 9001, "tid": 0, "args": {"name": "Layer sampling"}}
+        for a, b, kind, source in timeline["sampling"]:
+            yield {"ph": "X", "pid": 9001, "tid": 0, "ts": origin + a, "dur": b - a,
+                   "name": kind, "args": {"source": source}}
     pid = 9000
     names = {0: "steps", **{s["hart"] + 1: f'hart {s["hart"]}' for s in timeline["spans"]}}
-    events += [{"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "DioLlama"}}]
-    events += [{"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": name}}
-               for tid, name in names.items()]
+    yield {"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "DioLlama"}}
+    for tid, name in names.items():
+        yield {"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": name}}
     for begin, end, name in timeline["steps"]:
-        events.append({"ph": "X", "pid": pid, "tid": 0, "ts": origin + begin, "dur": end - begin, "name": name})
+        yield {"ph": "X", "pid": pid, "tid": 0, "ts": origin + begin, "dur": end - begin, "name": name}
     for span in timeline["spans"]:
-        events.append({"ph": "X", "pid": pid, "tid": span["hart"] + 1, "name": span["name"],
-                       "ts": origin + span["begin_us"], "dur": span["end_us"] - span["begin_us"]})
+        yield {"ph": "X", "pid": pid, "tid": span["hart"] + 1, "name": span["name"],
+               "ts": origin + span["begin_us"], "dur": span["end_us"] - span["begin_us"]}
     if cores := timeline["lanes"].get("cores"):
         state_pid = 9200
-        events.append({"ph": "M", "name": "process_name", "pid": state_pid, "args": {"name": "Core states"}})
+        yield {"ph": "M", "name": "process_name", "pid": state_pid, "args": {"name": "Core states"}}
         for hart, lane in cores.items():
             tid = int(hart)
-            events.append({"ph": "M", "name": "thread_name", "pid": state_pid, "tid": tid,
-                           "args": {"name": f"hart {hart}"}})
-            events.extend({"ph": "X", "pid": state_pid, "tid": tid, "name": state, "ts": origin + a, "dur": b - a}
-                          for a, b, state in lane)
-    write_timeline(run, timeline)
-    for filename, content in (("perfetto.json", events), ("report.json", report)):
-        (run / filename).write_text(json.dumps(content, separators=(",", ":")) + "\n")
+            yield {"ph": "M", "name": "thread_name", "pid": state_pid, "tid": tid,
+                   "args": {"name": f"hart {hart}"}}
+            for a, b, state in lane:
+                yield {"ph": "X", "pid": state_pid, "tid": tid, "name": state, "ts": origin + a, "dur": b - a}
