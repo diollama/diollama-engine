@@ -477,7 +477,10 @@ def run(a, runner, bench_argv):
     # What one run leaves stays; the segments' traces and checkpoints are merged or spent.
     shutil.rmtree(outdir / "seg" / "cpt", ignore_errors=True)
     shutil.rmtree(outdir / "seg" / "load", ignore_errors=True)
-    for spent in (*(outdir / "seg").glob(f"*/{npu_summary.FILENAME}"), *(outdir / "seg").glob("*/ftrace.*")):
+    if not failed:
+        for spent in (outdir / "seg").glob(f"*/{npu_summary.FILENAME}"):
+            spent.unlink()
+    for spent in (outdir / "seg").glob("*/ftrace.*"):
         spent.unlink()
     progress.set(phase="done", wall_s=round(time.monotonic() - began))
     return failed[0] if failed else 0
