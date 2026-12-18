@@ -12,6 +12,7 @@
  */
 #include "npu/gemmini/GemminiDevice.h"
 #include "npu/FloatFormat.h"
+#include "npu/gemmini/Commands.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -55,43 +56,6 @@ void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits)
             v = int64_t(std::nearbyint(product));
     }
     std::fesetenv(&env);
-}
-
-/* Trace identity of a command: the unit that runs it and its mnemonic. */
-struct TraceId
-{
-    Unit        unit;
-    const char *name;
-};
-
-TraceId trace_id(Funct funct)
-{
-    switch (funct) {
-    case Funct::Mvin:              return {Unit::Load,    "MVIN"};
-    case Funct::Mvin2:             return {Unit::Load,    "MVIN2"};
-    case Funct::Mvin3:             return {Unit::Load,    "MVIN3"};
-    case Funct::Mvout:             return {Unit::Store,   "MVOUT"};
-    case Funct::Preload:           return {Unit::Execute, "PRELOAD"};
-    case Funct::ComputePreloaded:  return {Unit::Execute, "COMPUTE_PRELOADED"};
-    case Funct::ComputeAccumulate: return {Unit::Execute, "COMPUTE_ACCUMULATED"};
-    case Funct::Config:            return {Unit::Config,  "CONFIG"};
-    case Funct::Flush:             return {Unit::Config,  "FLUSH"};
-    case Funct::LoopWs:            return {Unit::Config,  "LOOP_WS"};
-    case Funct::Counter:           return {Unit::Config,  "COUNTER"};
-    case Funct::LoopConvWs:        return {Unit::Config,  "LOOP_CONV_WS"};
-    case Funct::LoopConvConfig1:
-    case Funct::LoopConvConfig2:
-    case Funct::LoopConvConfig3:
-    case Funct::LoopConvConfig4:
-    case Funct::LoopConvConfig5:
-    case Funct::LoopConvConfig6:   return {Unit::Config,  "LOOP_CONV_CONFIG"};
-    case Funct::LoopWsBounds:
-    case Funct::LoopWsAddrsAB:
-    case Funct::LoopWsAddrsDC:
-    case Funct::LoopWsStridesAB:
-    case Funct::LoopWsStridesDC:   return {Unit::Config,  "LOOP_WS_CONFIG"};
-    default:                       return {Unit::Config,  "OTHER"};
-    }
 }
 
 /* Chisel log2Up: bits needed to index @n entries (at least 1). */
@@ -497,7 +461,7 @@ bool GemminiDevice::loop_needs_timing() const
         if (!write && !cmd.rs1)
             continue; // zero writer
         const auto m = isa::decode_matrix_operand(cmd.rs2, layout_);
-        const auto &ld = loads[q.funct == Funct::Mvin ? 0 : q.funct == Funct::Mvin2 ? 1 : 2];
+        const auto &ld = loads[command_spec(q.funct).load_state];
         const auto bits = m.address.is_acc && (write ? m.address.read_full : !ld.shrink) ?
             config_.accumulator_bits : config_.input_bits;
         const uint64_t stride = write ? st.dram_stride_bytes : ld.stride;
@@ -1133,6 +1097,11 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
 {
     Entry e{0, q, Queue::Execute, {}, {}, false, false, false};
     const RawCommand &c = q.command;
+    switch (command_spec(q.funct).kind) {
+    case CommandKind::Load:  e.queue = Queue::Load;  break;
+    case CommandKind::Store: e.queue = Queue::Store; break;
+    default:                                         break;
+    }
 
     auto range = [&](uint64_t reg, uint64_t rows) {
         const auto m = isa::decode_matrix_operand(reg, layout_);
@@ -1153,10 +1122,9 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
     case Funct::Mvin:
     case Funct::Mvin2:
     case Funct::Mvin3: {
-        const uint32_t id     = q.funct == Funct::Mvin ? 0 : q.funct == Funct::Mvin2 ? 1 : 2;
+        const uint32_t id     = command_spec(q.funct).load_state;
         const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
-        e.queue      = Queue::Load;
         e.opa        = range(c.rs2, (blocks ? blocks - 1 : 0) * alloc_block_stride_[id] + m.rows);
         if (!m.address.is_acc) {
             const uint64_t floor = m.address.row < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
@@ -1169,7 +1137,6 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
     case Funct::Mvout: {
         const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
-        e.queue = Queue::Store;
         e.opa   = range(c.rs2, alloc_store_rows_ ? alloc_store_rows_ :
                             (blocks ? blocks - 1 : 0) * config_.dim + m.rows);
         break;
@@ -1366,7 +1333,7 @@ std::vector<UnfinishedCommand> GemminiDevice::unfinished_stores() const
             if (u.command_id == q.command.command_id)
                 return;
         out.push_back({q.command.command_id, q.parent, q.command.hart_id,
-                       trace_id(q.funct).name, q.accepted, q.command.post_tick, reason, false});
+                       command_spec(q.funct).name, q.accepted, q.command.post_tick, reason, false});
     };
     for (const auto *rows : {&store_norm_, &store_scale_, &store_pipe_})
         for (const StoreRow &row : *rows)
@@ -1407,9 +1374,9 @@ void GemminiDevice::reject(const char *reason)
 bool GemminiDevice::start_dma(const Queued &q)
 {
     switch (q.funct) {
-    case Funct::Mvin:  start_mvin(q.command, load_[0]); return true;
-    case Funct::Mvin2: start_mvin(q.command, load_[1]); return true;
-    case Funct::Mvin3: start_mvin(q.command, load_[2]); return true;
+    case Funct::Mvin:
+    case Funct::Mvin2:
+    case Funct::Mvin3: start_mvin(q.command, load_[command_spec(q.funct).load_state]); return true;
     case Funct::Mvout: start_mvout(q.command);         return true;
     default:                                       return false;
     }
@@ -1590,7 +1557,7 @@ void GemminiDevice::mesh_edge()
 void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted,
                                   const Work &work) const
 {
-    const TraceId id = trace_id(q.funct);
+    const CommandSpec &id = command_spec(q.funct);
     CommandEvent e{0, q.command.command_id, q.command.hart_id, id.name,
                    id.unit, stage, faulted, q.parent, q.command.post_tick};
     e.macs        = work.macs;
@@ -1605,7 +1572,7 @@ void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted,
  * geometry it was expanded with. */
 void GemminiDevice::trace_loop(const RunningLoop &loop, bool faulted) const
 {
-    const TraceId id = trace_id(loop.q.funct);
+    const CommandSpec &id = command_spec(loop.q.funct);
     CommandEvent e{0, loop.q.command.command_id, loop.q.command.hart_id, id.name,
                    id.unit, Stage::Retired, faulted, loop.q.parent,
                    loop.q.command.post_tick};

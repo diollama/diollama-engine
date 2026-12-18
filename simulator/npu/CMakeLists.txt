@@ -28,6 +28,7 @@ add_library(diollama_npu STATIC
     src/MemoryPort.cc
     src/StandaloneHost.cc
     src/TogsimTrace.cc
+    src/gemmini/Commands.cc
     src/gemmini/GemminiDevice.cc
     src/gemmini/LoopConv.cc
     src/isa/Decoder.cc
