@@ -58,6 +58,7 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
         target_link_libraries(${test_name} PRIVATE diollama_npu)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endforeach()
+    add_test(NAME npu_ws_partial_rows COMMAND npu_gemmini_smoke --partial-rows)
 
     # Real command streams from the llama.cpp submodule. Skipped (not failed)
     # when the submodule is absent, so the library never depends on llama.cpp.

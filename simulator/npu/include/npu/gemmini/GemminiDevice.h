@@ -385,7 +385,7 @@ private:
 
     isa::MatrixOperand mesh_operand(uint64_t reg) const;
     bool read_tile(isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
-    Tile mesh_product(const Tile &a, const Tile &b, const Tile &d) const;
+    Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
     const Entry *overlapping_preload(const isa::MatrixOperand &tag) const;
     void write_tile(const isa::MatrixOperand &c, const Tile &tile, uint32_t rows, uint32_t shift);
     uint32_t max_blocks(uint32_t elem_bits) const;

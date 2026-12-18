@@ -3043,6 +3043,58 @@ static void fp_ws(Precision fmt, unsigned dim)
     CHECK(rig.host.read_bytes(0x5000, dim * dim * 4) == rig.host.read_bytes(0x7000, dim * dim * 4));
 }
 
+static void ws_partial_rows_match_full_product()
+{
+    constexpr unsigned dim = 16;
+    for (auto fmt : {Precision::Fp16, Precision::Bf16, Precision::Fp32, Precision::Int8}) {
+        const auto c = fmt == Precision::Int8 ? gemmini_d16() : fp_config(fmt, dim);
+        const unsigned bytes = c.element_bytes(), stride = dim * bytes;
+        auto tile = [&](unsigned seed) {
+            if (!c.is_float())
+                return random_matrix(dim, dim, seed, -128, 127);
+            auto m = random_matrix(dim, dim, seed, 0, 0x07ffffff);
+            for (auto &row : m)
+                for (auto &v : row)
+                    v = to_format(fmt, Precision::Fp32, (0x3c000000u + (v >> 1)) |
+                                                        (uint32_t(v & 1) << 31));
+            return m;
+        };
+        for (unsigned rows : {1u, 3u, 4u, 9u, dim - 1}) {
+            const auto a = tile(3 * rows), b = tile(3 * rows + 1), d = tile(3 * rows + 2);
+            // Reference: finish every PE, then discard rows outside the output tag.
+            Matrix full = d;
+            for (unsigned i = 0; i < dim; ++i)
+                for (unsigned j = 0; j < dim; ++j) {
+                    auto &p = full[i][j];
+                    for (unsigned k = 0; k < dim; ++k)
+                        p = c.is_float() ? mac(fmt, p, a[i][k], b[k][j]) : p + a[i][k] * b[k][j];
+                    p = c.is_float() ? to_format(Precision::Fp32, fmt, p) : wrap_signed(p, c.array_output_bits);
+                }
+            full.resize(rows);
+            full.resize(dim, std::vector<int64_t>(dim, 0));
+
+            Rig rig(16, c);
+            rig.config_ex();
+            const uint64_t one = fmt == Precision::Fp16 ? 0x3c00 : FP32_ONE;
+            rig.cmd(0, one << 32 | 0x101, stride);
+            store(rig.host, 0x1000, stride, a, bytes);
+            store(rig.host, 0x2000, stride, b, bytes);
+            store(rig.host, 0x3000, stride, d, bytes);
+            rig.mvin(0x1000, spad(0), dim, dim);
+            rig.mvin(0x2000, spad(dim), dim, dim);
+            rig.mvin(0x3000, spad(2 * dim), dim, dim);
+            rig.preload(spad(dim), dim, dim, acc(0), dim, rows);
+            rig.compute(true, spad(0), dim, dim, spad(2 * dim), dim, dim);
+            rig.config_st(dim * 4);
+            rig.mvout(0x4000, acc(0, false, true), dim, dim);
+            rig.run_clean();
+            CHECK(rig.device.macs_total() == dim * dim * dim);
+            store(rig.host, 0x5000, dim * 4, full, 4);
+            CHECK(rig.host.read_bytes(0x4000, dim * dim * 4) == rig.host.read_bytes(0x5000, dim * dim * 4));
+        }
+    }
+}
+
 static void fp_transfers()
 {
     Rig rig(16, fp_config(Precision::Fp16, 4));
@@ -3120,6 +3172,10 @@ static void run_case(const char *name, void (*body)())
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "--partial-rows") {
+        run_case("ws_partial_rows_match_full_product", ws_partial_rows_match_full_product);
+        return 0;
+    }
     if (argc > 1)
         trace_path = argv[1];
     run_case("mesh_compute_retirement", mesh_compute_retirement);

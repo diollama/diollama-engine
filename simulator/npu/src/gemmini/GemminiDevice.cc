@@ -2503,7 +2503,9 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
             /* rows(A) x cols(A) x cols(B): A is rs1 read transposed. */
             if (!d.address.garbage && !held_.empty())
                 macs_ += uint64_t(d.rows) * d.cols * held_cols_;
-            write_tile(*preload_, mesh_product(a, held_, Tile(next.size(), 0)), config_.dim, 0);
+            if (preload_->cols && preload_->rows)
+                write_tile(*preload_, mesh_product(a, held_, Tile(next.size(), 0), preload_->rows),
+                           config_.dim, 0);
         } else {
             write_tile(*preload_, Tile(next.size(), 0), config_.dim, 0);
         }
@@ -2545,7 +2547,8 @@ const GemminiDevice::Entry *GemminiDevice::overlapping_preload(const MatrixOpera
         nullptr : &*p;
 }
 
-GemminiDevice::Tile GemminiDevice::mesh_product(const Tile &a, const Tile &b, const Tile &d) const
+GemminiDevice::Tile GemminiDevice::mesh_product(const Tile &a, const Tile &b, const Tile &d,
+                                                uint32_t output_rows) const
 {
     const uint32_t dim = config_.dim;
     if (d.empty())
@@ -2556,8 +2559,8 @@ GemminiDevice::Tile GemminiDevice::mesh_product(const Tile &a, const Tile &b, co
             return {};
         return d;
     }
-    Tile result = d;
-    for (uint32_t i = 0; i < dim; ++i)
+    Tile result(std::size_t(output_rows) * dim);
+    for (uint32_t i = 0; i < output_rows; ++i)
         for (uint32_t j = 0; j < dim; ++j) {
             if (config_.is_float()) {
                 // D enters the top PE. Each hop rounds before the next MAC.
@@ -2636,10 +2639,12 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
         const uint32_t rows = feeding_d || exec_.a_transpose || exec_.b_transpose ? dim :
             std::min(dim, std::max<uint32_t>({a.address.garbage ? 1u : a.rows,
                                               b.address.garbage ? 1u : b.rows, 4u}));
-        if (tag)
-            write_tile(*tag, mesh_product(av, held_, bv), rows, 0);
+        // WS drains only this prefix; padded A rows can still contribute D.
+        // Keep the pass length for write_tile, and all PE rows for OS reuse.
+        if (tag && !tag->address.garbage && tag->cols && tag->rows)
+            write_tile(*tag, mesh_product(av, held_, bv, std::min<uint32_t>(rows, tag->rows)), rows, 0);
     } else {
-        held_ = mesh_product(av, bv, held_);
+        held_ = mesh_product(av, bv, held_, dim);
         held_cols_ = 0;                    /* an OS sum, not a weight tile */
         /* Garbage tag: no flush; keep the unshifted result for STAY.
          * A real tag drains with a propagate flip before its RS retires. */
