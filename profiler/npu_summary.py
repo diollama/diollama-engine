@@ -2,10 +2,12 @@
 
 import json
 from collections import defaultdict
+from heapq import merge
 from pathlib import Path
 from typing import TypedDict
 
 from analyze import HART_TID_BASE, LOOP_NAMES, UNIT_TRACKS, CommandRecords, union
+from npu_stream import Window, donor, write_array, write_channels
 
 FILENAME = "npu-view.json"
 UNITS = ("LOAD", "EXECUTE", "STORE")
@@ -125,21 +127,8 @@ def reduce_trace(path: Path, window: tuple[float, float]) -> None:
 RECORD_LISTS = ("kernels", "conv", "work", "posts", "placeholders")
 
 
-def _retime(data, at):
-    """Apply a time transform to every timestamp of the command records; counts stay as recorded."""
-    def move(t):
-        return None if t is None else at(t)
-    for row in data.get("kernels", []):
-        row[:4] = [at(row[0]), at(row[1]), row[2], move(row[3])]
-        row[8] = [[at(a), at(b)] for a, b in row[8]]
-    for row in (*data.get("conv", []), *data.get("work", [])):
-        row[:4] = [at(row[0]), at(row[1]), row[2], move(row[3])]
-    for row in data.get("posts", []):
-        row[0] = at(row[0])
-    for row in data.get("placeholders", []):
-        row["ts"], row["posted"] = at(row["ts"]), move(row["posted"])
-    for row in (*data.get("missing", []), *([data["window"]] if "window" in data else [])):
-        row[:2] = [at(row[0]), at(row[1])]
+def _timestamp(row):
+    return row["ts"] if isinstance(row, dict) else row[0]
 
 
 def merge_summaries(out: Path, shards, missing=()) -> None:
@@ -153,54 +142,42 @@ def merge_summaries(out: Path, shards, missing=()) -> None:
     counts_missing = [[a, b, "shard-missing"] for a, b in missing]
     trace_missing = [list(row) for row in counts_missing]
     all_counts = True
-    found = False
+    donors = {}
     for path, shift_ticks, *model in shards:
-        found = True
-        shift = shift_ticks / 1e6
-        data = json.loads(path.read_text())
-        origin, scale = (model[0] / 1e6, model[1]) if model else (0.0, 1)
-        def at(t):
-            return origin + (t - origin) * scale
-        _retime(data, lambda t: at(t) + shift)
-        if model and model[1] != 1:
-            for key in interval_keys:
-                for spans in data[key].values():
-                    for item in spans:
-                        item[:] = [at(item[0]), at(item[1]), item[2] * scale]
-            for values in data["starts"].values():
-                values[:] = [at(t) for t in values]
-            for spans in data["dma"].values():
-                for item in spans:
-                    item[:2] = [at(t) for t in item[:2]]
+        if path not in donors:
+            donors[path] = donor(path)
+            for key in RECORD_LISTS:
+                donors[path].get(key, []).sort(key=_timestamp)
+        data = donors[path]
+        window = Window(shift_ticks, model)
         for key in RECORD_LISTS:
-            records[key].extend(data.get(key, []))
+            records[key].append(window.records(key, data.get(key, ())))
         if not data.get("counts"):
             all_counts = False
             if "window" in data:
-                counts_missing.append([*data["window"], "no-counts-metadata"])
-        for row in data.get("missing", []):
+                counts_missing.append([*map(window.at, data["window"]), "no-counts-metadata"])
+        for a, b, reason in data.get("missing", []):
+            row = [window.at(a), window.at(b), reason]
             counts_missing.append(row)
             trace_missing.append(list(row))
-        for key in interval_keys:
-            for name, spans in data.get(key, {}).items():
-                merged[key][name].extend([a + shift, (ts + shift) + d] for a, ts, d in spans)
-        for name, starts in data["starts"].items():
-            merged["starts"][name].extend(s + shift for s in starts)
-        for name, spans in data["dma"].items():
-            merged["dma"][name].extend([a + shift, b + shift, size, n] for a, b, size, n in spans)
-    if not found:
+        for key in merged:
+            for name, values in data.get(key, {}).items():
+                merged[key][name].append(window.channel(key, values))
+    if not donors:
         return
-    merged["counts_recorded"] = all_counts and not counts_missing
-    merged["counts_missing"], merged["trace_missing"] = sorted(counts_missing), sorted(trace_missing)
-    for key in RECORD_LISTS:
-        merged[key] = sorted(records[key], key=lambda row: row["ts"] if isinstance(row, dict) else row[0])
-    for key in interval_keys:
-        for name, spans in merged[key].items():
-            merged[key][name] = union(spans)
-    for key in ("starts", "dma"):
-        for values in merged[key].values():
-            values.sort()
-    out.write_text(json.dumps(merged, separators=(",", ":")))
+    pending = out.with_suffix(".json.tmp")
+    with pending.open("w") as stream:
+        stream.write("{")
+        write_channels(stream, merged)
+        stream.write('"counts_recorded":' + json.dumps(all_counts and not counts_missing))
+        for key, rows in (("counts_missing", counts_missing), ("trace_missing", trace_missing)):
+            stream.write(f',"{key}":')
+            write_array(stream, sorted(rows))
+        for key, sources in records.items():
+            stream.write(f',"{key}":')
+            write_array(stream, merge(*sources, key=_timestamp))
+        stream.write("}")
+    pending.replace(out)
 
 
 def load_view(path: Path) -> NpuView:
