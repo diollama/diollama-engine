@@ -67,6 +67,14 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
         CACHE PATH "llama.cpp Gemmini golden command streams")
     file(GLOB gemmini_golden_files "${DIOLLAMA_GEMMINI_GOLDEN_DIR}/*.golden")
 
+    # Behaviour fingerprints: every model change must reproduce these exactly.
+    add_executable(npu_trace_replay tests/npu_trace_replay.cc)
+    target_link_libraries(npu_trace_replay PRIVATE diollama_npu)
+    add_test(NAME npu_trace_replay
+             COMMAND npu_trace_replay --check
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay/baseline.sha256"
+                     ${gemmini_golden_files})
+
     add_executable(npu_decoder_golden_smoke tests/npu_decoder_golden_smoke.cc)
     target_link_libraries(npu_decoder_golden_smoke PRIVATE diollama_npu)
     if(gemmini_golden_files)
