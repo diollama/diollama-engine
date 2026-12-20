@@ -1,0 +1,17 @@
+DioLlama
+Copyright 2026 Jung Youngshin
+
+Developed at Ajou University AISA Lab.
+
+Unless a file states otherwise, the contents of this repository are licensed
+under the Apache License, Version 2.0 (see LICENSE), with these exceptions:
+
+- app/studio/ (DioLlama Studio) is proprietary and is not licensed under the
+  Apache License. See app/studio/LICENSE.
+- Files that carry their own license header (for example the BSD-licensed
+  gem5 integration under simulator/bridge/gem5/) remain under that license.
+- The submodules gem5, llama.cpp and PytorchSim-aisa are separate projects
+  under their own licenses.
+
+Third-party software included in the DioLlama engine image is listed in
+docker/engine-licenses/THIRD_PARTY_NOTICES.md.
