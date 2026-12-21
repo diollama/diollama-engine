@@ -4,7 +4,7 @@
 #include <optional>
 #include <stdexcept>
 
-#include "npu/isa/Isa.h"
+#include "npu/IsaRevision.h"
 
 namespace diollama::npu
 {

@@ -5,7 +5,8 @@
  * same order as isa-contract.md. To check this file against the RTL,
  * compare the tables with that document; the functions only copy fields.
  */
-#include "npu/isa/Decoder.h"
+#include "npu/profiles/gemmini/Isa.h"
+#include "npu/profiles/potal/Isa.h"
 
 #include <algorithm>
 
@@ -147,40 +148,6 @@ uint32_t low_mask(uint32_t bits) noexcept
     return (uint32_t{1} << bits) - 1;
 }
 
-/*
- * canonical_framing - do xd/xs1/xs2/rd match the form software must use?
- *
- *   command                    xd   xs1  xs2  rd
- *   base 0..22 (not 8 on PoTAL) 0    1    1    x0
- *   COUNTER 126                1    1    1    any
- *   PoTAL extension 23..30     1    1    1    any
- *   PoTAL index queue 32..37   1    1    1    not x0
- *   PoTAL LOOP_WS 8            0/1  1    1    x0 when xd = 0
- *
- * xd = 1 means "write a result to rd"; with xd = 0, rd must be x0.
- * The index-queue check runs before the generic extension check because
- * is_potal_extension() is also true for 32..37.
- */
-bool canonical_framing(const RawCommand &cmd, Funct funct,
-                       Architecture arch) noexcept
-{
-    if (!cmd.xs1() || !cmd.xs2())
-        return false;
-    if (!cmd.xd() && cmd.rd() != 0)
-        return false;
-
-    if (funct == Funct::Counter)
-        return cmd.xd();
-    if (is_index_queue_funct(funct))
-        return cmd.xd() && cmd.rd() != 0;
-    if (is_potal_extension(funct))
-        return cmd.xd();
-    if (funct == Funct::LoopWs && arch == Architecture::PoTAL)
-        return true;            /* xd=0 legacy run, xd=1 acknowledged run */
-
-    return !cmd.xd();           /* every other base command: no response  */
-}
-
 } /* anonymous namespace */
 
 LocalAddressLayout LocalAddressLayout::from(const NpuConfig &config)
@@ -194,24 +161,6 @@ LocalAddressLayout LocalAddressLayout::from(const NpuConfig &config)
     layout.spad_bank_rows = config.spad_bank_rows;
     layout.acc_bank_rows  = config.acc_bank_rows();
     return layout;
-}
-
-DecodedCommand decode_command(const RawCommand &cmd, Architecture arch) noexcept
-{
-    if (cmd.opcode() != CUSTOM_OPCODE)
-        return {DecodeStatus::NotAccelerator, Funct::Config};
-
-    const auto funct     = static_cast<Funct>(cmd.funct7());
-    const bool extension = is_potal_extension(funct);
-
-    if (!is_base_funct(funct) && !extension)
-        return {DecodeStatus::UnknownFunct, funct};
-    if (extension && arch != Architecture::PoTAL)
-        return {DecodeStatus::NotInArchitecture, funct};
-    if (!canonical_framing(cmd, funct, arch))
-        return {DecodeStatus::BadFraming, funct};
-
-    return {DecodeStatus::Ok, funct};
 }
 
 /*
@@ -366,3 +315,29 @@ bool decode_flush_skip(uint64_t rs1) noexcept
 }
 
 } /* namespace diollama::npu::isa */
+
+namespace diollama::npu::gemmini
+{
+
+isa::DecodedCommand decode(const RawCommand &cmd) noexcept
+{
+    using isa::DecodeStatus;
+    using isa::Funct;
+
+    if (cmd.opcode() != isa::CUSTOM_OPCODE)
+        return {};
+
+    const auto funct = static_cast<Funct>(cmd.funct7());
+    if (!isa::is_base_funct(funct)) {
+        // A recognized extension faults before any framing check.
+        if (potal::is_extension(static_cast<potal::Funct>(cmd.funct7())))
+            return {DecodeStatus::NotInArchitecture, funct};
+        return {DecodeStatus::UnknownFunct, funct};
+    }
+    // Only COUNTER writes a result to rd.
+    if (!isa::valid_registers(cmd) || cmd.xd() != (funct == Funct::Counter))
+        return {DecodeStatus::BadFraming, funct};
+    return {DecodeStatus::Ok, funct};
+}
+
+} // namespace diollama::npu::gemmini

@@ -14,7 +14,7 @@
 #include <string_view>
 
 #include "npu/Trace.h"
-#include "npu/isa/Isa.h"
+#include "npu/profiles/gemmini/Isa.h"
 
 namespace diollama::npu::gemmini
 {

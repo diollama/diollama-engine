@@ -3,7 +3,7 @@
 #include <vector>
 
 #include "npu/LocalMemory.h"
-#include "npu/isa/Decoder.h"
+#include "npu/profiles/gemmini/Isa.h"
 
 namespace diollama::npu::gemmini
 {

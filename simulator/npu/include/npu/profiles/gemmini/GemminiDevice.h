@@ -50,7 +50,7 @@
 #include "npu/LocalMemory.h"
 #include "npu/NpuConfig.h"
 #include "npu/profiles/gemmini/LoopConvEmitter.h"
-#include "npu/isa/Operands.h"
+#include "npu/profiles/gemmini/Isa.h"
 #include "npu/profiles/gemmini/ControllerTypes.h"
 #include "npu/profiles/gemmini/DmaFabric.h"
 #include "npu/profiles/gemmini/ExecuteController.h"

@@ -16,5 +16,5 @@ for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
             'profiles/gemmini/DatapathHelpers.cc',
             'profiles/gemmini/Emitter.cc',
             'profiles/gemmini/LoopWsEmitter.cc',
-            'isa/Decoder.cc']:
+            'profiles/gemmini/Decoder.cc', 'profiles/potal/Decoder.cc']:
     Source('src/' + src)

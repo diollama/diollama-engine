@@ -42,7 +42,8 @@ add_library(diollama_npu STATIC
     src/profiles/gemmini/DatapathHelpers.cc
     src/profiles/gemmini/Emitter.cc
     src/profiles/gemmini/LoopWsEmitter.cc
-    src/isa/Decoder.cc
+    src/profiles/gemmini/Decoder.cc
+    src/profiles/potal/Decoder.cc
 )
 
 target_include_directories(diollama_npu PUBLIC

@@ -14,7 +14,7 @@
 #include "npu/profiles/gemmini/DatapathHelpers.h"
 #include "npu/profiles/gemmini/Emitter.h"
 #include "npu/profiles/gemmini/Commands.h"
-#include "npu/isa/Decoder.h"
+#include "npu/profiles/gemmini/Isa.h"
 
 #include <algorithm>
 #include <iterator>
@@ -105,7 +105,7 @@ Accept GemminiDevice::accept(const RawCommand &command)
     if (functional_active_)
         return Accept::Stall;
     track_activity();
-    const auto decoded = isa::decode_command(command, Architecture::Gemmini);
+    const auto decoded = gemmini::decode(command);
     if (decoded.status != DecodeStatus::Ok) {
         raise_fault(command.command_id, decode_reason(decoded.status));
         return Accept::Accepted;           /* dropped: no hardware reaction modeled */

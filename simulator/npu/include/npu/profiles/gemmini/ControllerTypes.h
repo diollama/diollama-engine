@@ -9,8 +9,7 @@
 #include "npu/MemoryPort.h"
 #include "npu/Time.h"
 #include "npu/isa/Command.h"
-#include "npu/isa/Isa.h"
-#include "npu/isa/Operands.h"
+#include "npu/profiles/gemmini/Isa.h"
 #include "npu/profiles/gemmini/Footprint.h"
 #include "npu/runtime/RowRange.h"
 
