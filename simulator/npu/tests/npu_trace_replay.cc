@@ -23,6 +23,8 @@
  *   npu_trace_replay --write <digests> [golden...]   record fingerprints
  *   npu_trace_replay --check <digests> [golden...]   exit 1 on any difference
  *   npu_trace_replay --dump <case> [golden...]       print one case's record
+ * Prefix any action with --order for inline callbacks (W before END is a
+ * wakeup, P a memory notification), sparse arrivals, FP and counter cases.
  */
 #include "npu/StandaloneHost.h"
 #include "npu/Trace.h"
@@ -103,15 +105,60 @@ static std::string sha256(const std::string &data)
 
 /* ---- canonical recording -------------------------------------------------- */
 
-class Recorder final : public TraceSink
+class Recorder final : public TraceSink, public DeviceHost
 {
+    StandaloneHost &host;
+    bool            ordered;
+    std::size_t     accepted = 0;
+
 public:
+    Recorder(StandaloneHost &h, bool order) : host(h), ordered(order) {}
+
     std::ostringstream text;
     std::vector<std::pair<uint64_t, uint32_t>> written_ranges;
 
+    /* offer_head appends the accept after try_accept returns. Drain it
+     * before the next observable event, including the final END. */
+    std::ostream &event()
+    {
+        while (ordered && accepted < host.accepts.size())
+            text << "A " << host.accepts[accepted++] << '\n';
+        return text;
+    }
+
+    void schedule_wakeup(Tick when) override
+    {
+        event() << "W " << when << '\n';
+        host.schedule_wakeup(when);
+    }
+
+    void memory_requests_pending(Tick now) override
+    {
+        event() << "P " << now << '\n';
+        host.memory_requests_pending(now);
+    }
+
+    void command_unstalled(Tick now) override
+    {
+        event() << "U " << now << '\n';
+        host.command_unstalled(now);
+    }
+
+    void response_ready(Tick now, uint64_t id, uint64_t value) override
+    {
+        event() << "R " << now << ' ' << id << ' ' << value << '\n';
+        host.response_ready(now, id, value);
+    }
+
+    void model_fault(Tick now, uint64_t id, const char *reason) override
+    {
+        event() << "F " << now << ' ' << id << ' ' << reason << '\n';
+        host.model_fault(now, id, reason);
+    }
+
     void command(const CommandEvent &e) override
     {
-        text << "C " << e.tick << ' ' << e.command_id << ' ' << e.hart_id << ' ' << e.name << ' '
+        event() << "C " << e.tick << ' ' << e.command_id << ' ' << e.hart_id << ' ' << e.name << ' '
              << unsigned(e.unit) << ' ' << unsigned(e.stage) << ' ' << e.faulted << ' '
              << e.parent_id << ' ' << e.post_tick << ' ' << e.macs << ' ' << e.spad_reads << ' '
              << e.spad_writes << ' ' << e.acc_reads << ' ' << e.acc_writes << ' ' << e.conv << ' '
@@ -122,7 +169,7 @@ public:
 
     void memory(const MemoryEvent &e) override
     {
-        text << "M " << e.tick << ' ' << e.request_id << ' ' << e.command_id << ' '
+        event() << "M " << e.tick << ' ' << e.request_id << ' ' << e.command_id << ' '
              << unsigned(e.op) << ' ' << e.address << ' ' << e.size << ' ' << e.done << '\n';
         if (e.op == MemoryOp::Write && e.done)
             written_ranges.emplace_back(e.address, e.size);
@@ -135,6 +182,7 @@ struct Command
 {
     uint32_t funct;
     uint64_t rs1, rs2;
+    uint32_t rd = 0;
 };
 
 struct Program
@@ -254,7 +302,7 @@ static std::vector<Program> golden_programs(const std::string &path)
 }
 
 /* Hand-written programs; addresses are in the low 8 MiB of memory. */
-static std::vector<Program> builtin_programs()
+static std::vector<Program> builtin_programs(bool order)
 {
     std::vector<Program> out;
     const NpuConfig d16 = int8_config(16, 4, 4096, 1024, 64);
@@ -263,32 +311,53 @@ static std::vector<Program> builtin_programs()
         return {0, uint64_t(ws ? 1 : 0) << 2 | uint64_t(a_stride) << 16 | FP32_ONE << 32,
                 uint64_t(1) << 48};
     };
-    auto config_ld = [](uint32_t state, uint64_t stride) -> Command {
-        return {0, 1 | uint64_t(state) << 3 | 1u << 8 | FP32_ONE << 32, stride};
+    auto config_ld = [](uint32_t state, uint64_t stride, uint64_t one = FP32_ONE) -> Command {
+        return {0, 1 | uint64_t(state) << 3 | 1u << 8 | one << 32, stride};
     };
     auto config_st = [](uint32_t stride, uint32_t activation = 0) -> Command {
         return {0, 2 | uint64_t(activation) << 2, stride | FP32_ONE << 32};
     };
 
     /* WS and OS tiles: A, B, D in SPAD, results to SPAD and ACC, both flips. */
-    for (bool ws : {true, false}) {
-        Program p{ws ? "builtin/tiles_ws" : "builtin/tiles_os", d16, {}};
+    auto tiles = [&](const char *name, bool ws, Precision fmt) {
+        Program p{name, d16, {}};
+        if (fmt != Precision::Int8) {
+            p.config.dataflow = Dataflow::WeightStationary;
+            p.config.precision = fmt;
+            p.config.input_bits = p.config.array_output_bits = fmt == Precision::Fp32 ? 32 : 16;
+        }
+        const uint32_t stride = 16 * (p.config.input_bits / 8);
+        const uint64_t one = fmt == Precision::Fp16 ? 0x3c00 : FP32_ONE;
         auto &c = p.commands;
         c.push_back(config_ex(ws));
-        c.push_back(config_ld(0, 16));
-        c.push_back(config_ld(1, 16));
-        c.push_back(config_ld(2, 64));
-        c.push_back(config_st(16));
+        c.push_back(config_ld(0, stride, one));
+        c.push_back(config_ld(1, stride, one));
+        c.push_back(config_ld(2, 64, one));
+        c.push_back(config_st(stride));
         for (uint32_t t = 0; t < 6; ++t) {
             const uint32_t a = 0x100 + 64 * t, b = 0x2000 + 64 * t, d = 0x4000 + 16 * t;
-            c.push_back({2, 0x100000 + 256ull * t, T(a, 16, 16)});
-            c.push_back({1, 0x200000 + 256ull * t, T(b, 16, 16 - t)});
+            const uint64_t offset = 16ull * stride * t;
+            c.push_back({2, 0x100000 + offset, T(a, 16, 16)});
+            c.push_back({1, 0x200000 + offset, T(b, 16, 16 - t)});
             c.push_back({14, 0x300000 + 1024ull * t, T(acc_addr(16 * t), 16, 16)});
             c.push_back({6, T(b, 16, 16 - t), T(t % 2 ? d : acc_addr(16 * t, t % 3 == 0), 16, 16)});
-            c.push_back({uint32_t(t % 2 ? 4 : 5), T(a, 16, 16), T(t % 2 ? GARBAGE : d, 16, 16)});
-            c.push_back({3, 0x400000 + 256ull * t, T(t % 2 ? d : acc_addr(16 * t), 16, 16)});
+            /* Nonzero FP inputs need defined weights on the first pass. */
+            const bool flip = t % 2 || (t == 0 && p.config.is_float());
+            c.push_back({flip ? 4u : 5u, T(a, 16, 16), T(t % 2 ? GARBAGE : d, 16, 16)});
+            c.push_back({3, 0x400000 + offset, T(t % 2 ? d : acc_addr(16 * t), 16, 16)});
         }
         out.push_back(std::move(p));
+    };
+    tiles("builtin/tiles_ws", true, Precision::Int8);
+    tiles("builtin/tiles_os", false, Precision::Int8);
+    if (order) {
+        tiles("builtin/tiles_ws_fp16", true, Precision::Fp16);
+        tiles("builtin/tiles_ws_bf16", true, Precision::Bf16);
+        tiles("builtin/tiles_ws_fp32", true, Precision::Fp32);
+        /* Select LD occupancy, then read it with a load outstanding. */
+        out.push_back({"builtin/counter", d16,
+                       {{126, 1ull << 31 | 1u << 12 | 8, 0, 5}, config_ld(0, 16),
+                        {2, 0x1000, T(0, 16, 16)}, {126, 4, 0, 5}, {126, 0, 0, 5}}});
     }
 
     /* Accumulation into ACC with repeated COMPUTE_ACCUMULATE and a ReLU store. */
@@ -322,6 +391,11 @@ static std::vector<Program> builtin_programs()
                       {20, 0x20000, 0x40000},
                       {21, 0x30000, 0x10000},
                       {15, 0x50100, 0x1}};
+        if (order) {
+            /* Fill the four store slots behind the loop. Its last MVOUT
+             * must unstall the host before the parent retirement trace. */
+            p.commands.insert(p.commands.end(), 4, config_st(16));
+        }
         out.push_back(std::move(p));
     }
     return out;
@@ -329,11 +403,12 @@ static std::vector<Program> builtin_programs()
 
 /* ---- running one case ----------------------------------------------------- */
 
-static std::string run(const Program &program, const char *mode)
+static std::string run(const Program &program, const char *mode, bool order)
 {
     StandaloneHost host(MEMORY_BYTES, 100);
-    GemminiDevice  device(host, program.config, gem5_timing(mode));
-    Recorder       recorder;
+    Recorder       recorder(host, order);
+    DeviceHost    &callbacks = order ? static_cast<DeviceHost &>(recorder) : host;
+    GemminiDevice  device(callbacks, program.config, gem5_timing(mode));
 
     host.attach(device);
     device.set_trace(&recorder);
@@ -351,27 +426,46 @@ static std::string run(const Program &program, const char *mode)
     for (uint64_t base = 0; base < MEMORY_BYTES; base += BUFFER_STRIDE)
         host.write_bytes(base, fill);
 
+    if (program.config.is_float()) {
+        /* The integer fill stops just before the tile operands. Seed both
+         * inputs with 1.0 so the FP stores fingerprint nonzero results. */
+        const auto fmt = program.config.precision;
+        const uint32_t bits = fmt == Precision::Fp16 ? 0x3c00 :
+                              fmt == Precision::Bf16 ? 0x3f80 : FP32_ONE;
+        const unsigned width = program.config.input_bits / 8;
+        std::vector<uint8_t> data(6 * 16 * 16 * width);
+        for (std::size_t i = 0; i < data.size(); ++i)
+            data[i] = uint8_t(bits >> (8 * (i % width)));
+        host.write_bytes(0x100000, data);
+        host.write_bytes(0x200000, data);
+    }
+
+    const bool sparse = std::strcmp(mode, "sparse") == 0;
     uint64_t id = 1;
     for (const Command &c : program.commands) {
         RawCommand raw;
         raw.command_id  = id++;
         raw.instruction = c.funct << 25 | 1u << 13 | 1u << 12 | 0x7b;
+        if (c.rd)
+            raw.instruction |= 1u << 14 | c.rd << 7;
         raw.rs1         = c.rs1;
         raw.rs2         = c.rs2;
-        host.issue(raw, 0);
+        host.issue(raw, sparse ? 1000 * (raw.command_id - 1) + 137 : 0);
     }
     host.run();
 
     std::ostringstream &t = recorder.text;
-    for (Tick a : host.accepts)
-        t << "A " << a << '\n';
-    for (Tick u : host.unstalls)
-        t << "U " << u << '\n';
-    for (const auto &r : host.responses)
-        t << "R " << r.when << ' ' << r.command_id << ' ' << r.value << '\n';
-    for (const auto &f : host.faults)
-        t << "F " << f.when << ' ' << f.command_id << ' ' << f.reason << '\n';
-    t << "END " << host.now() << ' ' << device.quiescent() << '\n';
+    if (!order) {
+        for (Tick a : host.accepts)
+            t << "A " << a << '\n';
+        for (Tick u : host.unstalls)
+            t << "U " << u << '\n';
+        for (const auto &r : host.responses)
+            t << "R " << r.when << ' ' << r.command_id << ' ' << r.value << '\n';
+        for (const auto &f : host.faults)
+            t << "F " << f.when << ' ' << f.command_id << ' ' << f.reason << '\n';
+    }
+    recorder.event() << "END " << host.now() << ' ' << device.quiescent() << '\n';
     for (const auto &[address, size] : recorder.written_ranges) {
         const auto bytes = host.read_bytes(address, size);
         t << "W " << address << ' ' << size << ' ';
@@ -388,32 +482,40 @@ static std::string run(const Program &program, const char *mode)
 
 int main(int argc, char **argv)
 {
+    const bool order = argc > 1 && std::strcmp(argv[1], "--order") == 0;
+    if (order) {
+        --argc;
+        ++argv;
+    }
     if (argc < 3) {
-        std::cerr << "usage: npu_trace_replay --write|--check <digests> | --dump <case> "
+        std::cerr << "usage: npu_trace_replay [--order] --write|--check <digests> | --dump <case> "
                      "[golden...]\n";
         return 2;
     }
     const std::string action = argv[1], target = argv[2];
 
     try {
-        std::vector<Program> programs = builtin_programs();
+        std::vector<Program> programs = builtin_programs(order);
         const bool with_golden = argc > 3;
         for (int i = 3; i < argc; ++i)
             for (auto &p : golden_programs(argv[i]))
                 programs.push_back(std::move(p));
 
         std::map<std::string, std::string> digests;
+        std::vector<const char *> modes{"timed", "serial", "functional"};
+        if (order)
+            modes.push_back("sparse");
         for (const auto &p : programs)
-            for (const char *mode : {"timed", "serial", "functional"}) {
+            for (const char *mode : modes) {
                 const std::string name = p.name + "@" + mode;
                 if (action == "--dump") {
                     if (name == target) {
-                        std::cout << run(p, mode);
+                        std::cout << run(p, mode, order);
                         return 0;
                     }
                     continue;
                 }
-                digests[name] = sha256(run(p, mode));
+                digests[name] = sha256(run(p, mode, order));
             }
         if (action == "--dump") {
             std::cerr << "no case " << target << "\n";

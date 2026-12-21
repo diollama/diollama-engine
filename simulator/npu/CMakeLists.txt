@@ -75,6 +75,10 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
              COMMAND npu_trace_replay --check
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay/baseline.sha256"
                      ${gemmini_golden_files})
+    add_test(NAME npu_trace_replay_order
+             COMMAND npu_trace_replay --order --check
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay/baseline-order.sha256"
+                     ${gemmini_golden_files})
 
     add_executable(npu_decoder_golden_smoke tests/npu_decoder_golden_smoke.cc)
     target_link_libraries(npu_decoder_golden_smoke PRIVATE diollama_npu)
