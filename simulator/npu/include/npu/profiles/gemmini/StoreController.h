@@ -4,7 +4,7 @@
 #include <optional>
 #include <vector>
 
-#include "npu/profiles/gemmini/ControllerTypes.h"
+#include "npu/profiles/gemmini/LocalPortRequests.h"
 
 namespace diollama::npu::gemmini
 {
@@ -19,7 +19,7 @@ public:
     void configure(const RawCommand &cmd);
     const char *start_mvout(Slot &unit, const FootprintContext &ctx) const;
 
-    bool can_accept(int acc_bank, int sp_bank) const;
+    StoreOccupancy occupancy(const StoreRead &read) const;
     void enqueue(Slot &unit, Tick now, int acc_bank, int sp_bank, bool last_block);
     Tick next_edge() const { return store_edge_; }
     bool pending() const {

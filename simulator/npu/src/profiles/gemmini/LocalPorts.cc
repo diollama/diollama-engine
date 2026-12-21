@@ -5,14 +5,52 @@
 namespace diollama::npu::gemmini
 {
 
-bool LocalPorts::blocks_acc_read(Tick now, int bank, uint32_t row, uint64_t bank_rows) const
+std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
 {
+    sp_writes_.expire(now);
+    const auto &writes = sp_writes_.records();
+    const auto &mesh = reads.inputs;
+    // ExecuteController.scala:316-359,424-439: counters advance independently,
+    // at most one ahead. Address arbitration includes padded rows, SRAM reads
+    // do not. Configs.scala:44 and Scratchpad.scala:137-165 give writes priority.
+    int bank[3];
+    std::array<bool, 3> fire;
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto &s = mesh[i];
+        const auto row = i == 2 ? reads.dim - 1 - s.sent : s.sent;
+        const auto &a = s.tile.address;
+        // ExecuteController.same_bank serializes any two ACC operands.
+        bank[i] = a.garbage ? -1 : a.is_acc ? int(reads.spad_banks) :
+            int((a.row + uint64_t(row) * (i ? 1 : reads.a_stride)) /
+                spad_bank_rows_ % reads.spad_banks);
+        fire[i] = s.sent < reads.rows &&
+            (row >= s.tile.rows || writes.empty() || writes.front().edge != now ||
+             int(writes.front().bank) != bank[i]);
+    }
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned j = 0; j < 3; ++j)
+            if (mesh[i].sent > mesh[j].sent ||
+                (j < i && bank[i] >= 0 && bank[i] == bank[j] && mesh[i].sent == mesh[j].sent))
+                fire[i] = false;
+    return fire;
+}
+
+bool LocalPorts::store_read_blocked(Tick now, const StoreRead &read, const StoreOccupancy &held) const
+{
+    // AccumulatorMem.scala:294-310,326-335: one unconsumed response per bank.
+    // Scratchpad.scala:138-166,463-466,496: one SRAM response plus the
+    // configured read pipeline per bank. Padding still needs a metadata slot.
+    if (held.norm_entries >= held.sp_read_delay + 2 ||
+        held.acc_held || held.sp_held >= held.sp_read_delay + 1)
+        return true;
+    if (read.acc_bank < 0)
+        return false;
     // AccumulatorMem.scala:294-310,326-335: RMW owns the read port,
     // and neither pending write register forwards to the same row.
     const auto &writes = acc_writes_.records();
     return std::any_of(writes.begin(), writes.end(), [&](const AccWrite &w) {
-        return (w.accumulate && w.edge == now && int(w.row / bank_rows) == bank) ||
-               (w.row == row && w.edge < now && now <= w.edge + 2 * period_);
+        return (w.accumulate && w.edge == now && int(w.row / read.acc_bank_rows) == read.acc_bank) ||
+               (w.row == read.row && w.edge < now && now <= w.edge + 2 * period_);
     });
 }
 

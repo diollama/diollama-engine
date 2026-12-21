@@ -139,20 +139,17 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
     return nullptr;
 }
 
-bool StoreController::can_accept(int acc_bank, int sp_bank) const
+StoreOccupancy StoreController::occupancy(const StoreRead &read) const
 {
-    bool bank_full = acc_bank >= 0 && std::any_of(store_norm_.begin(), store_norm_.end(),
-        [&](const StoreRow &row) { return row.acc_bank == acc_bank; });
-    if (sp_bank >= 0) {
-        // Scratchpad.scala:138-166,463-466,496: one SRAM response
-        // plus the configured read pipeline per bank.
-        size_t held = 0;
+    const bool acc_held = read.acc_bank >= 0 && std::any_of(store_norm_.begin(), store_norm_.end(),
+        [&](const StoreRow &row) { return row.acc_bank == read.acc_bank; });
+    uint64_t sp_held = 0;
+    if (read.sp_bank >= 0) {
         for (const auto *q : {&store_norm_, &store_scale_, &store_pipe_})
-            held += std::count_if(q->begin(), q->end(),
-                [&](const StoreRow &row) { return row.sp_bank == sp_bank; });
-        bank_full = held >= uint64_t(sp_read_delay_) + 1;
+            sp_held += std::count_if(q->begin(), q->end(),
+                [&](const StoreRow &row) { return row.sp_bank == read.sp_bank; });
     }
-    return !bank_full && store_norm_.size() < uint64_t(sp_read_delay_) + 2;
+    return {acc_held, sp_held, store_norm_.size(), sp_read_delay_};
 }
 
 void StoreController::enqueue(Slot &unit, Tick now, int acc_bank, int sp_bank, bool last_block)

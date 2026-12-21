@@ -26,7 +26,7 @@ public:
     void start_preload(Slot &unit) const;
     void start_compute(Slot &unit);
     /* Advance one nonempty mesh pass by one edge; true on the last input. */
-    bool mesh_edge(Current &x, Tick now, const std::deque<SpWrite> &writes) const;
+    bool mesh_edge(Current &x, Tick now, LocalPorts &ports) const;
 
     /* Report each fault synchronously, including a drain that continues to update state. */
     using Fault = std::function<void(const char *)>;

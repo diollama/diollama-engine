@@ -875,7 +875,7 @@ void GemminiDevice::advance_mesh(Slot &unit)
         schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_));
         return;
     }
-    const bool done = execute_.mesh_edge(x, now(), local_ports_.mesh_writes(now()));
+    const bool done = execute_.mesh_edge(x, now(), local_ports_);
     port_free_[int(Queue::Execute)] = edge_after_cycles(1);
     if (done)
         schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_ + 1));
@@ -1098,10 +1098,9 @@ void GemminiDevice::dma_edge(Slot &unit)
         const auto bank_rows = mem_.acc_rows() / config_.acc_banks;
         const int acc_bank = local_read && x.from_acc ? int(source_row / bank_rows) : -1;
         const int sp_bank = local_read && !x.from_acc ? int(source_row / config_.spad_bank_rows) : -1;
-        // AccumulatorMem.scala:294-310,326-335: one unconsumed response per bank.
-        const bool rmw = acc_bank >= 0 &&
-            local_ports_.blocks_acc_read(now(), acc_bank, source_row, bank_rows);
-        const bool store_ready = !read && store_.can_accept(acc_bank, sp_bank);
+        const StoreRead request{acc_bank, sp_bank, source_row, bank_rows};
+        const bool store_ready = !read &&
+            !local_ports_.store_read_blocked(now(), request, store_.occupancy(request));
         const bool sending = x.row_state == RowState::Sending;
         if (sending)
             count(read ? 9 : 12);
@@ -1109,8 +1108,7 @@ void GemminiDevice::dma_edge(Slot &unit)
             count(read ? 8 : 11);
         if (x.requests_sent == x.requests_total) {
             x.row_state = RowState::Done;   /* single request: one sending_rows tail */
-        } else if (read ? (!stream.owner || x.zero_fill) :
-                          (!rmw && store_ready)) {
+        } else if (read ? (!stream.owner || x.zero_fill) : store_ready) {
             const bool last_block = ++x.requests_sent % x.requests_per_row == 0;
             if (!read) {
                 store_.enqueue(unit, now(), acc_bank, sp_bank, last_block);

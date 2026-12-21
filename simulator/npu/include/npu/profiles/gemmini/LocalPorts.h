@@ -1,12 +1,12 @@
 #pragma once
 
-#include "npu/profiles/gemmini/ControllerTypes.h"
+#include <array>
+
+#include "npu/profiles/gemmini/LocalPortRequests.h"
 #include "npu/runtime/ReservationCalendar.h"
 
 namespace diollama::npu::gemmini
 {
-
-struct SpWrite { Tick edge; uint32_t bank; };
 
 class LocalPorts
 {
@@ -21,13 +21,8 @@ public:
     };
 
     Tick reserve_dma_writes(Tick now, const Request &request);
-    bool blocks_acc_read(Tick now, int bank, uint32_t row, uint64_t bank_rows) const;
-
-    const std::deque<SpWrite> &mesh_writes(Tick now)
-    {
-        sp_writes_.expire(now);
-        return sp_writes_.records();
-    }
+    std::array<bool, 3> mesh_grants(Tick now, const MeshReadSet &reads);
+    bool store_read_blocked(Tick now, const StoreRead &read, const StoreOccupancy &held) const;
 
 private:
     Tick period_;
@@ -35,6 +30,7 @@ private:
     uint32_t spad_bank_rows_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     struct AccWrite { Tick edge; uint32_t row; bool accumulate; };
+    struct SpWrite { Tick edge; uint32_t bank; };
     runtime::ReservationCalendar<AccWrite> acc_writes_;
     runtime::ReservationCalendar<SpWrite> sp_writes_; // single-ported SPAD write priority
 };

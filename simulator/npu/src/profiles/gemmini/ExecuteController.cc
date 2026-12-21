@@ -107,30 +107,10 @@ void ExecuteController::start_compute(Slot &unit)
     unit.cur.mesh_rows = rows;
 }
 
-bool ExecuteController::mesh_edge(Current &x, Tick now, const std::deque<SpWrite> &writes) const
+bool ExecuteController::mesh_edge(Current &x, Tick now, LocalPorts &ports) const
 {
-    // ExecuteController.scala:316-359,424-439: counters advance independently,
-    // at most one ahead. Address arbitration includes padded rows, SRAM reads
-    // do not. Configs.scala:44 and Scratchpad.scala:137-165 give writes priority.
-    int bank[3];
-    bool fire[3];
-    for (unsigned i = 0; i < 3; ++i) {
-        const auto &s = x.mesh[i];
-        const auto row = i == 2 ? config_.dim - 1 - s.sent : s.sent;
-        const auto &a = s.tile.address;
-        // ExecuteController.same_bank serializes any two ACC operands.
-        bank[i] = a.garbage ? -1 : a.is_acc ? int(config_.spad_banks) :
-            int((a.row + uint64_t(row) * (i ? 1 : exec_.a_stride)) /
-                config_.spad_bank_rows % config_.spad_banks);
-        fire[i] = s.sent < x.mesh_rows &&
-            (row >= s.tile.rows || writes.empty() || writes.front().edge != now ||
-             int(writes.front().bank) != bank[i]);
-    }
-    for (unsigned i = 0; i < 3; ++i)
-        for (unsigned j = 0; j < 3; ++j)
-            if (x.mesh[i].sent > x.mesh[j].sent ||
-                (j < i && bank[i] >= 0 && bank[i] == bank[j] && x.mesh[i].sent == x.mesh[j].sent))
-                fire[i] = false;
+    const auto fire = ports.mesh_grants(now,
+        {x.mesh, x.mesh_rows, config_.dim, config_.spad_banks, exec_.a_stride});
     bool done = true;
     for (unsigned i = 0; i < 3; ++i) {
         x.mesh[i].sent += fire[i];
