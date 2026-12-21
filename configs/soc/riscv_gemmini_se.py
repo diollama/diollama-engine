@@ -208,6 +208,7 @@ parser.add_argument("--secondary-binary", default="",
                          "cores take the one program's threads")
 parser.add_argument("--validate-only", action="store_true",
                     help="instantiate, write config.json and exit")
+parser.add_argument("--npu-profile", help="Registered NPU device profile")
 add_gemmini_options(parser)
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)

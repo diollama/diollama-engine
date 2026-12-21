@@ -12,7 +12,6 @@ _FIELDS = (
 
 def add_gemmini_options(parser: ArgumentParser) -> None:
     """Register geometry overrides without duplicating SimObject defaults."""
-    parser.add_argument("--npu-profile", help="Registered NPU device profile")
     geometry = parser.add_argument_group("Gemmini geometry")
     geometry.add_argument(
         "--gemmini-precision", dest="precision",
