@@ -486,6 +486,8 @@ static std::pair<Matrix, uint64_t> single_tile(Dataflow dataflow, bool ws_bit)
     rig.compute(true, spad(0), 16, 16, spad(32), 16, 16);
     rig.mvout(0x7000, acc(0, false, true), 16, 16);
     rig.run_clean();
+    const Device &model = rig.device;
+    CHECK(model.diagnostic("ignored_dataflow_requests") == rig.device.ignored_dataflow_requests());
     return {load(rig.host, 0x7000, 64, 16, 16, 4), rig.device.ignored_dataflow_requests()};
 }
 
@@ -2270,6 +2272,10 @@ static void check_conserved(const Recorder &rec, const GemminiDevice &device)
     CHECK(macs == device.macs_total());
     CHECK(sr == a.spad_reads && sw == a.spad_writes);
     CHECK(ar == a.acc_reads && aw == a.acc_writes);
+    const auto totals = device.work_totals();
+    CHECK(macs == totals.macs);
+    CHECK(sr == totals.rows.spad_reads && sw == totals.rows.spad_writes);
+    CHECK(ar == totals.rows.acc_reads && aw == totals.rows.acc_writes);
 }
 
 /* The JSON line of the X slice of @id, or "" if there is none. */
@@ -2679,6 +2685,8 @@ static void case_store_buffered_at_cut()
     for (const auto &m : t.rec.memory_events)
         CHECK(!(m.command_id == id && m.op == MemoryOp::Write));
     t.writer.mark_unfinished(retire, nullptr, r.device.unfinished_stores());
+    const auto commands = r.device.unfinished_commands();
+    CHECK(commands.size() == 1 && commands.front().command_id == id);
     const auto events = unfinished(t.finish(), id);
     CHECK(events.size() == 1);
     CHECK(has(events[0], "\"reason\":\"store_buffered\"") && has(events[0], "\"name\":\"MVOUT\""));

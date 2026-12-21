@@ -1,4 +1,4 @@
-// Gemmini for workloads/llama/fastforward.py: the same GemminiDevice as gem5, in functional mode
+// NPU for workloads/llama/fastforward.py: the same device as gem5, in functional mode
 // by default (DIOLLAMA_FFG_TIMED=1 selects timed execution). A command runs
 // to completion before ffg_issue returns; DMA addresses are guest virtual addresses translated
 // by the caller (an absent page is a DMA fault; this shim allocates nothing, while gem5's NpuBridge
@@ -15,8 +15,8 @@
 #include <string>
 #include <vector>
 
-#include "npu/Device.h"
-#include "npu/gemmini/GemminiDevice.h"
+#include "npu/profiles/gemmini/GemminiDevice.h"
+#include "npu/runtime/DeviceFactory.h"
 
 namespace npu = diollama::npu;
 
@@ -174,12 +174,14 @@ class Host final : public npu::DeviceHost
 struct Shim
 {
     Host host;
-    npu::gemmini::GemminiDevice device;
+    std::unique_ptr<npu::Device> device;
     uint64_t next_id = 0;
-    Shim(uint8_t *phys, uint64_t size, ffg_translate tr, const npu::NpuConfig &c, const npu::gemmini::GemminiTiming &t)
-        : host(phys, size, tr, t.clock.period), device(host, c, t)
+    Shim(const char *profile, uint8_t *phys, uint64_t size, ffg_translate tr,
+         const npu::ProfileConfig &config, const npu::gemmini::GemminiTiming &t)
+        : host(phys, size, tr, t.clock.period),
+          device(npu::DeviceFactory::instance().create(profile, npu::HostInterface::RoCC, host, config, t))
     {
-        host.device = &device;
+        host.device = device.get();
     }
 };
 
@@ -193,10 +195,11 @@ extern "C" {
 // sp_read_delay, acc_scale_latency, config_cycles, load_commands_in_flight,
 // store_commands_in_flight, ex_in_flight, ex_min_rows, ex_latency_cycles,
 // precision (0 int8, 1 fp32, 2 fp16, 3 bf16), mesh_hop_cycles (0 auto), mesh_output_delay (-1 auto)
-void *ffg_create(const int64_t *p, uint8_t *phys, uint64_t phys_size, ffg_translate tr, char *err, int err_len)
+void *ffg_create_profile(const char *profile, const int64_t *p, uint8_t *phys,
+                         uint64_t phys_size, ffg_translate tr, char *err, int err_len)
 {
-    npu::NpuConfig c;
-    c.isa_revision = npu::IsaRevision::GemminiAisaV1;
+    npu::ProfileConfig config;
+    auto &c = config.geometry;
     c.input_bits = p[0];
     c.array_output_bits = p[1];
     c.accumulator_bits = p[2];
@@ -235,12 +238,16 @@ void *ffg_create(const int64_t *p, uint8_t *phys, uint64_t phys_size, ffg_transl
             throw std::invalid_argument("mesh_output_delay must be -1 or in 0..4294967294");
         t.mesh_hop_cycles = static_cast<uint32_t>(p[27]);
         t.mesh_output_delay = static_cast<uint32_t>(p[28]);
-        c.validate_gemmini();
-        return new Shim(phys, phys_size, tr, c, t);
+        return new Shim(profile ? profile : "", phys, phys_size, tr, config, t);
     } catch (const std::exception &e) {
         std::snprintf(err, err_len, "%s", e.what());
         return nullptr;
     }
+}
+
+void *ffg_create(const int64_t *p, uint8_t *phys, uint64_t phys_size, ffg_translate tr, char *err, int err_len)
+{
+    return ffg_create_profile("gemmini", p, phys, phys_size, tr, err, err_len);
 }
 
 // Run one RoCC command to completion. Returns 1 and sets *rd when the command answers.
@@ -255,7 +262,7 @@ int ffg_issue(void *h, uint32_t inst, uint64_t rs1, uint64_t rs2, uint32_t hart,
     cmd.rs2 = rs2;
     s.host.has_response = false;
     s.host.hart = hart;
-    while (s.device.try_accept(cmd, s.host.now) == npu::Accept::Stall) {
+    while (s.device->try_accept(cmd, s.host.now) == npu::Accept::Stall) {
         s.host.blocked = true;
         while (s.host.blocked && s.host.step()) {
         }

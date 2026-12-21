@@ -5,6 +5,8 @@
 #include "base/logging.hh"
 #include "base/output.hh"
 #include "mem/snoop_filter.hh"
+#include "npu/profiles/gemmini/GemminiDevice.h"
+#include "npu/runtime/DeviceFactory.h"
 #include "sim/core.hh"
 #include "sim/cur_tick.hh"
 #include "sim/sim_exit.hh"
@@ -18,11 +20,13 @@ namespace npu = diollama::npu;
 namespace
 {
 
-npu::NpuConfig
-configFrom(const NpuBridgeParams &p)
+std::unique_ptr<npu::Device>
+makeDevice(npu::DeviceHost &host, const NpuBridgeParams &p, Tick period)
 {
-    npu::NpuConfig c;
-    c.isa_revision      = npu::IsaRevision::GemminiAisaV1;
+    npu::ProfileConfig config;
+    config.precision = p.precision;
+    config.dataflow = p.dataflow;
+    auto &c = config.geometry;
     c.input_bits        = p.input_bits;
     c.array_output_bits = p.array_output_bits;
     c.accumulator_bits  = p.accumulator_bits;
@@ -33,37 +37,7 @@ configFrom(const NpuBridgeParams &p)
     c.acc_rows          = p.acc_rows;
     c.dma_max_bytes     = p.dma_max_bytes;
     c.dma_bus_bits      = p.dma_bus_bits;
-    if (p.precision == "int8")
-        c.precision = npu::Precision::Int8;
-    else if (p.precision == "fp32")
-        c.precision = npu::Precision::Fp32;
-    else if (p.precision == "fp16")
-        c.precision = npu::Precision::Fp16;
-    else if (p.precision == "bf16")
-        c.precision = npu::Precision::Bf16;
-    else
-        fatal("%s: invalid Gemmini configuration: precision must be int8, "
-              "fp32, fp16 or bf16, not '%s'", p.name, p.precision);
-    if (p.dataflow == "both")
-        c.dataflow = npu::Dataflow::Both;
-    else if (p.dataflow == "ws")
-        c.dataflow = npu::Dataflow::WeightStationary;
-    else if (p.dataflow == "os")
-        c.dataflow = npu::Dataflow::OutputStationary;
-    else
-        fatal("%s: invalid Gemmini configuration: dataflow must be both, ws "
-              "or os, not '%s'", p.name, p.dataflow);
-    try {
-        c.validate_gemmini();
-    } catch (const std::invalid_argument &e) {
-        fatal("%s: invalid Gemmini configuration: %s", p.name, e.what());
-    }
-    return c;
-}
 
-npu::gemmini::GemminiTiming
-timingFrom(const NpuBridgeParams &p, Tick period)
-{
     npu::gemmini::GemminiTiming t;
     t.clock                  = npu::Clock{period};
     t.rs_entries_load        = p.rs_entries_load;
@@ -84,7 +58,13 @@ timingFrom(const NpuBridgeParams &p, Tick period)
         fatal("%s: mesh_output_delay must be -1 or nonnegative", p.name);
     t.mesh_hop_cycles = p.mesh_hop_cycles;
     t.mesh_output_delay = static_cast<uint32_t>(p.mesh_output_delay);
-    return t;
+    try {
+        return npu::DeviceFactory::instance().create(
+            p.npu_profile, npu::HostInterface::RoCC, host, config, t);
+    } catch (const std::invalid_argument &e) {
+        fatal("%s: invalid %s configuration: %s", p.name,
+              p.npu_profile == "gemmini" ? "Gemmini" : p.npu_profile, e.what());
+    }
 }
 
 } // anonymous namespace
@@ -96,12 +76,12 @@ NpuBridge::NpuBridge(const Params &p)
       readPort(this, p.system),
       putPort(*this, p.system),
       dmaMinResponseCycles(p.dma_min_response_cycles),
-      device(*this, configFrom(p), timingFrom(p, clockPeriod())),
+      device(makeDevice(*this, p, clockPeriod())),
       stopOnFault(p.stop_on_fault),
       wakeEvent([this] {
                     wakeTicks.erase(wakeTicks.begin(),
                                     wakeTicks.upper_bound(curTick()));
-                    device.run_until(curTick());
+                    device->run_until(curTick());
                     if (!wakeTicks.empty() && !wakeEvent.scheduled())
                         schedule(wakeEvent, *wakeTicks.begin());
                     syncCounters();
@@ -109,7 +89,7 @@ NpuBridge::NpuBridge(const Params &p)
                 }, name() + ".wake")
 {
     stats.dataflowOverrides.functor(
-        [this] { return double(device.ignored_dataflow_requests()); });
+        [this] { return double(device->diagnostic("ignored_dataflow_requests")); });
 }
 
 Port &
@@ -151,7 +131,7 @@ NpuBridge::init()
         registerExitCallback([this] { togsimFile.flush(); });
     }
     if (!traceSinks.empty())
-        device.set_trace(&traceSinks);
+        device->set_trace(&traceSinks);
 }
 
 void
@@ -164,13 +144,14 @@ NpuBridge::preDumpStats()
 void
 NpuBridge::syncCounters()
 {
-    const auto &rows = device.local_memory().accesses();
-    stats.macs += device.macs_total() - synced.macs;
+    const auto totals = device->work_totals();
+    const auto &rows = totals.rows;
+    stats.macs += totals.macs - synced.macs;
     stats.spadReadRows += rows.spad_reads - synced.rows.spad_reads;
     stats.spadWriteRows += rows.spad_writes - synced.rows.spad_writes;
     stats.accReadRows += rows.acc_reads - synced.rows.acc_reads;
     stats.accWriteRows += rows.acc_writes - synced.rows.acc_writes;
-    synced = {device.macs_total(), rows};
+    synced = totals;
 }
 
 void
@@ -179,8 +160,8 @@ NpuBridge::markTraceUnfinished(const std::string &at)
     if (!tracer)
         return;
     auto others = queuedCommands();
-    for (auto &store : device.unfinished_stores())
-        others.push_back(store);
+    for (const auto &command : device->unfinished_commands())
+        others.push_back(command);
     tracer->mark_unfinished(curTick(), at.c_str(), others);
 }
 
@@ -197,7 +178,7 @@ npu::Accept
 NpuBridge::submit(const npu::RawCommand &command, const AddressSpacePtr &space)
 {
     spaces[command.hart_id] = space;
-    const auto accept = device.try_accept(command, curTick());
+    const auto accept = device->try_accept(command, curTick());
     syncCounters();
     return accept;
 }
@@ -228,7 +209,7 @@ NpuBridge::schedule_wakeup(npu::Tick when)
 void
 NpuBridge::memory_requests_pending(npu::Tick)
 {
-    while (auto issued = device.memory_port().take_request())
+    while (auto issued = device->memory_port().take_request())
         startTransfer(std::move(*issued));
 }
 
@@ -364,8 +345,8 @@ NpuBridge::finishTransfer(uint64_t id, npu::MemoryOp op,
     else if (op == npu::MemoryOp::Read)
         response.data = *data;
 
-    device.memory_port().complete(std::move(response));
-    device.on_memory_response(curTick());
+    device->memory_port().complete(std::move(response));
+    device->on_memory_response(curTick());
     syncCounters();
     onDeviceProgress();
 }

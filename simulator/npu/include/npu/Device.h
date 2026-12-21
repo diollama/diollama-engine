@@ -38,7 +38,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
+#include <vector>
 
+#include "npu/LocalMemory.h"
 #include "npu/MemoryPort.h"
 #include "npu/Time.h"
 #include "npu/Trace.h"
@@ -87,6 +90,12 @@ enum class Accept : uint8_t
     Stall,    /* not taken; retry after command_unstalled()        */
 };
 
+struct WorkTotals
+{
+    uint64_t macs = 0;
+    LocalMemory::Accesses rows;
+};
+
 /*
  * Device - base class of every NPU model.
  *
@@ -121,6 +130,11 @@ public:
 
     Tick        now() const noexcept { return now_; }
     MemoryPort &memory_port() noexcept { return memory_; }
+
+    /* Observation only. Profiles without a given counter report zero. */
+    virtual WorkTotals work_totals() const noexcept { return {}; }
+    virtual uint64_t diagnostic(std::string_view) const noexcept { return 0; }
+    virtual std::vector<UnfinishedCommand> unfinished_commands() const { return {}; }
 
     /* Report events to @sink from now on; nullptr turns tracing off. */
     void set_trace(TraceSink *sink) noexcept { trace_ = sink; }

@@ -12,6 +12,7 @@ _FIELDS = (
 
 def add_gemmini_options(parser: ArgumentParser) -> None:
     """Register geometry overrides without duplicating SimObject defaults."""
+    parser.add_argument("--npu-profile", help="Registered NPU device profile")
     geometry = parser.add_argument_group("Gemmini geometry")
     geometry.add_argument(
         "--gemmini-precision", dest="precision",
@@ -34,7 +35,7 @@ def add_gemmini_options(parser: ArgumentParser) -> None:
 def gemmini_overrides(args: Namespace) -> dict[str, int | str]:
     """Pass explicit options and any widths fixed by floating-point precision."""
     overrides = {
-        field: value for field in (*_FIELDS, "dataflow", "precision")
+        field: value for field in (*_FIELDS, "dataflow", "precision", "npu_profile")
         if (value := getattr(args, field)) is not None
     }
     if args.precision in (None, "int8"):

@@ -347,9 +347,19 @@ class Machine:
                  int(g.get("mesh_hop_cycles", 0)), int(g.get("mesh_output_delay", -1))]
         name = "libffgemmini.dylib" if sys.platform == "darwin" else "libffgemmini.so"
         lib = ctypes.CDLL(os.environ.get("DIOLLAMA_FFG_LIBRARY", str(Path(__file__).with_name(name))))
-        lib.ffg_create.restype = ctypes.c_void_p
-        lib.ffg_create.argtypes = [ctypes.POINTER(ctypes.c_int64), ctypes.c_void_p, ctypes.c_uint64, TRANSLATE,
-                                   ctypes.c_char_p, ctypes.c_int]
+        profile = g.get("npu_profile", "gemmini")
+        create = getattr(lib, "ffg_create_profile", None)
+        if create is None:
+            if profile != "gemmini":
+                raise SystemExit(f"Legacy ffg_create only supports gemmini, not {profile!r}")
+            create = lib.ffg_create
+            prefix = ()
+        else:
+            prefix = (profile.encode(),)
+        create.restype = ctypes.c_void_p
+        create.argtypes = ([ctypes.c_char_p] if prefix else []) + [
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_void_p, ctypes.c_uint64, TRANSLATE,
+            ctypes.c_char_p, ctypes.c_int]
         lib.ffg_issue.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32,
                                   ctypes.POINTER(ctypes.c_uint64)]
         lib.ffg_invalidate_translations.argtypes = [ctypes.c_void_p]
@@ -364,7 +374,7 @@ class Machine:
         self._translate = TRANSLATE(lambda va, write: self.ptable.get(va, -1))
         err = ctypes.create_string_buffer(256)
         params = (ctypes.c_int64 * len(vals))(*vals)
-        self.gemmini = lib.ffg_create(params, ctypes.addressof(self._phys_ptr), len(self.phys), self._translate, err, 256)
+        self.gemmini = create(*prefix, params, ctypes.addressof(self._phys_ptr), len(self.phys), self._translate, err, 256)
         if not self.gemmini:
             raise SystemExit(f"Gemmini config: {err.value.decode()}")
         self.lib = lib

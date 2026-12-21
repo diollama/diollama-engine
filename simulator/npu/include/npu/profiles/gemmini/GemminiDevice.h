@@ -147,6 +147,19 @@ public:
      * yet acknowledged (dma_outstanding). One entry per command. */
     std::vector<UnfinishedCommand> unfinished_stores() const;
 
+    WorkTotals work_totals() const noexcept override
+    {
+        return {macs_total(), mem_.accesses()};
+    }
+    uint64_t diagnostic(std::string_view name) const noexcept override
+    {
+        return name == "ignored_dataflow_requests" ? ignored_dataflow_requests() : 0;
+    }
+    std::vector<UnfinishedCommand> unfinished_commands() const override
+    {
+        return unfinished_stores();
+    }
+
 private:
     /* ---- Device hooks ------------------------------------------------- */
     Accept              accept(const RawCommand &command) override;

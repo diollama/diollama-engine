@@ -28,6 +28,8 @@ add_library(diollama_npu STATIC
     src/MemoryPort.cc
     src/StandaloneHost.cc
     src/TogsimTrace.cc
+    src/runtime/DeviceFactory.cc
+    src/profiles/gemmini/Register.cc
     src/profiles/gemmini/Commands.cc
     src/profiles/gemmini/GemminiDevice.cc
     src/profiles/gemmini/LoopConvEmitter.cc
@@ -72,6 +74,33 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endforeach()
     add_test(NAME npu_ws_partial_rows COMMAND npu_gemmini_smoke --partial-rows)
+
+    add_executable(npu_device_profile tests/npu_device_profile.cc tests/test_profile.cc)
+    target_link_libraries(npu_device_profile PRIVATE diollama_npu)
+    add_test(NAME npu_device_profile COMMAND npu_device_profile)
+
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_library(npu_ff_profile SHARED tests/test_profile.cc ../../workloads/llama/ffgemmini.cc)
+    target_link_libraries(npu_ff_profile PRIVATE diollama_npu)
+    set(ff_python "${Python3_EXECUTABLE}")
+    if(APPLE AND CMAKE_CXX_FLAGS MATCHES "-fsanitize=[^ ]*address")
+        # ASan must precede ctypes' dlopen. The framework launcher strips
+        # DYLD_INSERT_LIBRARIES, so start its interpreter directly.
+        execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import sys; print(sys.base_prefix)"
+                        OUTPUT_VARIABLE prefix OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(EXISTS "${prefix}/Resources/Python.app/Contents/MacOS/Python")
+            set(ff_python "${prefix}/Resources/Python.app/Contents/MacOS/Python")
+        endif()
+        execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-resource-dir
+                        OUTPUT_VARIABLE resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    add_test(NAME npu_ff_profile
+             COMMAND "${ff_python}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/ff_profile.py"
+                     "$<TARGET_FILE:npu_ff_profile>")
+    if(resource_dir)
+        set_tests_properties(npu_ff_profile PROPERTIES ENVIRONMENT
+            "DYLD_INSERT_LIBRARIES=${resource_dir}/lib/darwin/libclang_rt.asan_osx_dynamic.dylib")
+    endif()
 
     # Real command streams from the llama.cpp submodule. Skipped (not failed)
     # when the submodule is absent, so the library never depends on llama.cpp.

@@ -14,6 +14,7 @@ class NpuBridge(ClockedObject):
     cxx_exports = [PyBindMethod("markTraceUnfinished"), PyBindMethod("queuedCommandIds")]
 
     system = Param.System(Parent.any, "System whose cores issue commands")
+    npu_profile = Param.String("gemmini", "Registered NPU device profile")
     dma = RequestPort("DMA port into the memory system")
     dma_read = RequestPort("Optional coherent non-allocating Get path")
     dma_put = RequestPort("Optional non-allocating Put to the shared cache")

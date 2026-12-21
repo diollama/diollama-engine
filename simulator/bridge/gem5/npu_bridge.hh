@@ -17,7 +17,6 @@
 #include "npu/ChromeTrace.h"
 #include "npu/Device.h"
 #include "npu/TogsimTrace.h"
-#include "npu/gemmini/GemminiDevice.h"
 #include "params/NpuBridge.hh"
 #include "sim/clocked_object.hh"
 #include "sim/eventq.hh"
@@ -47,7 +46,7 @@ class NpuBridge : public ClockedObject, public diollama::npu::DeviceHost
   protected:
     diollama::npu::Accept submit(const diollama::npu::RawCommand &command,
                                    const AddressSpacePtr &space);
-    bool deviceBusy() const { return !device.quiescent(); }
+    bool deviceBusy() const { return !device->quiescent(); }
     virtual void onDeviceProgress() = 0;
     // Posted commands not yet handed to the device, oldest first.
     virtual std::vector<diollama::npu::UnfinishedCommand> queuedCommands() const
@@ -106,13 +105,9 @@ class NpuBridge : public ClockedObject, public diollama::npu::DeviceHost
             : DmaPort(&owner, sys), bridge(owner) {}
     } putPort;
     const unsigned dmaMinResponseCycles;
-    diollama::npu::gemmini::GemminiDevice device;
+    std::unique_ptr<diollama::npu::Device> device;
     bool stopOnFault;
-    struct WorkTotals
-    {
-        uint64_t macs = 0;
-        diollama::npu::LocalMemory::Accesses rows;
-    } synced;
+    diollama::npu::WorkTotals synced;
 
     std::ofstream traceFile;
     std::ofstream togsimFile;
