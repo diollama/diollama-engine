@@ -5,7 +5,8 @@ env.Append(CPPPATH=[Dir('include').srcnode(), Dir('#ext/softfloat').srcnode()])
 
 for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
             'MemoryPort.cc', 'TogsimTrace.cc',
-            'runtime/DeviceFactory.cc', 'profiles/gemmini/Register.cc',
+            'runtime/DeviceFactory.cc', 'profiles/Builtin.cc',
+            'profiles/gemmini/Register.cc',
             'profiles/gemmini/Commands.cc', 'profiles/gemmini/GemminiDevice.cc',
             'profiles/gemmini/LoopConvEmitter.cc', 'profiles/gemmini/Validation.cc',
             'profiles/gemmini/Footprint.cc', 'profiles/gemmini/IssuePolicy.cc',

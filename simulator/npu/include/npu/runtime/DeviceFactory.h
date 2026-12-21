@@ -49,4 +49,6 @@ private:
     std::map<std::string, DeviceProfile> profiles_;
 };
 
+void register_builtin_profiles(DeviceFactory &factory);
+
 } // namespace diollama::npu

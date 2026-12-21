@@ -29,6 +29,7 @@ add_library(diollama_npu STATIC
     src/StandaloneHost.cc
     src/TogsimTrace.cc
     src/runtime/DeviceFactory.cc
+    src/profiles/Builtin.cc
     src/profiles/gemmini/Register.cc
     src/profiles/gemmini/Commands.cc
     src/profiles/gemmini/GemminiDevice.cc

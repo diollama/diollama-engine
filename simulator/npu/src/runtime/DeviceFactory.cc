@@ -5,12 +5,10 @@
 namespace diollama::npu
 {
 
-namespace gemmini { void register_profile(DeviceFactory &); }
-
 DeviceFactory::DeviceFactory()
 {
     /* An explicit reference also pulls the registration out of static archives. */
-    gemmini::register_profile(*this);
+    register_builtin_profiles(*this);
 }
 
 DeviceFactory &DeviceFactory::instance()
