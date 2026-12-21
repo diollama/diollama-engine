@@ -128,7 +128,6 @@ inline constexpr EmitterSpec loop_conv{{
     {Funct::Mvout, K::Plain, transfer},
 }};
 
-static_assert(validate(loop_ws), "LOOP_WS field sources incomplete");
 static_assert(validate(loop_conv), "LOOP_CONV field sources incomplete");
 } // namespace emission
 

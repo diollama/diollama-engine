@@ -56,6 +56,7 @@
 #include "npu/profiles/gemmini/Footprint.h"
 #include "npu/profiles/gemmini/IssuePolicy.h"
 #include "npu/profiles/gemmini/LoadController.h"
+#include "npu/profiles/gemmini/LoopWsEmitter.h"
 #include "npu/profiles/gemmini/StoreController.h"
 
 namespace diollama::npu::gemmini
@@ -156,14 +157,7 @@ private:
                store_.pending() || !dma_.write_acks().empty();
     }
 
-    /* LOOP_WS_CONFIG_* registers (RTL LoopMatmul loop_being_configured). */
-    struct LoopConfig
-    {
-        isa::LoopWsBounds bounds;
-        uint64_t a = 0, b = 0, d = 0, c = 0;              /* DRAM bases    */
-        uint64_t a_stride = 0, b_stride = 0;               /* elements      */
-        uint64_t d_stride = 0, c_stride = 0;
-    };
+    using LoopConfig = LoopWsEmitter::LoopConfig;
 
     struct RunningLoop
     {
@@ -182,7 +176,6 @@ private:
     void  run_functional(std::optional<Queued> first = std::nullopt);
     void  submit_functional_dma(Slot &unit);
     void  functional_memory_responded(Slot &unit);
-    void  expand_loop_ws(const Queued &q);
     void  expand_loop_conv(const Queued &q);
     void  do_counter(const RawCommand &cmd);
     static bool event_active(uint8_t event, bool ld, bool st, bool ex);
@@ -254,13 +247,11 @@ private:
     std::optional<Slot> functional_unit_;
     bool functional_active_ = false;
 
-    LoopConfig                                loop_;
+    LoopWsEmitter                             loop_ws_;
     std::deque<Queued>                        generated_;   /* not yet in RS */
     std::optional<Tick>                      feed_event_;
     Tick                                     alloc_free_ = 0;
     std::unordered_map<uint64_t, RunningLoop> loops_;       /* by LOOP_WS id */
-    uint64_t                                  loops_started_ = 0;
-    uint64_t                                  c_partition_   = 0;
     uint64_t                                  next_internal_ = 1;
 
     /* Six architectural LOOP_CONV configuration pairs, packed as in

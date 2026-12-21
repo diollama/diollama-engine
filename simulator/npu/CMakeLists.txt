@@ -39,6 +39,7 @@ add_library(diollama_npu STATIC
     src/profiles/gemmini/ExecuteController.cc
     src/profiles/gemmini/DatapathHelpers.cc
     src/profiles/gemmini/Emitter.cc
+    src/profiles/gemmini/LoopWsEmitter.cc
     src/isa/Decoder.cc
 )
 
