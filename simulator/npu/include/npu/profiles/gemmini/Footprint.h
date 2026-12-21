@@ -33,6 +33,8 @@ struct AllocationState
     void apply_config(const RawCommand &cmd, const FootprintContext &ctx);
 };
 
+/* Queue selection does not depend on allocation-time operand ranges. */
+Queue command_queue(const CommandSpec &spec, const RawCommand &cmd);
 Footprint evaluate_footprint(const CommandSpec &spec, const RawCommand &cmd,
                              const AllocationState &state, const FootprintContext &ctx);
 

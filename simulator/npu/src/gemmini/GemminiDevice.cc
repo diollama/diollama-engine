@@ -494,10 +494,12 @@ void GemminiDevice::feed()
         // LoopMatmul.scala:831-846,866-870: a full EX partition
         // deasserts *its* valid, not the independent load FSM's valid.
         // Preserve LD order and do not cross an unpublished operand hazard.
-        if (!allocated && !timing_.serial && make_entry(*grant).queue != Queue::Load) {
-            auto ld = std::find_if(grant, generated_.end(), [&](const Queued &cmd) {
-                return make_entry(cmd).queue == Queue::Load;
-            });
+        // Only the hazard check below needs the operands of skipped commands.
+        auto is_load = [](const Queued &q) {
+            return command_queue(command_spec(q.funct), q.command) == Queue::Load;
+        };
+        if (!allocated && !timing_.serial && !is_load(*grant)) {
+            auto ld = std::find_if(grant, generated_.end(), is_load);
             if (ld != generated_.end()) {
                 const auto e = make_entry(*ld);
                 std::optional<isa::ConfigStFields> future_store_config;

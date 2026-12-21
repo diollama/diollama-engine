@@ -40,26 +40,29 @@ void AllocationState::apply_config(const RawCommand &cmd, const FootprintContext
     }
 }
 
+Queue command_queue(const CommandSpec &spec, const RawCommand &cmd)
+{
+    switch (spec.footprint.queue) {
+    case QueueRule::Execute: return Queue::Execute;  /* unlisted commands fault at start */
+    case QueueRule::Load:    return Queue::Load;
+    case QueueRule::Store:   return Queue::Store;
+    case QueueRule::ConfigKind:
+        switch (isa::decode_config_kind(cmd.rs1)) {
+        case ConfigKind::Execute: return Queue::Execute;
+        case ConfigKind::Load:    return Queue::Load;
+        default:                  return Queue::Store;  /* ST/NORM */
+        }
+    }
+    return Queue::Execute;
+}
+
 /* ReservationStation.scala: op1 / op2 / dst, then opa / opb.
  * A garbage operand has no range and never conflicts. */
 Footprint evaluate_footprint(const CommandSpec &spec, const RawCommand &cmd,
                              const AllocationState &state, const FootprintContext &ctx)
 {
     const auto &fp = spec.footprint;
-    Queue queue = Queue::Execute;          /* unlisted commands fault at start */
-    switch (fp.queue) {
-    case QueueRule::Execute: break;
-    case QueueRule::Load:    queue = Queue::Load;  break;
-    case QueueRule::Store:   queue = Queue::Store; break;
-    case QueueRule::ConfigKind:
-        switch (isa::decode_config_kind(cmd.rs1)) {
-        case ConfigKind::Execute: break;
-        case ConfigKind::Load:    queue = Queue::Load;  break;
-        default:                  queue = Queue::Store; break;  /* ST/NORM */
-        }
-        break;
-    }
-
+    const auto queue = command_queue(spec, cmd);
     const auto dim = ctx.config.dim;
     auto range = [&](const OperandSpec &op) -> runtime::RowRange {
         if (op.extent == Extent::None)
