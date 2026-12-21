@@ -60,6 +60,8 @@ struct FootprintSpec
     OperandSpec opb{};          /* second source */
 };
 
+enum class WsRegister : uint8_t { Bounds, AddrsAB, AddrsDC, StridesAB, StridesDC };
+
 struct CommandSpec
 {
     isa::Funct  funct;
@@ -68,6 +70,9 @@ struct CommandSpec
     CommandKind kind;
     uint8_t     load_state;     /* CONFIG_LD state; Load kind only */
     FootprintSpec footprint{};
+    bool        flip = false;                /* Compute: switch PE banks */
+    WsRegister  ws_register = WsRegister::Bounds; /* LoopWsConfig */
+    uint8_t     conv_register = 0;           /* LoopConvConfig */
 };
 
 /* The row for @funct; an unlisted funct gets kind Unknown, name "OTHER". */

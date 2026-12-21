@@ -9,10 +9,6 @@
 namespace diollama::npu::gemmini
 {
 
-/* EX and ST have separate controls but share the small ACC read path. */
-void narrow_fp_acc(std::vector<int64_t> &row, Precision precision, uint32_t activation,
-                   uint32_t scale_bits);
-
 class StoreController
 {
 public:

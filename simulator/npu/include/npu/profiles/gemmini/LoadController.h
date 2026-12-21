@@ -9,10 +9,6 @@
 namespace diollama::npu::gemmini
 {
 
-/* Shared with MVOUT, EX and loop expansion. */
-uint32_t dma_max_blocks(const NpuConfig &config, uint32_t elem_bits);
-void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits);
-
 class LoadController
 {
 public:

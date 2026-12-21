@@ -1,41 +1,9 @@
 #include "npu/profiles/gemmini/LoadController.h"
 #include "npu/FloatFormat.h"
-
-#include <cfenv>
-#include <cmath>
-#include <cstring>
+#include "npu/profiles/gemmini/DatapathHelpers.h"
 
 namespace diollama::npu::gemmini
 {
-
-/* DIM-wide blocks one DMA move may carry (RTL: MAX_BLOCK_LEN, at least 1). */
-uint32_t dma_max_blocks(const NpuConfig &config, uint32_t elem_bits)
-{
-    const auto block_bytes = packed_bytes(config.dim, elem_bits);
-    return std::max<uint32_t>(1, uint32_t(config.dma_max_bytes / block_bytes));
-}
-
-/* Configs.scala mvin_scale_args / acc_scale_args: convert to fp32, FMA
- * with +0, round to even, then saturate to the narrow port's width.
- * RecFNToIN also returns signed limits for infinities, and max for NaN. */
-void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits)
-{
-    float scale;
-    std::memcpy(&scale, &scale_bits, sizeof scale);
-    std::fenv_t env;
-    std::feholdexcept(&env);
-    std::fesetround(FE_TONEAREST);
-    for (auto &v : elems) {
-        const float product = std::fma(float(v), scale, 0.0f);
-        if (std::isnan(product) || product >= float(signed_max(bits)))
-            v = signed_max(bits);
-        else if (product <= float(signed_min(bits)))
-            v = signed_min(bits);
-        else
-            v = int64_t(std::nearbyint(product));
-    }
-    std::fesetenv(&env);
-}
 
 const char *LoadController::configure(const RawCommand &cmd, const FootprintContext &ctx)
 {

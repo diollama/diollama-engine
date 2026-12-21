@@ -1,5 +1,5 @@
 #include "npu/profiles/gemmini/StoreController.h"
-#include "npu/profiles/gemmini/LoadController.h"
+#include "npu/profiles/gemmini/DatapathHelpers.h"
 #include "npu/FloatFormat.h"
 
 #include <algorithm>
@@ -16,17 +16,6 @@ void StoreController::configure(const RawCommand &cmd)
     store_.config     = f;
     if (f.acc_scale_bits != SCALE_KEEP)
         store_.acc_scale_bits = f.acc_scale_bits;
-}
-
-void narrow_fp_acc(std::vector<int64_t> &row, Precision precision, uint32_t activation,
-                   uint32_t scale_bits)
-{
-    for (auto &v : row) {
-        if (activation == 1)
-            v = relu(Precision::Fp32, v);
-        const auto scaled = scale(Precision::Fp32, v, Precision::Fp32, scale_bits);
-        v = to_format(precision, Precision::Fp32, scaled);
-    }
 }
 
 /*

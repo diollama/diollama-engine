@@ -7,44 +7,6 @@ namespace diollama::npu::gemmini
 
 using isa::ConfigKind;
 
-/* Chisel log2Up: bits needed to index @n entries (at least 1). */
-uint32_t log2_up(uint64_t n)
-{
-    uint32_t bits = 1;
-    while ((uint64_t{1} << bits) < n)
-        ++bits;
-    return bits;
-}
-
-/* CONFIG_LD block stride and CONFIG_EX A/C strides share this width
- * (GemminiConfigs.scala:166-169). */
-uint16_t FootprintContext::narrow_local_stride(uint16_t stride) const
-{
-    const uint32_t bits = std::min<uint32_t>(
-        16, std::max(log2_up(mem.acc_rows()), log2_up(mem.spad_rows())));
-    return uint16_t(stride & ((1u << bits) - 1));
-}
-
-bool FootprintContext::configured_ws(bool requested) const noexcept
-{
-    switch (config.dataflow) {
-    case Dataflow::WeightStationary: return true;
-    case Dataflow::OutputStationary: return false;
-    case Dataflow::Both:             break;
-    }
-    return requested;
-}
-
-isa::MatrixOperand FootprintContext::mesh_operand(uint64_t reg) const
-{
-    auto m = isa::decode_matrix_operand(reg, layout);
-    /* EX:154-168 slices log2Up(DIM+1) bits, not all 16 bits of each
-     * software field. DIM is a power of two. */
-    m.rows &= 2 * config.dim - 1;
-    m.cols &= 2 * config.dim - 1;
-    return m;
-}
-
 void AllocationState::apply_config(const RawCommand &cmd, const FootprintContext &ctx)
 {
     /* Later operand ranges see this CONFIG's strides (RTL: config regs). */

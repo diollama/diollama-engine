@@ -52,6 +52,7 @@
 #include "npu/isa/Operands.h"
 #include "npu/profiles/gemmini/ControllerTypes.h"
 #include "npu/profiles/gemmini/DmaFabric.h"
+#include "npu/profiles/gemmini/ExecuteController.h"
 #include "npu/profiles/gemmini/Footprint.h"
 #include "npu/profiles/gemmini/IssuePolicy.h"
 #include "npu/profiles/gemmini/LoadController.h"
@@ -132,11 +133,11 @@ public:
     /* Simulator diagnostics, not architectural COUNTER events. */
     uint64_t ignored_training_conv_commands() const noexcept { return ignored_training_conv_commands_; }
     uint64_t ignored_activation_commands() const noexcept { return ignored_activation_commands_; }
-    uint64_t ignored_dataflow_requests() const noexcept { return ignored_dataflow_requests_; }
+    uint64_t ignored_dataflow_requests() const noexcept { return execute_.ignored_dataflow_requests(); }
 
     /* Useful MACs of every product computed so far (COMPUTE and the
      * consecutive-WS-PRELOAD product). Observation only. */
-    uint64_t macs_total() const noexcept { return macs_; }
+    uint64_t macs_total() const noexcept { return execute_.macs_total(); }
 
     /* Retired stores whose data has not all reached memory: rows still
      * buffered before submission (store_buffered) or write requests not
@@ -154,22 +155,6 @@ private:
         return functional_active_ || !rs_.empty() || !generated_.empty() || !loops_.empty() ||
                store_.pending() || !dma_.write_acks().empty();
     }
-
-    /* ---- architectural state set by CONFIG ---------------------------- */
-    struct ExecState
-    {
-        bool     valid             = false;
-        bool     weight_stationary = false;
-        bool     a_transpose       = false;
-        bool     b_transpose       = false;
-        uint8_t  activation        = 0;
-        uint32_t shift             = 0;
-        uint32_t scale_bits        = 0;
-        uint16_t a_stride          = 0;
-        uint16_t c_stride          = 0;
-    };
-
-    using Tile = std::vector<int64_t>;     /* row-major, zero-padded to DIM */
 
     /* LOOP_WS_CONFIG_* registers (RTL LoopMatmul loop_being_configured). */
     struct LoopConfig
@@ -211,7 +196,7 @@ private:
     void start_unit(Slot &unit);
     bool start_dma(Slot &unit);
     void apply_command(Slot &unit);
-    void mesh_edge(Slot &unit);
+    void advance_mesh(Slot &unit);
     void finish_unit(Slot &unit);
     void trace_command(const Queued &q, Stage stage, bool faulted = false,
                        const Work &work = {}) const;
@@ -237,15 +222,6 @@ private:
                               uint32_t row, uint32_t first_block);
 
     void do_config(Slot &unit);
-    void do_preload(Slot &unit);
-    void do_compute(Slot &unit, bool flip);
-
-    bool read_tile(Slot &unit, isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
-    Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
-    const Entry *overlapping_preload(const Slot &unit, const isa::MatrixOperand &tag) const;
-    void write_tile(Slot &unit, const isa::MatrixOperand &c, const Tile &tile,
-                    uint32_t rows, uint32_t shift);
-    uint32_t max_blocks(uint32_t elem_bits) const;
 
     NpuConfig               config_;
     GemminiTiming           timing_;
@@ -255,19 +231,10 @@ private:
 
     LoadController           load_;
     StoreController          store_;
-    ExecState                exec_;
-    std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */
-    std::optional<isa::MatrixOperand> os_delayed_; /* OS tag lags WS by one pass */
-    bool                     fused_preload_ = false;
-    Tile                     held_, incoming_;    /* active / propagating PE banks;
-                                                     empty = no defined contents */
-    uint32_t                 held_cols_ = 0, incoming_cols_ = 0; /* WS weight tile
-                                                     columns (0: none), MAC count only */
-    uint64_t                 macs_ = 0;
     Work                     functional_work_{};  /* functional command in DMA */
-    bool                     flush_flip_ = false;
 
     Station                 rs_;               /* accepted, not completed */
+    ExecuteController       execute_;
     IssuePolicy             issue_;
     /* Fixed after construction: Stream::owner and DReturn::unit point into this vector. */
     std::vector<Slot>       units_;
@@ -281,11 +248,9 @@ private:
     };
     StreamCounters read_stats_, write_stats_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
-    struct AccReadUse { Tick edge; uint32_t bank; };
     struct AccWrite { Tick edge; uint32_t row; bool accumulate; };
     std::deque<AccWrite> acc_writes_;
-    std::deque<AccReadUse> sp_writes_; // single-ported SPAD write priority
-    uint64_t covered_preload_ = 0; /* seq of PRELOAD fed by a mul_pre pass */
+    std::deque<SpWrite> sp_writes_; // single-ported SPAD write priority
     std::optional<Slot> functional_unit_;
     bool functional_active_ = false;
 
@@ -309,7 +274,6 @@ private:
     uint64_t conv_c_partition_ = 0;
     uint64_t ignored_training_conv_commands_ = 0;
     uint64_t ignored_activation_commands_ = 0;
-    uint64_t ignored_dataflow_requests_ = 0;
 
     AllocationState allocation_;
     FootprintContext footprint_context() const { return {config_, mem_, layout_}; }

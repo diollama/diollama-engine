@@ -1,0 +1,127 @@
+#pragma once
+
+#include <functional>
+
+#include "npu/profiles/gemmini/IssuePolicy.h"
+
+namespace diollama::npu::gemmini
+{
+
+struct SpWrite { Tick edge; uint32_t bank; };
+
+class ExecuteController
+{
+public:
+    ExecuteController(const NpuConfig &config, LocalMemory &mem, const isa::LocalAddressLayout &layout,
+                      const Station &rs, uint32_t min_rows, bool serial)
+        : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial) {}
+
+    bool weight_stationary() const noexcept { return exec_.weight_stationary; }
+    uint64_t macs_total() const noexcept { return macs_; }
+    uint64_t ignored_dataflow_requests() const noexcept { return ignored_dataflow_requests_; }
+    bool awaiting_compute(uint64_t seq) const
+    {
+        return seq == pending_preload_ || seq == delayed_preload_;
+    }
+
+    void start_preload(Slot &unit) const;
+    void start_compute(Slot &unit);
+    /* Advance one nonempty mesh pass by one edge; true on the last input. */
+    bool mesh_edge(Current &x, Tick now, std::deque<SpWrite> &writes) const;
+
+    /* Report each fault synchronously, including a drain that continues to update state. */
+    using Fault = std::function<void(const char *)>;
+    void configure(const RawCommand &cmd, const Fault &fault);
+    void do_preload(const Slot &unit, const Fault &fault);
+    void do_compute(const Slot &unit, bool flip, const Fault &fault);
+
+    /* A PRELOAD can outlive its slot. Retire each tag through the device
+     * at the point its dependency clears, before processing the next tag. */
+    template<class Complete>
+    void finish(CommandKind kind, uint64_t seq, bool faulted, Complete complete)
+    {
+        const bool compute = kind == CommandKind::Compute;
+        const bool os_delayed = os_delayed_.has_value();
+        if (kind == CommandKind::Config) {
+            for (auto *id : {&pending_preload_, &delayed_preload_}) {
+                if (*id)
+                    complete(**id);
+                id->reset();
+            }
+        }
+        if (delayed_preload_ && (compute || (kind == CommandKind::Preload && !os_delayed))) {
+            complete(*delayed_preload_);
+            delayed_preload_.reset();
+        }
+        if (kind == CommandKind::Preload && !serial_) {
+            if (pending_preload_) {
+                if (os_delayed) {
+                    if (delayed_preload_)
+                        complete(*delayed_preload_);
+                    delayed_preload_ = pending_preload_;
+                } else
+                    complete(*pending_preload_);
+            }
+            pending_preload_.reset();
+            if (!faulted)
+                pending_preload_ = seq;
+            else
+                complete(seq);
+        } else {
+            if (compute && pending_preload_) {
+                if (os_delayed)
+                    delayed_preload_ = pending_preload_;
+                else
+                    complete(*pending_preload_);
+                pending_preload_.reset();
+            }
+            complete(seq);
+        }
+    }
+
+private:
+    struct ExecState
+    {
+        bool     valid             = false;
+        bool     weight_stationary = false;
+        bool     a_transpose       = false;
+        bool     b_transpose       = false;
+        uint8_t  activation        = 0;
+        uint32_t shift             = 0;
+        uint32_t scale_bits        = 0;
+        uint16_t a_stride          = 0;
+        uint16_t c_stride          = 0;
+    };
+
+    using Tile = std::vector<int64_t>;     /* row-major, zero-padded to DIM */
+
+    bool read_tile(const Fault &fault, isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
+    Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
+    const Entry *overlapping_preload(const Slot &unit, const isa::MatrixOperand &tag) const;
+    void write_tile(const Fault &fault, const isa::MatrixOperand &c, const Tile &tile,
+                    uint32_t rows, uint32_t shift);
+
+    const NpuConfig               &config_;
+    LocalMemory                   &mem_;
+    const isa::LocalAddressLayout &layout_;
+    const Station                 &rs_;
+    uint32_t min_rows_;
+    bool serial_;
+
+    ExecState                exec_;
+    std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */
+    std::optional<isa::MatrixOperand> os_delayed_; /* OS tag lags WS by one pass */
+    bool                     fused_preload_ = false;
+    Tile                     held_, incoming_;    /* active / propagating PE banks;
+                                                     empty = no defined contents */
+    uint32_t                 held_cols_ = 0, incoming_cols_ = 0; /* WS weight tile
+                                                     columns (0: none), MAC count only */
+    uint64_t                 macs_ = 0;
+    bool                     flush_flip_ = false;
+    uint64_t covered_preload_ = 0; /* seq of PRELOAD fed by a mul_pre pass */
+    std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE */
+    std::optional<uint64_t> delayed_preload_;  /* OS tag still in flight */
+    uint64_t ignored_dataflow_requests_ = 0;
+};
+
+} /* namespace diollama::npu::gemmini */

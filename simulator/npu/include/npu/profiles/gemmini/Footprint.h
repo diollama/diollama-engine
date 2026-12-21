@@ -1,19 +1,11 @@
 #pragma once
 
-#include "npu/LocalMemory.h"
 #include "npu/gemmini/Commands.h"
-#include "npu/isa/Decoder.h"
+#include "npu/profiles/gemmini/DatapathHelpers.h"
 #include "npu/runtime/RowRange.h"
 
 namespace diollama::npu::gemmini
 {
-
-uint32_t log2_up(uint64_t n);
-
-inline uint32_t blocks_for(uint32_t cols, uint32_t dim)
-{
-    return (cols + dim - 1) / dim;
-}
 
 enum class Queue : uint8_t { Load, Execute, Store };
 
@@ -23,21 +15,6 @@ struct Footprint
     runtime::RowRange opa;
     runtime::RowRange opb;
     bool              opa_is_dst;
-};
-
-/* Read-only geometry shared by allocation and execution, not their registers. */
-struct FootprintContext
-{
-    const NpuConfig               &config;
-    const LocalMemory             &mem;
-    const isa::LocalAddressLayout &layout;
-
-    uint16_t narrow_local_stride(uint16_t stride) const;
-    isa::MatrixOperand mesh_operand(uint64_t reg) const;
-
-    /* The dataflow a CONFIG_EX selects: its own bit only when the array
-     * supports both (ExecuteController.scala:77,559). */
-    bool configured_ws(bool requested) const noexcept;
 };
 
 struct AllocationState

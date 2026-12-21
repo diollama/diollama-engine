@@ -1,12 +1,11 @@
 #include "npu/profiles/gemmini/IssuePolicy.h"
+#include "npu/profiles/gemmini/ExecuteController.h"
 
 #include <algorithm>
 #include <iterator>
 
 namespace diollama::npu::gemmini
 {
-
-using isa::Funct;
 
 /*
  * Must @newer wait for @older (older in program order, not completed)?
@@ -51,7 +50,7 @@ static bool issuing(const std::vector<Slot> &units, Queue queue)
     return std::any_of(units.begin(), units.end(), [&](const Slot &u) {
         return u.busy && u.queue == queue &&
                (u.phase == Phase::Start ||
-                (u.phase == Phase::Finish && u.q.funct == Funct::Config) ||
+                (u.phase == Phase::Finish && command_spec(u.q.funct).kind == CommandKind::Config) ||
                  (u.phase == Phase::Memory && u.cur.row_state != RowState::Done));
     });
 }
@@ -62,7 +61,8 @@ static bool issuing(const std::vector<Slot> &units, Queue queue)
  * not completion (ReservationStation.scala:312,319,334,417-431).
  */
 void IssuePolicy::try_issue(Station &rs, std::vector<Slot> &units, Tick edge,
-                            const Tick (&port_free)[3], bool draining_store) const
+                            const Tick (&port_free)[3], bool draining_store,
+                            const ExecuteController &execute) const
 {
     if (serial_ && draining_store)
         return;
@@ -71,10 +71,12 @@ void IssuePolicy::try_issue(Station &rs, std::vector<Slot> &units, Tick edge,
              it = rs.oldest_unissued(queue, std::next(it))) {
             if (queue != Queue::Execute && issuing(units, queue))
                 break;
+            const auto kind = command_spec(it->q.funct).kind;
             if (queue == Queue::Execute &&
                 std::count_if(units.begin(), units.end(), [&](const Slot &u) {
                     return u.busy && u.queue == queue &&
-                           (u.q.funct == Funct::Preload) == (it->q.funct == Funct::Preload);
+                           (command_spec(u.q.funct).kind == CommandKind::Preload) ==
+                           (kind == CommandKind::Preload);
                 }) >= ex_in_flight_)
                 break;
             auto slot = units.end();
@@ -88,8 +90,8 @@ void IssuePolicy::try_issue(Station &rs, std::vector<Slot> &units, Tick edge,
                 /* CONFIG changes the writeback controls too; it may not
                  * overtake an older mesh result (ExecuteController:541). */
                 if (queue == Queue::Execute && o.queue == queue &&
-                    (o.q.funct == Funct::Config || (it->q.funct == Funct::Config &&
-                                                    o.seq != pending_preload_ && o.seq != delayed_preload_)))
+                    (command_spec(o.q.funct).kind == CommandKind::Config ||
+                     (kind == CommandKind::Config && !execute.awaiting_compute(o.seq))))
                     return true;
                 return conflicts(*it, o);
             });

@@ -10,5 +10,7 @@ for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
             'profiles/gemmini/DmaFabric.cc',
             'profiles/gemmini/LoadController.cc',
             'profiles/gemmini/StoreController.cc',
+            'profiles/gemmini/ExecuteController.cc',
+            'profiles/gemmini/DatapathHelpers.cc',
             'isa/Decoder.cc']:
     Source('src/' + src)

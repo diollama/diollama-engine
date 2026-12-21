@@ -8,6 +8,7 @@
  * and CONFIG_ST (output byte stride, activation, scale), as gemmini.h does.
  */
 #include "npu/gemmini/GemminiDevice.h"
+#include "npu/profiles/gemmini/DatapathHelpers.h"
 
 #include <algorithm>
 
@@ -135,7 +136,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
      * bias pointer skips initialization (partial convolution across loops). */
     if (bias) {
         config_ld(2, output_rows, 0);
-        const uint64_t step = std::min(ochs, uint64_t(max_blocks(config_.accumulator_bits)) * dim);
+        const uint64_t step = std::min(ochs, uint64_t(dma_max_blocks(config_, config_.accumulator_bits)) * dim);
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < orows; ++r)
                 for (uint64_t col = 0; col < ocols; col += dim)
@@ -148,7 +149,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     /* LdInput: padded NHWC pixels, channel blocks separated by input_rows. */
     if (input) {
         config_ld(0, input_rows, (in_stride * in_bytes) << downsample, pixels);
-        const uint64_t step = std::min(kchs, uint64_t(max_blocks(config_.input_bits)) * dim);
+        const uint64_t step = std::min(kchs, uint64_t(dma_max_blocks(config_, config_.input_bits)) * dim);
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < irows; r += 1u << downsample)
                 for (uint64_t col = 0; col < icols;) {
@@ -172,7 +173,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     /* LdWeight: HWIO, with output-channel blocks separated by weight_rows. */
     if (weights) {
         config_ld(1, weight_rows, (dw ? 1 : weight_stride) * in_bytes);
-        const uint64_t step = std::min(ochs, uint64_t(max_blocks(config_.input_bits)) * dim);
+        const uint64_t step = std::min(ochs, uint64_t(dma_max_blocks(config_, config_.input_bits)) * dim);
         for (uint64_t ch = 0; ch < ochs; ch += step)
             for (uint64_t kr = 0; kr < krows; ++kr)
                 for (uint64_t kc = 0; kc < kcols; ++kc)
