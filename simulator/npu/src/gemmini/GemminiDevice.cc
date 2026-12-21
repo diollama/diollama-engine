@@ -30,8 +30,6 @@ using isa::MatrixOperand;
 namespace
 {
 
-constexpr uint32_t FP32_ONE     = 0x3f800000u;
-constexpr uint32_t SCALE_KEEP   = 0xffffffffu;   /* CONFIG_ST: keep previous scale */
 constexpr uint8_t IGELU         = 3;
 
 const char *decode_reason(DecodeStatus status)
@@ -61,6 +59,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),
       mem_(config, AccumulatePolicy::Wrap),
+      store_(timing.clock, timing.sp_read_delay, timing.acc_scale_latency),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store}),
       issue_(timing.serial, timing.ex_in_flight),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8)
@@ -188,7 +187,7 @@ Accept GemminiDevice::accept(const RawCommand &command)
     }
 
     if (timing_.functional && rs_.empty() && generated_.empty() &&
-        !store_pending() && dma_.write_acks().empty()) {
+        !store_.pending() && dma_.write_acks().empty()) {
         run_functional(q);
         return Accept::Accepted;
     }
@@ -250,7 +249,7 @@ void GemminiDevice::track_activity()
     }
     for (uint8_t e : {1, 2, 3, 4, 5, 6, 7, 13}) {
         Activity  &a  = activity_[e];
-        const bool on = e == 13 ? store_.config.pool_stride != 0 : event_active(e, ld, st, ex);
+        const bool on = e == 13 ? store_.config().pool_stride != 0 : event_active(e, ld, st, ex);
         if (on == a.on)
             continue;
         if (a.on)
@@ -333,7 +332,7 @@ bool GemminiDevice::enqueue(const Queued &q)
 
 void GemminiDevice::start_loop()
 {
-    if (timing_.functional && rs_.empty() && !store_pending() &&
+    if (timing_.functional && rs_.empty() && !store_.pending() &&
         dma_.write_acks().empty() && !loop_needs_timing())
         run_functional();
     else
@@ -345,7 +344,7 @@ bool GemminiDevice::loop_needs_timing() const
     // OS fusion depends on which commands are visible to EX at writeback.
     // The RS also has no DRAM alias scoreboarding across LD and ST.
     LoadController::LoadState loads[3] = {load_.state(0), load_.state(1), load_.state(2)};
-    auto st = store_.config;
+    auto st = store_.config();
     using Span = std::pair<uint64_t, uint64_t>; // inclusive byte bounds
     std::vector<Span> reads, writes;
     for (const auto &q : generated_) {
@@ -787,8 +786,8 @@ std::optional<Tick> GemminiDevice::next_event() const
     if (functional_active_)
         return std::nullopt;
     std::optional<Tick> next;
-    if (store_pending())
-        next = store_edge_;
+    if (store_.pending())
+        next = store_.next_edge();
     if (const auto d = dma_.next_return(); d && (!next || *d < *next))
         next = d;
     if (feed_event_ && (!next || *feed_event_ < *next))
@@ -838,8 +837,17 @@ void GemminiDevice::process_event()
         }
         return;
     }
-    if (store_pending() && store_edge_ == now()) {
-        store_edge();
+    if (store_.pending() && store_.next_edge() == now()) {
+        store_.store_edge(now(), [this](const Queued &q, const Chunk &c, const std::vector<uint8_t> &data) {
+            activity_[21].total += timing_.clock.period;
+            if (!dma_.put_ready(now(), c))
+                return false;
+            const auto id = submit_packet(q, MemoryOp::Write, c, &data);
+            if (!id)
+                return false;
+            dma_.accept_put(now(), q, c, *id);
+            return true;
+        });
         return;
     }
     /* Device::advance asks next_event() right before this and only sets now() in between. */
@@ -929,7 +937,7 @@ Entry GemminiDevice::make_entry(const Queued &q) const
 void GemminiDevice::try_issue()
 {
     issue_.try_issue(rs_, units_, edge_after_cycles(0), port_free_,
-                     store_pending() || !dma_.write_acks().empty());
+                     store_.pending() || !dma_.write_acks().empty());
 }
 
 /* Retire an entry: its hazards clear and its RS slot frees. */
@@ -981,12 +989,7 @@ std::vector<UnfinishedCommand> GemminiDevice::unfinished_stores() const
         out.push_back({q.command.command_id, q.parent, q.command.hart_id,
                        command_spec(q.funct).name, q.accepted, q.command.post_tick, reason, false});
     };
-    for (const auto *rows : {&store_norm_, &store_scale_, &store_pipe_})
-        for (const StoreRow &row : *rows)
-            if (!row.packets.empty())
-                add(row.q, "store_buffered");
-    if (writer_row_ && !writer_row_->packets.empty())
-        add(writer_row_->q, "store_buffered");
+    store_.for_each_buffered([&](const Queued &q) { add(q, "store_buffered"); });
     for (const auto &[id, ack] : dma_.write_acks())
         add(ack.q, "dma_outstanding");
     std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) {
@@ -1031,7 +1034,24 @@ bool GemminiDevice::start_dma(Slot &unit)
             reject(unit, "MVIN DRAM range wraps past 2^64");
         return true;
     }
-    case Funct::Mvout: start_mvout(unit); return true;
+    case Funct::Mvout: {
+        if (const char *reason = store_.start_mvout(unit, footprint_context())) {
+            reject(unit, reason);
+            return true;
+        }
+        const auto &st = store_.config();
+        /* Baseline AccumulatorScale falls through to identity for activation
+         * 2/3/4 (normalizations disabled). CONFIG_ST supplies only the low
+         * two bits; CONFIG_NORM, which could set the high bit, still faults. */
+        if (unit.cur.from_acc && !unit.cur.dst.address.read_full &&
+            st.activation >= 2 && st.activation <= 4 && !unit.q.parent)
+            ++ignored_activation_commands_;      /* count ISA commands, not generated stores */
+        const auto tile_cols = st.pool_stride ? st.pocols : st.pool_size ? st.ocols : 0;
+        if (!plan_transfer(unit, MemoryOp::Write, q.command.rs1, st.dram_stride_bytes,
+                           tile_cols, st.pool_out_dim))
+            reject(unit, "MVOUT DRAM range wraps past 2^64");
+        return true;
+    }
     default:                                       return false;
     }
 }
@@ -1390,59 +1410,6 @@ void GemminiDevice::issue_packet(Slot &unit)
         dma_.accept_get(now(), unit, *id);
 }
 
-// Local read responses and metadata are ordered. A TL Put occupies the A
-// channel for one edge per beat (DMA.scala:550-584), then lives on in the
-// independent source-ID scoreboard until D ack. Neither holds an RS slot.
-void GemminiDevice::store_edge()
-{
-    store_edge_ = edge_after_cycles(1);
-    // DMA.scala:550-604: on the final A beat the request register
-    // can accept its successor, including a non-writing pooling tap.
-    if (writer_row_)
-        send_store_beat();
-    if (!writer_row_ && !store_pipe_.empty() && store_pipe_.front().ready <= now()) {
-        if (!store_pipe_.front().packets.empty())
-            writer_row_ = std::move(store_pipe_.front());
-        store_pipe_.pop_front();
-    }
-    // Scratchpad.scala:248-282,600-610,704-723. Only issue_q is
-    // pipe=true. The two normalizer data entries travel with ACC tags.
-    const bool scale_space = store_scale_.size() < uint64_t(timing_.sp_read_delay) + 2;
-    const bool norm_space = std::count_if(store_scale_.begin(), store_scale_.end(),
-        [](const StoreRow &row) { return row.acc_bank >= 0; }) < 2; // Normalizer.scala:621
-    if (!store_scale_.empty() && store_pipe_.size() < uint64_t(timing_.sp_read_delay) + 1) {
-        auto &row = store_scale_.front();
-        if (row.acc_bank >= 0)
-            row.ready = edge_after_cycles(timing_.acc_scale_latency);
-        else
-            row.ready = std::max(row.ready, edge_after_cycles(1));
-        store_pipe_.push_back(std::move(row));
-        store_scale_.pop_front();
-    }
-    if (!store_norm_.empty() && scale_space && (store_norm_.front().acc_bank < 0 || norm_space)) {
-        store_scale_.push_back(std::move(store_norm_.front()));
-        store_norm_.pop_front();
-    }
-}
-
-void GemminiDevice::send_store_beat()
-{
-    auto &row = *writer_row_;
-    if (!row.packets.empty()) {
-        activity_[21].total += timing_.clock.period;
-        const Chunk &c = row.packets.front();
-        if (!dma_.put_ready(now(), c))
-            return;
-        const auto id = submit_packet(row.q, MemoryOp::Write, c, &row.data);
-        if (!id)
-            return;
-        dma_.accept_put(now(), row.q, c, *id);
-        row.packets.pop_front();
-    }
-    if (row.packets.empty())
-        writer_row_.reset();
-}
-
 void GemminiDevice::dma_edge(Slot &unit)
 {
     auto &x = unit.cur;
@@ -1458,7 +1425,7 @@ void GemminiDevice::dma_edge(Slot &unit)
         // On this target the ACC is two-port, not two-sub-bank SRAM.
         // An accumulating write takes its bank's read port for that edge
         // (AccumulatorMem.scala:137-147,326-335). Ordinary writes do not.
-        const auto &st = store_.config;
+        const auto &st = store_.config();
         const auto n = x.requests_sent;
         uint32_t source_row = x.dst.address.row;
         bool local_read = !read;
@@ -1484,17 +1451,7 @@ void GemminiDevice::dma_edge(Slot &unit)
                        (w.row == source_row && w.edge < now() &&
                         now() <= w.edge + 2 * timing_.clock.period);
             });
-        bool bank_full = acc_bank >= 0 && std::any_of(store_norm_.begin(), store_norm_.end(),
-            [&](const StoreRow &row) { return row.acc_bank == acc_bank; });
-        if (sp_bank >= 0) {
-            // Scratchpad.scala:138-166,463-466,496: one SRAM response
-            // plus the configured read pipeline per bank.
-            size_t held = 0;
-            for (const auto *q : {&store_norm_, &store_scale_, &store_pipe_})
-                held += std::count_if(q->begin(), q->end(),
-                    [&](const StoreRow &row) { return row.sp_bank == sp_bank; });
-            bank_full = held >= uint64_t(timing_.sp_read_delay) + 1;
-        }
+        const bool store_ready = !read && store_.can_accept(acc_bank, sp_bank);
         const bool sending = x.row_state == RowState::Sending;
         if (sending)
             count(read ? 9 : 12);
@@ -1503,24 +1460,10 @@ void GemminiDevice::dma_edge(Slot &unit)
         if (x.requests_sent == x.requests_total) {
             x.row_state = RowState::Done;   /* single request: one sending_rows tail */
         } else if (read ? (!stream.owner || x.zero_fill) :
-                          (!rmw && !bank_full && store_norm_.size() < uint64_t(timing_.sp_read_delay) + 2)) {
+                          (!rmw && store_ready)) {
             const bool last_block = ++x.requests_sent % x.requests_per_row == 0;
             if (!read) {
-                // SP data takes the parallel SRAM + Pipeline path
-                // (Scratchpad.scala:159-166,496); padding has no data.
-                const Tick ready = edge_after_cycles(x.from_acc ? 1 : uint64_t(timing_.sp_read_delay) + 1);
-                if (!store_pending())
-                    store_edge_ = edge_after_cycles(1);
-                store_norm_.push_back({unit.q, ready, acc_bank, sp_bank, {}, {}});
-                if (last_block) {
-                    const auto row = x.requests_sent / x.requests_per_row - 1;
-                    auto &out = store_norm_.back();
-                    out.data = std::move(x.rows[row]);
-                    while (!x.to_submit.empty() && x.to_submit.front().row == row) {
-                        out.packets.push_back(x.to_submit.front());
-                        x.to_submit.pop_front();
-                    }
-                }
+                store_.enqueue(unit, now(), acc_bank, sp_bank, last_block);
             } else if (last_block && !x.zero_fill) {
                 dma_.begin_read(unit);
             } else if (x.zero_fill) {
@@ -1617,147 +1560,6 @@ void GemminiDevice::finish_dma_if_ready(Slot &unit)
     unit.event = std::max(unit.event, unit.cur.local_done);
 }
 
-/* ---- MVOUT ---------------------------------------------------------------- */
-
-/* EX and ST have separate controls but share the small ACC read path. */
-void GemminiDevice::narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation,
-                                  uint32_t scale_bits) const
-{
-    for (auto &v : row) {
-        if (activation == 1)
-            v = relu(Precision::Fp32, v);
-        const auto scaled = scale(Precision::Fp32, v, Precision::Fp32, scale_bits);
-        v = to_format(config_.precision, Precision::Fp32, scaled);
-    }
-}
-
-/*
- * MVOUT rs1 = DRAM address, rs2 = T(local, cols, rows). cols may span
- * several DIM-wide blocks; block b of row r is local row
- * local + b * DIM + r (the RTL default store block stride).
- * From ACC: read_full writes accumulator-width values; otherwise each value
- * goes through the store activation/scale path and is clipped to the
- * input width. Done only when every write is acked.
- */
-void GemminiDevice::start_mvout(Slot &unit)
-{
-    const auto &cmd = unit.q.command;
-    const auto src = isa::decode_matrix_operand(cmd.rs2, layout_);
-
-    if (!store_.valid)
-        return reject(unit, "MVOUT before CONFIG_ST");
-    if (src.address.garbage)
-        return reject(unit, "MVOUT from a garbage address");
-
-    const bool     from_acc  = src.address.is_acc;
-    const bool     full      = from_acc && src.address.read_full;
-    const uint64_t available = from_acc ? mem_.acc_rows() : mem_.spad_rows();
-
-    const uint32_t dim       = config_.dim;
-    const uint32_t blocks    = blocks_for(src.cols, dim);
-    const uint32_t elem_bits = full ? config_.accumulator_bits : config_.input_bits;
-    const auto &st = store_.config;
-    const bool pool = st.pool_stride != 0;
-    const bool spatial = pool || st.pool_size != 0;  /* stride zero: RTL 1-D MVOUT */
-    const uint32_t local_rows = spatial ? st.orows * st.ocols : src.rows;
-    if (!local_rows || (!spatial && src.rows > dim) || !src.cols ||
-        src.address.row + uint64_t(blocks - 1) * dim + local_rows > available)
-        return reject(unit, "MVOUT shape or range outside local memory");
-    if ((spatial || full) && blocks > 1)
-        return reject(unit, "spatial/full-width MVOUT requires a single channel block");
-    if (spatial && (config_.input_bits % 8 || (full && elem_bits < config_.input_bits)))
-        return reject(unit, "spatial MVOUT requires byte lanes that fit the read port");
-    if (spatial && !pool && local_rows > (1u << 12))
-        return reject(unit, "1-D MVOUT exceeds the StoreController row counter");
-    if (pool && (!st.pool_size || !st.porows || !st.pocols))
-        return reject(unit, "empty MVOUT pool window or output tile");
-    if (blocks > max_blocks(elem_bits))
-        return reject(unit, "MVOUT wider than the DMA block limit");
-    /* Baseline AccumulatorScale falls through to identity for activation
-     * 2/3/4 (normalizations disabled). CONFIG_ST supplies only the low
-     * two bits; CONFIG_NORM, which could set the high bit, still faults. */
-    if (from_acc && !full && st.activation >= 2 && st.activation <= 4 && !unit.q.parent)
-        ++ignored_activation_commands_;      /* count ISA commands, not generated stores */
-
-    /* Float acc_scale_t (gemmini_params.h ACC_SCALE): round half to even of
-     * float(acc) * scale. A CONFIG_ST that never set a scale means 1.0. */
-    const uint32_t scale_bits = store_.acc_scale_bits.value_or(FP32_ONE);
-    std::vector<int64_t> block(dim), values(std::size_t(blocks) * dim);
-    auto read_block = [&](uint64_t offset) {
-        const uint64_t row = src.address.row + offset;
-        if (!from_acc)
-            mem_.read_spad(row, block.data());
-        else {
-            mem_.read_acc(row, block.data());
-            if (!full && config_.is_float())
-                narrow_fp_acc(block, st.activation, scale_bits);
-            else if (!full) {
-                for (auto &v : block)
-                    if (st.activation == 1)
-                        v = std::max<int64_t>(v, 0);
-                if (scale_bits != FP32_ONE)
-                    scale_row(block, scale_bits, config_.input_bits);
-                else
-                    for (auto &v : block)
-                        v = saturate_signed(v, config_.input_bits);
-            }
-        }
-    };
-    const uint32_t rows = pool ? st.porows * st.pocols : local_rows;
-    unit.cur.rows.assign(rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits)));
-    std::vector<uint8_t> sample(pool && full ? packed_bytes(dim, elem_bits) : 0);
-    for (uint32_t r = 0; r < rows; ++r) {
-        auto &out = unit.cur.rows[r];
-        if (!pool) {
-            for (uint32_t b = 0; b < blocks; ++b) {
-                read_block(uint64_t(b) * dim + r);
-                std::copy(block.begin(), block.end(), values.begin() + std::size_t(b) * dim);
-            }
-            pack_elements(out.data(), values.data(), src.cols, elem_bits);
-            continue;
-        }
-        /* StreamWriter compares DIM input-width lanes, even on a
-         * full ACC read. Higher bits retain the FIRST sample in the window;
-         * the LAST request (possibly garbage) determines the write length. */
-        for (int wy = 0; wy < st.pool_size; ++wy)
-            for (int wx = 0; wx < st.pool_size; ++wx) {
-                const int y = int(r / st.pocols) * st.pool_stride + wy - st.upad;
-                const int x = int(r % st.pocols) * st.pool_stride + wx - st.lpad;
-                const bool pad = y < 0 || y >= st.orows || x < 0 || x >= st.ocols;
-                if (pad)
-                    std::fill(block.begin(), block.end(), 0);
-                else
-                    read_block(y * st.ocols + x);
-                if (full) {
-                    pack_elements(sample.data(), block.data(), dim, elem_bits);
-                    if (!wy && !wx)
-                        std::copy_n(sample.begin(), out.size(), out.begin());
-                    unpack_elements(sample.data(), block.data(), dim, config_.input_bits,
-                                    !config_.is_float());
-                    if (pad && wy + 1 == st.pool_size && wx + 1 == st.pool_size)
-                        out.resize(packed_bytes(src.cols, config_.input_bits));
-                }
-                for (uint32_t i = 0; i < dim; ++i) {
-                    if (config_.is_float()) {
-                        if ((!wy && !wx) || greater(config_.precision, block[i], values[i]))
-                            values[i] = block[i];
-                    } else
-                        values[i] = !wy && !wx ? block[i] : std::max(values[i], block[i]);
-                }
-            }
-        const auto lanes = std::min<std::size_t>(dim, out.size() * 8 / config_.input_bits);
-        pack_elements(out.data(), values.data(), lanes, config_.input_bits);
-    }
-
-    unit.phase = Phase::Memory;
-    unit.cur.requests_per_row = pool ? st.pool_size * st.pool_size : blocks;
-    unit.cur.from_acc = from_acc;
-    unit.cur.dst = src; // local address used by the store-side read arbiter
-    if (!plan_transfer(unit, MemoryOp::Write, cmd.rs1, st.dram_stride_bytes,
-                       spatial ? (pool ? st.pocols : st.ocols) : 0, st.pool_out_dim))
-        return reject(unit, "MVOUT DRAM range wraps past 2^64");
-}
-
 /* ---- CONFIG ----------------------------------------------------------------- */
 
 void GemminiDevice::do_config(Slot &unit)
@@ -1798,14 +1600,9 @@ void GemminiDevice::do_config(Slot &unit)
         if (const char *reason = load_.configure(cmd, ctx))
             fault(unit, reason);
         return;
-    case ConfigKind::Store: {
-        const auto f = isa::decode_config_st(cmd.rs1, cmd.rs2);
-        store_.valid      = true;
-        store_.config     = f;
-        if (f.acc_scale_bits != SCALE_KEEP)
-            store_.acc_scale_bits = f.acc_scale_bits;
+    case ConfigKind::Store:
+        store_.configure(cmd);
         return;
-    }
     case ConfigKind::Normalization:
         return fault(unit, "CONFIG_NORM: default Gemmini has no normalization unit");
     }
@@ -1835,7 +1632,7 @@ bool GemminiDevice::read_tile(Slot &unit, MatrixOperand m, bool transpose, uint1
              * AccumulatorScale: activation, EX fp32 scale/RNE, input clip. */
             mem_.read_acc(address % mem_.acc_rows(), row.data());
             if (config_.is_float())
-                narrow_fp_acc(row, exec_.activation, exec_.scale_bits);
+                narrow_fp_acc(row, config_.precision, exec_.activation, exec_.scale_bits);
             else {
                 if (exec_.activation == 1)
                     for (auto &v : row)

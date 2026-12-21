@@ -55,6 +55,7 @@
 #include "npu/profiles/gemmini/Footprint.h"
 #include "npu/profiles/gemmini/IssuePolicy.h"
 #include "npu/profiles/gemmini/LoadController.h"
+#include "npu/profiles/gemmini/StoreController.h"
 
 namespace diollama::npu::gemmini
 {
@@ -151,17 +152,10 @@ private:
     bool work_pending() const override
     {
         return functional_active_ || !rs_.empty() || !generated_.empty() || !loops_.empty() ||
-               store_pending() || !dma_.write_acks().empty();
+               store_.pending() || !dma_.write_acks().empty();
     }
 
     /* ---- architectural state set by CONFIG ---------------------------- */
-    struct StoreState
-    {
-        bool                    valid      = false;
-        isa::ConfigStFields     config{};
-        std::optional<uint32_t> acc_scale_bits;
-    };
-
     struct ExecState
     {
         bool     valid             = false;
@@ -230,12 +224,9 @@ private:
     void fault(Slot &unit, const char *reason);
     void reject(Slot &unit, const char *reason);
 
-    void start_mvout(Slot &unit);
-    void narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation, uint32_t scale_bits) const;
     bool plan_transfer(Slot &unit, MemoryOp op, uint64_t base, uint64_t stride,
                        uint32_t tile_cols = 0, uint32_t image_cols = 0);
     void dma_edge(Slot &unit);
-    void store_edge();
     void issue_packet(Slot &unit);
     std::optional<uint64_t> submit_packet(const Queued &q, MemoryOp op, const Chunk &c,
                                           const std::vector<uint8_t> *row = nullptr);
@@ -263,7 +254,7 @@ private:
     LocalMemory             mem_;
 
     LoadController           load_;
-    StoreState               store_;
+    StoreController          store_;
     ExecState                exec_;
     std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */
     std::optional<isa::MatrixOperand> os_delayed_; /* OS tag lags WS by one pass */
@@ -289,23 +280,6 @@ private:
         uint32_t bytes = 0, latency = 0;   /* external counters wrap at 32 bits */
     };
     StreamCounters read_stats_, write_stats_;
-    // One metadata entry per local read, not per outgoing DRAM row.
-    struct StoreRow {
-        Queued q;
-        Tick ready;
-        int acc_bank; // -1 for SP or garbage (no normalizer data)
-        int sp_bank;  // -1 for ACC or garbage
-        std::deque<Chunk> packets;
-        std::vector<uint8_t> data;
-    };
-    std::deque<StoreRow> store_norm_, store_scale_, store_pipe_;
-    std::optional<StoreRow> writer_row_;
-    bool store_pending() const {
-        return !store_norm_.empty() || !store_scale_.empty() ||
-               !store_pipe_.empty() || writer_row_.has_value();
-    }
-    void send_store_beat();
-    Tick store_edge_ = 0;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     struct AccReadUse { Tick edge; uint32_t bank; };
     struct AccWrite { Tick edge; uint32_t row; bool accumulate; };
