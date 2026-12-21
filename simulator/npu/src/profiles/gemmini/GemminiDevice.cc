@@ -1072,10 +1072,10 @@ void GemminiDevice::dma_edge(Slot &unit)
 {
     auto &x = unit.cur;
     const bool read = x.op == MemoryOp::Read;
-    const auto &stream = read ? dma_.reader() : dma_.writer();
+    const auto &reader = dma_.reader();
     auto count = [&](unsigned e) { activity_[e].total += timing_.clock.period; };
-    if (stream.owner == &unit) {
-        count(read ? 18 : 21);
+    if (read && reader.owner == &unit) {
+        count(18);
         issue_packet(unit);
     }
 
@@ -1110,7 +1110,7 @@ void GemminiDevice::dma_edge(Slot &unit)
             count(read ? 8 : 11);
         if (x.requests_sent == x.requests_total) {
             x.row_state = RowState::Done;   /* single request: one sending_rows tail */
-        } else if (read ? (!stream.owner || x.zero_fill) : store_ready) {
+        } else if (read ? (!reader.owner || x.zero_fill) : store_ready) {
             const bool last_block = ++x.requests_sent % x.requests_per_row == 0;
             if (!read) {
                 store_.enqueue(unit, now(), acc_bank, sp_bank, last_block);
@@ -1133,7 +1133,7 @@ void GemminiDevice::dma_edge(Slot &unit)
             try_issue();
         }
     }
-    unit.pace_wait = x.row_state != RowState::Done || stream.owner == &unit;
+    unit.pace_wait = x.row_state != RowState::Done || (read && reader.owner == &unit);
     if (unit.pace_wait)
         unit.event = edge_after_cycles(1);
     finish_dma_if_ready(unit);
