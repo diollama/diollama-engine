@@ -13,6 +13,7 @@
 #include "npu/gemmini/GemminiDevice.h"
 #include "npu/FloatFormat.h"
 #include "npu/gemmini/Commands.h"
+#include "npu/isa/Decoder.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -108,7 +109,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
     };
     for (const auto &[queue, count] : slots)
         for (uint32_t n = 0; n < count; ++n) {
-            Unit u;
+            Slot u;
             u.queue = queue;
             units_.push_back(u);
         }
@@ -262,7 +263,7 @@ void GemminiDevice::track_activity()
     }
     // One pass over the units: this runs at every entry point.
     bool ld = false, st = false, ex = false;
-    for (const Unit &u : units_) {
+    for (const Slot &u : units_) {
         if (!u.busy || u.phase == Phase::Start)
             continue;
         ld |= u.queue == Queue::Load;
@@ -443,34 +444,33 @@ void GemminiDevice::run_functional(std::optional<Queued> first)
         if (!first)
             generated_.pop_front();
         first.reset();
-        active_ = &functional_unit_.emplace();
-        active_->q = q;
-        active_->q.accepted = now();
+        Slot &unit = functional_unit_.emplace();
+        unit.q = q;
+        unit.q.accepted = now();
         functional_active_ = true;
         if (q.funct == Funct::Config)
             allocation_.apply_config(q.command, footprint_context());
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
         const Work before = work_now();
-        if (start_dma(q) && !cur().to_submit.empty()) {
+        if (start_dma(unit) && !unit.cur.to_submit.empty()) {
             functional_work_ = work_now() - before;
-            submit_functional_dma();
+            submit_functional_dma(unit);
             return;
         }
-        apply_command(q);
-        retire_functional(q, work_now() - before);
+        apply_command(unit);
+        retire_functional(unit, work_now() - before);
     }
     functional_active_ = false;
-    active_ = nullptr;
     unstall();
 }
 
-void GemminiDevice::submit_functional_dma()
+void GemminiDevice::submit_functional_dma(Slot &unit)
 {
-    auto &x = cur();
+    auto &x = unit.cur;
     while (!x.to_submit.empty()) {
         const Chunk c = x.to_submit.front();
-        const auto id = submit_packet(front(), x.op, c,
+        const auto id = submit_packet(unit.q, x.op, c,
                                       x.op == MemoryOp::Write ? &x.rows[c.row] : nullptr);
         if (!id)
             break;
@@ -479,9 +479,9 @@ void GemminiDevice::submit_functional_dma()
     }
 }
 
-void GemminiDevice::functional_memory_responded()
+void GemminiDevice::functional_memory_responded(Slot &unit)
 {
-    auto &x = cur();
+    auto &x = unit.cur;
     while (auto response = memory_port().poll_response()) {
         const auto it = x.in_flight.find(response->id);
         if (it == x.in_flight.end())
@@ -489,29 +489,30 @@ void GemminiDevice::functional_memory_responded()
         const Chunk c = it->second;
         x.in_flight.erase(it);
         if (x.op == MemoryOp::Read)
-            finish_read_packet(c, *response);
+            finish_read_packet(unit, c, *response);
         else
-            finish_write_packet(front(), c, response->id, response->status == MemoryStatus::Ok);
+            finish_write_packet(unit.q, c, response->id, response->status == MemoryStatus::Ok);
     }
     if (!x.to_submit.empty())
-        submit_functional_dma();
+        submit_functional_dma(unit);
     if (!x.in_flight.empty())
         return;
     const Work before = work_now();
-    apply_command(front());
+    apply_command(unit);
     Work work = functional_work_;
     work += work_now() - before;
     functional_work_ = {};
-    retire_functional(front(), work);
+    retire_functional(unit, work);
     run_functional();
 }
 
 /* Functional path: no RS entry; the work goes straight to the Retired
  * event, or into the loop of a generated command. */
-void GemminiDevice::retire_functional(const Queued &q, const Work &work)
+void GemminiDevice::retire_functional(const Slot &unit, const Work &work)
 {
+    const auto &q = unit.q;
     credit(q, nullptr, work);
-    trace_command(q, Stage::Retired, cur().faulted, q.parent ? Work{} : work);
+    trace_command(q, Stage::Retired, unit.cur.faulted, q.parent ? Work{} : work);
     retire_loop_child(q.parent);
 }
 
@@ -830,7 +831,7 @@ size_t GemminiDevice::earliest_unit() const
 {
     size_t next = NO_UNIT;
     for (size_t i = 0; i < units_.size(); ++i) {
-        const Unit &u = units_[i];
+        const Slot &u = units_[i];
         const bool has_event = u.phase == Phase::Start || u.phase == Phase::Finish || u.phase == Phase::Mesh ||
                                (u.phase == Phase::Memory && u.pace_wait);
         if (has_event && (next == NO_UNIT || u.event < units_[next].event ||
@@ -855,10 +856,9 @@ void GemminiDevice::process_event()
         const auto d = d_returns_.front();
         d_returns_.pop_front();
         if (d.unit) {
-            active_ = d.unit;
             --reader_.outstanding;
-            --cur().pending_returns;
-            finish_dma_if_ready();
+            --d.unit->cur.pending_returns;
+            finish_dma_if_ready(*d.unit);
         } else {
             const auto &[q, c] = write_acks_.at(d.id);
             finish_write_packet(q, c, d.id, d.ok);
@@ -876,19 +876,17 @@ void GemminiDevice::process_event()
     /* Device::advance asks next_event() right before this and only sets now() in between. */
     const size_t index = earliest_unit_ != NO_UNIT ? earliest_unit_ : earliest_unit();
     earliest_unit_ = NO_UNIT;
-    Unit *next = &units_[index];
+    Slot &unit = units_[index];
 
-    if (next->phase == Phase::Start) {
-        start_unit(*next);
-    } else if (next->phase == Phase::Mesh) {
-        active_ = next;
-        mesh_edge();
-    } else if (next->phase == Phase::Finish) {
-        finish_unit(*next);
+    if (unit.phase == Phase::Start) {
+        start_unit(unit);
+    } else if (unit.phase == Phase::Mesh) {
+        mesh_edge(unit);
+    } else if (unit.phase == Phase::Finish) {
+        finish_unit(unit);
     } else {
-        active_         = next;
-        next->pace_wait = false;
-        dma_edge();
+        unit.pace_wait = false;
+        dma_edge(unit);
     }
 }
 
@@ -899,7 +897,7 @@ void GemminiDevice::process_event()
 void GemminiDevice::memory_responded()
 {
     if (functional_active_)
-        return functional_memory_responded();
+        return functional_memory_responded(*functional_unit_);
     track_activity();
     while (auto response = memory_port().poll_response()) {
         const auto ack = write_acks_.find(response->id);
@@ -912,16 +910,18 @@ void GemminiDevice::memory_responded()
             last_d_beat_ = at + timing_.clock.period;
             continue;
         }
-        active_ = nullptr;
-        for (Unit &u : units_)
+        Slot *owner = nullptr;
+        for (Slot &u : units_)
             if (u.busy && u.cur.in_flight.count(response->id))
-                active_ = &u;
-        if (!active_)
+                owner = &u;
+        if (!owner)
             throw std::logic_error("GemminiDevice: response for unknown request");
 
-        const auto it = cur().in_flight.find(response->id);
+        Slot &unit = *owner;
+        auto &x = unit.cur;
+        const auto it = x.in_flight.find(response->id);
         const Chunk chunk = it->second;
-        cur().in_flight.erase(it);
+        x.in_flight.erase(it);
         // The host returns a whole packet, but StreamReader pops its ID
         // on the last D beat (DMA.scala:85-92). Serialize the returned
         // packets, not the Gets: up to 16 independent reads can be pending.
@@ -929,16 +929,16 @@ void GemminiDevice::memory_responded()
         const Tick first = std::max(now(), last_d_beat_);
         const Tick last = first + (beats - 1) * timing_.clock.period;
         last_d_beat_ = last + timing_.clock.period;
-        ++cur().pending_returns;
-        d_returns_.push_back({last, active_, 0, true});
-        const auto row_bytes = packed_bytes(config_.dim, cur().elem_bits);
+        ++x.pending_returns;
+        d_returns_.push_back({last, owner, 0, true});
+        const auto row_bytes = packed_bytes(config_.dim, x.elem_bits);
         const auto blocks = (chunk.offset + chunk.size - 1) / row_bytes - chunk.offset / row_bytes + 1;
         // BeatMerger output register, scaler input register; narrow identity
         // goes through the scale reorder entry and PixelRepeater as well.
-        const bool wide = cur().wide_mvin;
-        if (cur().mvin_scale_bits) {
+        const bool wide = x.wide_mvin;
+        if (x.mvin_scale_bits) {
             const Tick period = timing_.clock.period;
-            const uint32_t repeats = cur().broadcast ? cur().dst.rows : 1;
+            const uint32_t repeats = x.broadcast ? x.dst.rows : 1;
             Tick input = timing_.clock.edge_at_or_after(last) + period;
             auto &fp = fp_scalers_[wide];
             Tick &input_free = config_.is_float() ? fp.input_free : scale_input_free_;
@@ -958,9 +958,9 @@ void GemminiDevice::memory_responded()
                             input = std::max(input, fp.writes.front());
                             fp.writes.pop_front();
                         }
-                        reserve_local_writes(input + stages * period, 1, chunk.row + repeats - 1 - i,
+                        reserve_local_writes(unit, input + stages * period, 1, chunk.row + repeats - 1 - i,
                                              chunk.offset / row_bytes + b);
-                        fp.writes.push_back(cur().local_done - period);
+                        fp.writes.push_back(x.local_done - period);
                         input_free = input;
                         continue;
                     }
@@ -970,37 +970,37 @@ void GemminiDevice::memory_responded()
                     // Registered arbitration, four multiply stages, registered
                     // completion mask; one more edge through PixelRepeater.
                     const Tick out = scale_lanes_free_ + 5 * period;
-                    reserve_local_writes(out + period, 1, chunk.row + repeats - 1 - i,
+                    reserve_local_writes(unit, out + period, 1, chunk.row + repeats - 1 - i,
                                          chunk.offset / row_bytes + b);
-                    scale_tags_free_[scale_tail_] = std::max(out + period, cur().local_done - period);
+                    scale_tags_free_[scale_tail_] = std::max(out + period, x.local_done - period);
                     scale_tail_ = (scale_tail_ + 1) % 3;
                     input_free = tag;
                     input = tag;
                 }
             }
         } else {
-            reserve_local_writes(timing_.clock.edge_at_or_after(last) +
+            reserve_local_writes(unit, timing_.clock.edge_at_or_after(last) +
                                  (wide ? 2 : 4) * timing_.clock.period, blocks,
                                  chunk.row, chunk.offset / row_bytes);
         }
-        finish_read_packet(chunk, *response);
-        finish_dma_if_ready();
+        finish_read_packet(unit, chunk, *response);
+        finish_dma_if_ready(unit);
     }
 }
 
-void GemminiDevice::finish_read_packet(const Chunk &c, const MemoryResponse &response)
+void GemminiDevice::finish_read_packet(Slot &unit, const Chunk &c, const MemoryResponse &response)
 {
-    trace(MemoryEvent{0, response.id, front().command.command_id,
+    trace(MemoryEvent{0, response.id, unit.q.command.command_id,
                       MemoryOp::Read, c.address, c.size, true});
     if (response.status != MemoryStatus::Ok) {
-        if (!cur().faulted)
-            fault("DMA request failed");
+        if (!unit.cur.faulted)
+            fault(unit, "DMA request failed");
         return;
     }
     /* DMA.scala:317/618 counts each Get D beat, but only one Put ack. */
     reader_.bytes += c.packet_bytes * (c.packet_bytes / (config_.dma_bus_bits / 8));
     std::copy(response.data.begin(), response.data.end(),
-              cur().rows[c.row].begin() + c.offset);
+              unit.cur.rows[c.row].begin() + c.offset);
 }
 
 void GemminiDevice::finish_write_packet(const Queued &q, const Chunk &c, uint64_t id, bool ok)
@@ -1024,7 +1024,7 @@ uint32_t GemminiDevice::capacity(Queue queue) const
     return 0;
 }
 
-GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q) const
+Entry GemminiDevice::make_entry(const Queued &q) const
 {
     const auto fp = evaluate_footprint(command_spec(q.funct), q.command, allocation_,
                                        footprint_context());
@@ -1072,7 +1072,7 @@ bool GemminiDevice::conflicts(const Entry &newer, const Entry &older) const
  */
 bool GemminiDevice::issuing(Queue queue) const
 {
-    return std::any_of(units_.begin(), units_.end(), [&](const Unit &u) {
+    return std::any_of(units_.begin(), units_.end(), [&](const Slot &u) {
         return u.busy && u.queue == queue &&
                (u.phase == Phase::Start ||
                 (u.phase == Phase::Finish && u.q.funct == Funct::Config) ||
@@ -1097,7 +1097,7 @@ void GemminiDevice::try_issue()
             if (queue != Queue::Execute && issuing(queue))
                 break;
             if (queue == Queue::Execute &&
-                std::count_if(units_.begin(), units_.end(), [&](const Unit &u) {
+                std::count_if(units_.begin(), units_.end(), [&](const Slot &u) {
                     return u.busy && u.queue == queue &&
                            (u.q.funct == Funct::Preload) == (it->q.funct == Funct::Preload);
                 }) >= timing_.ex_in_flight)
@@ -1131,7 +1131,7 @@ void GemminiDevice::try_issue()
     }
 }
 
-GemminiDevice::Entry *GemminiDevice::find(uint64_t seq)
+Entry *GemminiDevice::find(uint64_t seq)
 {
     for (Entry &e : rs_)
         if (e.seq == seq)
@@ -1165,7 +1165,7 @@ void GemminiDevice::retire_loop_child(uint64_t parent)
 }
 
 /* Device totals now: work done between two calls is their difference. */
-GemminiDevice::Work GemminiDevice::work_now() const noexcept
+Work GemminiDevice::work_now() const noexcept
 {
     const auto &a = mem_.accesses();
     return {macs_, a.spad_reads, a.spad_writes, a.acc_reads, a.acc_writes};
@@ -1207,38 +1207,39 @@ std::vector<UnfinishedCommand> GemminiDevice::unfinished_stores() const
 
 /* ---- command lifecycle ----------------------------------------------------- */
 
-void GemminiDevice::schedule_finish(uint64_t cycles)
+void GemminiDevice::schedule_finish(Slot &unit, uint64_t cycles)
 {
-    active_->phase = Phase::Finish;
-    active_->event = edge_after_cycles(cycles);
+    unit.phase = Phase::Finish;
+    unit.event = edge_after_cycles(cycles);
 }
 
-void GemminiDevice::fault(const char *reason)
+void GemminiDevice::fault(Slot &unit, const char *reason)
 {
-    cur().faulted = true;
-    raise_fault(front().parent ? front().parent : front().command.command_id, reason);
+    unit.cur.faulted = true;
+    raise_fault(unit.q.parent ? unit.q.parent : unit.q.command.command_id, reason);
 }
 
 /* Fault while starting a command: it retires at once with no effect. */
-void GemminiDevice::reject(const char *reason)
+void GemminiDevice::reject(Slot &unit, const char *reason)
 {
-    fault(reason);
+    fault(unit, reason);
     if (!functional_active_)
-        schedule_finish(0);
+        schedule_finish(unit, 0);
 }
 
-bool GemminiDevice::start_dma(const Queued &q)
+bool GemminiDevice::start_dma(Slot &unit)
 {
+    const auto &q = unit.q;
     switch (q.funct) {
     case Funct::Mvin:
     case Funct::Mvin2:
-    case Funct::Mvin3: start_mvin(q.command, load_[command_spec(q.funct).load_state]); return true;
-    case Funct::Mvout: start_mvout(q.command);         return true;
+    case Funct::Mvin3: start_mvin(unit, load_[command_spec(q.funct).load_state]); return true;
+    case Funct::Mvout: start_mvout(unit); return true;
     default:                                       return false;
     }
 }
 
-void GemminiDevice::start_unit(Unit &unit)
+void GemminiDevice::start_unit(Slot &unit)
 {
     const auto ctx = footprint_context();
     /* The mesh may have been reserved after this command was issued (by an
@@ -1249,12 +1250,11 @@ void GemminiDevice::start_unit(Unit &unit)
         return;
     }
 
-    active_  = &unit;
     unit.cur = Current{};
     const Queued &q = unit.q;
     trace_command(q, Stage::Issued);
     const Work before = work_now();
-    if (start_dma(q)) {
+    if (start_dma(unit)) {
         credit(q, find(unit.seq), work_now() - before);   /* MVOUT reads its rows now */
         return;
     }
@@ -1263,7 +1263,7 @@ void GemminiDevice::start_unit(Unit &unit)
     case Funct::Config:
         if (unit.queue == Queue::Execute)
             port_free_[int(Queue::Execute)] = edge_after_cycles(timing_.config_cycles);
-        schedule_finish(timing_.config_cycles);
+        schedule_finish(unit, timing_.config_cycles);
         return;
 
     case Funct::Preload: {
@@ -1288,11 +1288,11 @@ void GemminiDevice::start_unit(Unit &unit)
         if (exec_.a_transpose) std::swap(a.rows, a.cols);
         if (exec_.b_transpose && exec_.weight_stationary) std::swap(b.rows, b.cols);
         if (exec_.b_transpose && !exec_.weight_stationary) std::swap(bt.rows, bt.cols);
-        cur().mesh[0].tile = a;
-        cur().mesh[1].tile = bt;
-        cur().mesh[2].tile = b;
-        cur().mesh_rows = rows;
-        mesh_edge();
+        unit.cur.mesh[0].tile = a;
+        unit.cur.mesh[1].tile = bt;
+        unit.cur.mesh[2].tile = b;
+        unit.cur.mesh_rows = rows;
+        mesh_edge(unit);
         return;
     }
     case Funct::ComputePreloaded:
@@ -1353,24 +1353,24 @@ void GemminiDevice::start_unit(Unit &unit)
         if (exec_.a_transpose) std::swap(a.rows, a.cols);
         if (exec_.b_transpose && exec_.weight_stationary) std::swap(d.rows, d.cols);
         if (exec_.b_transpose && !exec_.weight_stationary) std::swap(b.rows, b.cols);
-        cur().mesh[0].tile = a;
-        cur().mesh[1].tile = b;
-        cur().mesh[2].tile = d;
-        cur().mesh_rows = rows;
-        mesh_edge();
+        unit.cur.mesh[0].tile = a;
+        unit.cur.mesh[1].tile = b;
+        unit.cur.mesh[2].tile = d;
+        unit.cur.mesh_rows = rows;
+        mesh_edge(unit);
         return;
     }
     default:
-        reject("command not modeled yet");
+        reject(unit, "command not modeled yet");
         return;
     }
 }
 
-void GemminiDevice::mesh_edge()
+void GemminiDevice::mesh_edge(Slot &unit)
 {
-    auto &x = cur();
+    auto &x = unit.cur;
     if (!x.mesh_rows) { // PRELOAD consumed on preceding mul_pre
-        schedule_finish(uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_));
+        schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_));
         return;
     }
     while (!sp_writes_.empty() && sp_writes_.front().edge < now())
@@ -1404,10 +1404,10 @@ void GemminiDevice::mesh_edge()
     }
     port_free_[int(Queue::Execute)] = edge_after_cycles(1);
     if (done)
-        schedule_finish(uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_ + 1));
+        schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_ + 1));
     else {
-        active_->phase = Phase::Mesh;
-        active_->event = edge_after_cycles(1);
+        unit.phase = Phase::Mesh;
+        unit.event = edge_after_cycles(1);
     }
 }
 
@@ -1464,43 +1464,42 @@ void GemminiDevice::trace_loop(const RunningLoop &loop, bool faulted) const
  * the RS until the COMPUTE that consumes it finishes (outside serial
  * mode), because a MVOUT of C depends on the PRELOAD entry.
  */
-void GemminiDevice::apply_command(const Queued &q)
+void GemminiDevice::apply_command(Slot &unit)
 {
-    if (cur().faulted)
+    const auto &q = unit.q;
+    if (unit.cur.faulted)
         return;
     switch (q.funct) {
     case Funct::Mvin: case Funct::Mvin2: case Funct::Mvin3:
-        apply_mvin(); break;
-    case Funct::Config:            do_config(q.command);         break;
-    case Funct::Preload:           do_preload(q.command);        break;
-    case Funct::ComputePreloaded:  do_compute(q.command, true);  break;
-    case Funct::ComputeAccumulate: do_compute(q.command, false); break;
+        apply_mvin(unit); break;
+    case Funct::Config:            do_config(unit);         break;
+    case Funct::Preload:           do_preload(unit);        break;
+    case Funct::ComputePreloaded:  do_compute(unit, true);  break;
+    case Funct::ComputeAccumulate: do_compute(unit, false); break;
     case Funct::Mvout:             break;   /* effect already applied */
-    default:                       fault("command not modeled yet"); break;
+    default:                       fault(unit, "command not modeled yet"); break;
     }
     /* The dataflow in effect at execution, not at allocation. */
     if (q.parent && (q.funct == Funct::ComputePreloaded || q.funct == Funct::ComputeAccumulate))
         loops_.at(q.parent).dataflows |= exec_.weight_stationary ? 1 : 2;
 }
 
-void GemminiDevice::finish_unit(Unit &unit)
+void GemminiDevice::finish_unit(Slot &unit)
 {
-    active_ = &unit;
     const Queued   q   = unit.q;
     const uint64_t seq = unit.seq;
     const Work before = work_now();
-    apply_command(q);
-    const bool faulted = cur().faulted;
+    apply_command(unit);
+    const bool faulted = unit.cur.faulted;
     find(seq)->faulted = faulted;
     credit(q, find(seq), work_now() - before);   /* the RS entry outlives this unit */
     const Queue queue = unit.queue;
-    unit       = Unit{};
+    unit       = Slot{};
     unit.queue = queue;
     // DMACommandTracker.scala:67-80,89-94: alloc.ready observes the
     // registered valid bits, not a tag returned on this same edge.
     if (queue == Queue::Load && q.funct != Funct::Config)
         unit.event = edge_after_cycles(1);
-    active_    = nullptr;
 
     const bool compute = q.funct == Funct::ComputePreloaded ||
                          q.funct == Funct::ComputeAccumulate;
@@ -1543,12 +1542,9 @@ void GemminiDevice::finish_unit(Unit &unit)
     // MVIN. Publish staged rows in command order, without holding up Gets.
     if (queue == Queue::Load) {
         for (auto &u : units_) {
-            if (u.queue == queue && u.phase == Phase::Memory) {
-                active_ = &u;
-                finish_dma_if_ready();
-            }
+            if (u.queue == queue && u.phase == Phase::Memory)
+                finish_dma_if_ready(u);
         }
-        active_ = nullptr;
     }
     feed();
 }
@@ -1563,17 +1559,17 @@ uint32_t GemminiDevice::max_blocks(uint32_t elem_bits) const
 }
 
 /*
- * plan_transfer - split cur().rows into DMA requests.
+ * plan_transfer - split unit.cur.rows into DMA requests.
  * Row r lives at @base + r * @stride; each request is at most dma_max_bytes.
  */
-bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
+bool GemminiDevice::plan_transfer(Slot &unit, MemoryOp op, uint64_t base, uint64_t stride,
                                   uint32_t tile_cols, uint32_t image_cols)
 {
-    cur().op = op;
-    const uint32_t rows = cur().broadcast ? 1 : uint32_t(cur().rows.size());
-    cur().requests_total = rows * cur().requests_per_row;
-    for (uint32_t r = 0; !cur().zero_fill && r < rows; ++r) {
-        const auto bytes = uint32_t(cur().rows[r].size());
+    unit.cur.op = op;
+    const uint32_t rows = unit.cur.broadcast ? 1 : uint32_t(unit.cur.rows.size());
+    unit.cur.requests_total = rows * unit.cur.requests_per_row;
+    for (uint32_t r = 0; !unit.cur.zero_fill && r < rows; ++r) {
+        const auto bytes = uint32_t(unit.cur.rows[r].size());
 
         /* The whole row, last byte included, must sit below 2^64. */
         uint64_t row_base;
@@ -1581,7 +1577,7 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
         if (__builtin_mul_overflow(pixel, stride, &row_base) ||
             __builtin_add_overflow(row_base, base, &row_base) ||
             bytes - 1 > UINT64_MAX - row_base) {
-            cur().to_submit.clear();
+            unit.cur.to_submit.clear();
             return false;
         }
 
@@ -1596,12 +1592,12 @@ bool GemminiDevice::plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
                     packet = uint32_t(s);
                 }
             }
-            cur().to_submit.push_back({row_base + off, r, off, size, packet});
+            unit.cur.to_submit.push_back({row_base + off, r, off, size, packet});
             off += size;
         }
     }
     if (!functional_active_)
-        dma_edge();
+        dma_edge(unit);
     return true;
 }
 
@@ -1624,15 +1620,15 @@ std::optional<uint64_t> GemminiDevice::submit_packet(const Queued &q, MemoryOp o
  * a Put one per A beat. The next row can fire on the last packet's edge.
  * Trace/MemoryPort see useful payload only; no invented padding accesses.
  */
-bool GemminiDevice::issue_packet()
+bool GemminiDevice::issue_packet(Slot &unit)
 {
-    auto &x = cur();
+    auto &x = unit.cur;
     if (reader_.outstanding == timing_.xacts_per_stream ||
         now() < next_a_ || write_beat_)
         return false;
     const Chunk &c = x.to_submit.front();
 
-    const auto id = submit_packet(front(), x.op, c);
+    const auto id = submit_packet(unit.q, x.op, c);
     if (!id)
         return false;
     next_a_ = edge_after_cycles(1);
@@ -1714,15 +1710,15 @@ void GemminiDevice::send_store_beat()
         writer_row_.reset();
 }
 
-void GemminiDevice::dma_edge()
+void GemminiDevice::dma_edge(Slot &unit)
 {
-    auto &x = cur();
+    auto &x = unit.cur;
     const bool read = x.op == MemoryOp::Read;
     auto &stream = read ? reader_ : writer_;
     auto count = [&](unsigned e) { activity_[e].total += timing_.clock.period; };
-    if (stream.owner == active_) {
+    if (stream.owner == &unit) {
         count(read ? 18 : 21);
-        if (issue_packet())
+        if (issue_packet(unit))
             stream.owner = nullptr;
     }
 
@@ -1783,7 +1779,7 @@ void GemminiDevice::dma_edge()
                 const Tick ready = edge_after_cycles(x.from_acc ? 1 : uint64_t(timing_.sp_read_delay) + 1);
                 if (!store_pending())
                     store_edge_ = edge_after_cycles(1);
-                store_norm_.push_back({front(), ready, acc_bank, sp_bank, {}, {}});
+                store_norm_.push_back({unit.q, ready, acc_bank, sp_bank, {}, {}});
                 if (last_block) {
                     const auto row = x.requests_sent / x.requests_per_row - 1;
                     auto &out = store_norm_.back();
@@ -1794,10 +1790,10 @@ void GemminiDevice::dma_edge()
                     }
                 }
             } else if (last_block && !x.zero_fill) {
-                stream.owner = active_;
+                stream.owner = &unit;
             } else if (x.zero_fill) {
                 // ZeroWriter.scala:52-64 emits one block per fire; no Get.
-                reserve_local_writes(edge_after_cycles(2), blocks_for(x.dst.cols, config_.dim),
+                reserve_local_writes(unit, edge_after_cycles(2), blocks_for(x.dst.cols, config_.dim),
                                      x.requests_sent - 1, 0);
             }
             x.row_state = sending && x.requests_sent == x.requests_total
@@ -1808,19 +1804,20 @@ void GemminiDevice::dma_edge()
                 x.row_state = RowState::WaitFirst;
         }
         if (x.row_state == RowState::Done) {
-            port_free_[int(active_->queue)] = edge_after_cycles(1);
+            port_free_[int(unit.queue)] = edge_after_cycles(1);
             try_issue();
         }
     }
-    active_->pace_wait = x.row_state != RowState::Done || stream.owner == active_;
-    if (active_->pace_wait)
-        active_->event = edge_after_cycles(1);
-    finish_dma_if_ready();
+    unit.pace_wait = x.row_state != RowState::Done || stream.owner == &unit;
+    if (unit.pace_wait)
+        unit.event = edge_after_cycles(1);
+    finish_dma_if_ready(unit);
 }
 
-void GemminiDevice::reserve_local_writes(Tick first, uint32_t blocks, uint32_t row, uint32_t first_block)
+void GemminiDevice::reserve_local_writes(Slot &unit, Tick first, uint32_t blocks,
+                                         uint32_t row, uint32_t first_block)
 {
-    auto &x = cur();
+    auto &x = unit.cur;
     auto &free = local_free_[x.dst.address.is_acc];
     // VectorScalarMultiplier.scala:65-77,131-138,158-179 and
     // PixelRepeater.scala:44-54,74-85. Identity bypasses the four scale
@@ -1870,13 +1867,13 @@ void GemminiDevice::reserve_local_writes(Tick first, uint32_t blocks, uint32_t r
     x.local_done = free;
 }
 
-void GemminiDevice::finish_dma_if_ready()
+void GemminiDevice::finish_dma_if_ready(Slot &unit)
 {
-    if (cur().row_state != RowState::Done || !cur().to_submit.empty() ||
-        !cur().in_flight.empty() || cur().pending_returns)
+    if (unit.cur.row_state != RowState::Done || !unit.cur.to_submit.empty() ||
+        !unit.cur.in_flight.empty() || unit.cur.pending_returns)
         return;
-    if (active_->queue == Queue::Load) {
-        const Entry &load = *find(active_->seq);
+    if (unit.queue == Queue::Load) {
+        const Entry &load = *find(unit.seq);
         for (const Entry &older : rs_) {
             if (older.seq == load.seq)
                 break;
@@ -1884,8 +1881,8 @@ void GemminiDevice::finish_dma_if_ready()
                 return;
         }
     }
-    schedule_finish(0);
-    active_->event = std::max(active_->event, cur().local_done);
+    schedule_finish(unit, 0);
+    unit.event = std::max(unit.event, unit.cur.local_done);
 }
 
 /* ---- MVIN / MVOUT ---------------------------------------------------------- */
@@ -1895,14 +1892,15 @@ void GemminiDevice::finish_dma_if_ready()
  * DRAM row r (cols elements) is split into DIM-wide blocks; block b goes to
  * local row  base + b * block_stride + r.  DRAM address 0 means zero-fill.
  */
-void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
+void GemminiDevice::start_mvin(Slot &unit, const LoadState &ld)
 {
+    const auto &cmd = unit.q.command;
     const auto dst = isa::decode_matrix_operand(cmd.rs2, layout_);
 
     if (!ld.valid)
-        return reject("MVIN before its CONFIG_LD");
+        return reject(unit, "MVIN before its CONFIG_LD");
     if (dst.address.garbage)
-        return reject("MVIN to a garbage address");
+        return reject(unit, "MVIN to a garbage address");
 
     const bool     to_acc    = dst.address.is_acc;
     const uint32_t elem_bits = to_acc && !ld.shrink ? config_.accumulator_bits
@@ -1912,64 +1910,64 @@ void GemminiDevice::start_mvin(const RawCommand &cmd, const LoadState &ld)
     const bool scaled = cmd.rs1 != 0 && (config_.is_float() ||
         ((!to_acc || ld.shrink) && ld.scale_bits != FP32_ONE));
     if (!config_.is_float() && scaled && elem_bits != 8)
-        return reject("MVIN scaling only modeled for INT8 inputs");
+        return reject(unit, "MVIN scaling only modeled for INT8 inputs");
     const uint32_t blocks    = blocks_for(dst.cols, config_.dim);
     const uint64_t available = to_acc ? mem_.acc_rows() : mem_.spad_rows();
 
     if (dst.rows == 0 || dst.rows > config_.dim || dst.cols == 0)
-        return reject("MVIN shape outside 1..DIM rows");
+        return reject(unit, "MVIN shape outside 1..DIM rows");
     if (blocks > max_blocks(elem_bits))
-        return reject("MVIN wider than the DMA block limit");
+        return reject(unit, "MVIN wider than the DMA block limit");
     if (blocks > 1 && ld.block_stride < dst.rows)
-        return reject("MVIN block stride smaller than rows");
+        return reject(unit, "MVIN block stride smaller than rows");
     if (dst.address.row + uint64_t(blocks - 1) * ld.block_stride + dst.rows > available)
-        return reject("MVIN past the end of local memory");
+        return reject(unit, "MVIN past the end of local memory");
     const uint8_t pixel_repeats = cmd.rs1 != 0 && to_acc && !ld.shrink ? 1 : ld.pixel_repeats;
     if (pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * pixel_repeats > config_.dim))
-        return reject("MVIN pixel packing outside SPAD row");
+        return reject(unit, "MVIN pixel packing outside SPAD row");
 
-    cur().dst          = dst;
-    cur().elem_bits    = elem_bits;
-    cur().wide_mvin    = to_acc && (config_.is_float() ? !ld.shrink : elem_bits == config_.accumulator_bits);
-    cur().block_stride = ld.block_stride;
-    cur().pixel_repeats = pixel_repeats;
+    unit.cur.dst           = dst;
+    unit.cur.elem_bits     = elem_bits;
+    unit.cur.wide_mvin     = to_acc && (config_.is_float() ? !ld.shrink : elem_bits == config_.accumulator_bits);
+    unit.cur.block_stride  = ld.block_stride;
+    unit.cur.pixel_repeats = pixel_repeats;
     if (scaled)
-        cur().mvin_scale_bits = ld.scale_bits;
-    cur().rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
+        unit.cur.mvin_scale_bits = ld.scale_bits;
+    unit.cur.rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
 
-    cur().zero_fill = cmd.rs1 == 0;
-    cur().broadcast = !cur().zero_fill && ld.stride == 0;
-    active_->phase = Phase::Memory;
-    if (!plan_transfer(MemoryOp::Read, cmd.rs1, ld.stride))
-        return reject("MVIN DRAM range wraps past 2^64");
+    unit.cur.zero_fill = cmd.rs1 == 0;
+    unit.cur.broadcast = !unit.cur.zero_fill && ld.stride == 0;
+    unit.phase = Phase::Memory;
+    if (!plan_transfer(unit, MemoryOp::Read, cmd.rs1, ld.stride))
+        return reject(unit, "MVIN DRAM range wraps past 2^64");
 }
 
 /* Write the staged MVIN rows into SPAD/ACC, block by block. */
-void GemminiDevice::apply_mvin()
+void GemminiDevice::apply_mvin(const Slot &unit)
 {
-    const MatrixOperand &dst  = cur().dst;
+    const MatrixOperand &dst  = unit.cur.dst;
     const uint32_t       dim  = config_.dim;
     std::vector<int64_t> elems(dst.cols);
 
     for (uint32_t r = 0; r < dst.rows; ++r) {
-        unpack_elements(cur().rows[cur().broadcast ? 0 : r].data(), elems.data(), dst.cols,
-                        cur().elem_bits, !config_.is_float());
-        if (cur().mvin_scale_bits && config_.is_float()) {
+        unpack_elements(unit.cur.rows[unit.cur.broadcast ? 0 : r].data(), elems.data(), dst.cols,
+                        unit.cur.elem_bits, !config_.is_float());
+        if (unit.cur.mvin_scale_bits && config_.is_float()) {
             const auto fmt = config_.precision;
             const auto scale_fmt = fmt == Precision::Fp16 ? fmt : Precision::Fp32;
-            const auto bits = *cur().mvin_scale_bits;
-            const auto src = cur().elem_bits == 32 ? Precision::Fp32 : fmt;
+            const auto bits = *unit.cur.mvin_scale_bits;
+            const auto src = unit.cur.elem_bits == 32 ? Precision::Fp32 : fmt;
             for (auto &v : elems) {
                 v = scale(src, v, scale_fmt, bits);
                 if (dst.address.is_acc && src != Precision::Fp32)
                     v = to_format(Precision::Fp32, src, v);
             }
-        } else if (cur().mvin_scale_bits)
-            scale_row(elems, *cur().mvin_scale_bits, 8);
+        } else if (unit.cur.mvin_scale_bits)
+            scale_row(elems, *unit.cur.mvin_scale_bits, 8);
 
         for (uint32_t b = 0; b * dim < dst.cols; ++b) {
             const uint32_t count = std::min(dim, uint32_t(dst.cols) - b * dim);
-            const uint64_t row   = dst.address.row + uint64_t(b) * cur().block_stride + r;
+            const uint64_t row   = dst.address.row + uint64_t(b) * unit.cur.block_stride + r;
             const int64_t *src   = elems.data() + b * dim;
 
             if (dst.address.is_acc)
@@ -1979,7 +1977,7 @@ void GemminiDevice::apply_mvin()
                  * preserving unmasked columns; never cross a SPAD half. */
                 const uint64_t floor = row < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
                 std::vector<int64_t> packed(dim);
-                for (uint32_t p = cur().pixel_repeats; p-- > 0;) {
+                for (uint32_t p = unit.cur.pixel_repeats; p-- > 0;) {
                     if (p > row - floor)
                         continue;
                     mem_.read_spad(row - p, packed.data(), false);   /* staging, not a port read */
@@ -2011,14 +2009,15 @@ void GemminiDevice::narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation
  * goes through the store activation/scale path and is clipped to the
  * input width. Done only when every write is acked.
  */
-void GemminiDevice::start_mvout(const RawCommand &cmd)
+void GemminiDevice::start_mvout(Slot &unit)
 {
+    const auto &cmd = unit.q.command;
     const auto src = isa::decode_matrix_operand(cmd.rs2, layout_);
 
     if (!store_.valid)
-        return reject("MVOUT before CONFIG_ST");
+        return reject(unit, "MVOUT before CONFIG_ST");
     if (src.address.garbage)
-        return reject("MVOUT from a garbage address");
+        return reject(unit, "MVOUT from a garbage address");
 
     const bool     from_acc  = src.address.is_acc;
     const bool     full      = from_acc && src.address.read_full;
@@ -2033,21 +2032,21 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
     const uint32_t local_rows = spatial ? st.orows * st.ocols : src.rows;
     if (!local_rows || (!spatial && src.rows > dim) || !src.cols ||
         src.address.row + uint64_t(blocks - 1) * dim + local_rows > available)
-        return reject("MVOUT shape or range outside local memory");
+        return reject(unit, "MVOUT shape or range outside local memory");
     if ((spatial || full) && blocks > 1)
-        return reject("spatial/full-width MVOUT requires a single channel block");
+        return reject(unit, "spatial/full-width MVOUT requires a single channel block");
     if (spatial && (config_.input_bits % 8 || (full && elem_bits < config_.input_bits)))
-        return reject("spatial MVOUT requires byte lanes that fit the read port");
+        return reject(unit, "spatial MVOUT requires byte lanes that fit the read port");
     if (spatial && !pool && local_rows > (1u << 12))
-        return reject("1-D MVOUT exceeds the StoreController row counter");
+        return reject(unit, "1-D MVOUT exceeds the StoreController row counter");
     if (pool && (!st.pool_size || !st.porows || !st.pocols))
-        return reject("empty MVOUT pool window or output tile");
+        return reject(unit, "empty MVOUT pool window or output tile");
     if (blocks > max_blocks(elem_bits))
-        return reject("MVOUT wider than the DMA block limit");
+        return reject(unit, "MVOUT wider than the DMA block limit");
     /* Baseline AccumulatorScale falls through to identity for activation
      * 2/3/4 (normalizations disabled). CONFIG_ST supplies only the low
      * two bits; CONFIG_NORM, which could set the high bit, still faults. */
-    if (from_acc && !full && st.activation >= 2 && st.activation <= 4 && !front().parent)
+    if (from_acc && !full && st.activation >= 2 && st.activation <= 4 && !unit.q.parent)
         ++ignored_activation_commands_;      /* count ISA commands, not generated stores */
 
     /* Float acc_scale_t (gemmini_params.h ACC_SCALE): round half to even of
@@ -2075,10 +2074,10 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
         }
     };
     const uint32_t rows = pool ? st.porows * st.pocols : local_rows;
-    cur().rows.assign(rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits)));
+    unit.cur.rows.assign(rows, std::vector<uint8_t>(packed_bytes(src.cols, elem_bits)));
     std::vector<uint8_t> sample(pool && full ? packed_bytes(dim, elem_bits) : 0);
     for (uint32_t r = 0; r < rows; ++r) {
-        auto &out = cur().rows[r];
+        auto &out = unit.cur.rows[r];
         if (!pool) {
             for (uint32_t b = 0; b < blocks; ++b) {
                 read_block(uint64_t(b) * dim + r);
@@ -2120,30 +2119,31 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
         pack_elements(out.data(), values.data(), lanes, config_.input_bits);
     }
 
-    active_->phase = Phase::Memory;
-    cur().requests_per_row = pool ? st.pool_size * st.pool_size : blocks;
-    cur().from_acc = from_acc;
-    cur().dst = src; // local address used by the store-side read arbiter
-    if (!plan_transfer(MemoryOp::Write, cmd.rs1, st.dram_stride_bytes,
+    unit.phase = Phase::Memory;
+    unit.cur.requests_per_row = pool ? st.pool_size * st.pool_size : blocks;
+    unit.cur.from_acc = from_acc;
+    unit.cur.dst = src; // local address used by the store-side read arbiter
+    if (!plan_transfer(unit, MemoryOp::Write, cmd.rs1, st.dram_stride_bytes,
                        spatial ? (pool ? st.pocols : st.ocols) : 0, st.pool_out_dim))
-        return reject("MVOUT DRAM range wraps past 2^64");
+        return reject(unit, "MVOUT DRAM range wraps past 2^64");
 }
 
 /* ---- CONFIG ----------------------------------------------------------------- */
 
-void GemminiDevice::do_config(const RawCommand &cmd)
+void GemminiDevice::do_config(Slot &unit)
 {
+    const auto &cmd = unit.q.command;
     const auto ctx = footprint_context();
     switch (isa::decode_config_kind(cmd.rs1)) {
     case ConfigKind::Execute: {
         const auto f = isa::decode_config_ex(cmd.rs1, cmd.rs2);
         if (!f.set_only_strides && f.b_transpose &&
             (f.weight_stationary ? f.a_transpose : !f.a_transpose))
-            return fault(f.weight_stationary ? "WS has only one transposer" : "OS has only one transposer");
+            return fault(unit, f.weight_stationary ? "WS has only one transposer" : "OS has only one transposer");
         /* CONFIG cannot carry a pending tag across a dataflow change.
          * With no intervening multiply its flush has no defined A/B tile. */
         if ((preload_ && !preload_->address.garbage) || (os_delayed_ && !os_delayed_->address.garbage))
-            fault("CONFIG_EX draining a PRELOAD without defined multiply operands");
+            fault(unit, "CONFIG_EX draining a PRELOAD without defined multiply operands");
         preload_.reset();
         os_delayed_.reset();
         fused_preload_ = false;
@@ -2167,7 +2167,7 @@ void GemminiDevice::do_config(const RawCommand &cmd)
     case ConfigKind::Load: {
         const auto f = isa::decode_config_ld(cmd.rs1, cmd.rs2);
         if (f.state_id > 2)
-            return fault("CONFIG_LD state id 3 does not exist");
+            return fault(unit, "CONFIG_LD state id 3 does not exist");
         load_[f.state_id] = {true, f.shrink, ctx.narrow_local_stride(f.block_stride),
                              f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats),
                              f.scale_bits};
@@ -2182,7 +2182,7 @@ void GemminiDevice::do_config(const RawCommand &cmd)
         return;
     }
     case ConfigKind::Normalization:
-        return fault("CONFIG_NORM: default Gemmini has no normalization unit");
+        return fault(unit, "CONFIG_NORM: default Gemmini has no normalization unit");
     }
 }
 
@@ -2190,7 +2190,7 @@ void GemminiDevice::do_config(const RawCommand &cmd)
 
 /* Command dimensions are logical. EX swaps the physical read dimensions
  * before zero-padding; the OS array consumes A down columns by default. */
-bool GemminiDevice::read_tile(MatrixOperand m, bool transpose, uint16_t stride, Tile &tile)
+bool GemminiDevice::read_tile(Slot &unit, MatrixOperand m, bool transpose, uint16_t stride, Tile &tile)
 {
     const uint32_t dim = config_.dim;
     tile.assign(std::size_t(dim) * dim, 0);
@@ -2199,7 +2199,7 @@ bool GemminiDevice::read_tile(MatrixOperand m, bool transpose, uint16_t stride, 
     if (transpose)
         std::swap(m.rows, m.cols);
     if (m.rows > dim || m.cols > dim) {
-        fault("mesh input larger than DIM");
+        fault(unit, "mesh input larger than DIM");
         return false;
     }
     std::vector<int64_t> row(dim);
@@ -2240,16 +2240,16 @@ static int64_t rounded_shift(int64_t v, uint32_t shift)
     return v < 0 ? -result : result;
 }
 
-void GemminiDevice::write_tile(const MatrixOperand &c, const Tile &tile, uint32_t rows,
+void GemminiDevice::write_tile(Slot &unit, const MatrixOperand &c, const Tile &tile, uint32_t rows,
                                uint32_t shift)
 {
     if (c.address.garbage || !c.cols || !c.rows)
         return;
     if (tile.empty())
-        return fault("mesh output depends on undefined PE contents");
+        return fault(unit, "mesh output depends on undefined PE contents");
     if (c.address.is_acc && c.address.accumulate && c.rows > 1 && rows > 1 &&
         exec_.c_stride % mem_.acc_rows() == 0)
-        return fault("consecutive mesh rows accumulate to the same ACC address");
+        return fault(unit, "consecutive mesh rows accumulate to the same ACC address");
     std::vector<int64_t> row(c.cols);
     for (uint32_t counter = 0; counter < rows; ++counter) {
         const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
@@ -2283,18 +2283,19 @@ void GemminiDevice::write_tile(const MatrixOperand &c, const Tile &tile, uint32_
     }
 }
 
-void GemminiDevice::do_preload(const RawCommand &cmd)
+void GemminiDevice::do_preload(Slot &unit)
 {
+    const auto &cmd = unit.q.command;
     const auto ctx = footprint_context();
     if (!exec_.valid)
-        return fault("PRELOAD before CONFIG_EX");
+        return fault(unit, "PRELOAD before CONFIG_EX");
     const auto d = ctx.mesh_operand(cmd.rs1);
     const auto c = ctx.mesh_operand(cmd.rs2);
     const bool ws = exec_.weight_stationary;
     if (!c.address.garbage && (c.rows > config_.dim || c.cols > config_.dim))
-        return fault("mesh output larger than DIM");
+        return fault(unit, "mesh output larger than DIM");
     Tile next;
-    if (!read_tile(d, ws && exec_.b_transpose, 1, next))
+    if (!read_tile(unit, d, ws && exec_.b_transpose, 1, next))
         return;
 
     /* Back-to-back PRELOADs are two single-preload passes, not a queue
@@ -2304,16 +2305,16 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
         if (exec_.a_transpose) {
             /* The transposer prefetched this command's rs1 as the A operand. */
             Tile a;
-            if (!read_tile(d, true, exec_.a_stride, a))
+            if (!read_tile(unit, d, true, exec_.a_stride, a))
                 return;
             /* rows(A) x cols(A) x cols(B): A is rs1 read transposed. */
             if (!d.address.garbage && !held_.empty())
                 macs_ += uint64_t(d.rows) * d.cols * held_cols_;
             if (preload_->cols && preload_->rows)
-                write_tile(*preload_, mesh_product(a, held_, Tile(next.size(), 0), preload_->rows),
+                write_tile(unit, *preload_, mesh_product(a, held_, Tile(next.size(), 0), preload_->rows),
                            config_.dim, 0);
         } else {
-            write_tile(*preload_, Tile(next.size(), 0), config_.dim, 0);
+            write_tile(unit, *preload_, Tile(next.size(), 0), config_.dim, 0);
         }
     }
     if (!ws) {
@@ -2323,7 +2324,7 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
                 std::swap(held_cols_, incoming_cols_);
             }
             if (os_delayed_)
-                write_tile(*os_delayed_, incoming_, config_.dim, flush_flip_ ? exec_.shift : 0);
+                write_tile(unit, *os_delayed_, incoming_, config_.dim, flush_flip_ ? exec_.shift : 0);
             os_delayed_ = preload_;
         }
         fused_preload_ = false;
@@ -2337,9 +2338,9 @@ void GemminiDevice::do_preload(const RawCommand &cmd)
 /* EX can fuse COMPUTE / PRELOAD only with the following compute in view
  * and without a pending output alias (ExecuteController.scala:220-228,
  * 599-621). Otherwise use its single-multiply and flush path. */
-const GemminiDevice::Entry *GemminiDevice::overlapping_preload(const MatrixOperand &tag) const
+const Entry *GemminiDevice::overlapping_preload(const Slot &unit, const MatrixOperand &tag) const
 {
-    auto p = std::find_if(rs_.begin(), rs_.end(), [&](const Entry &e) { return e.seq > active_->seq; });
+    auto p = std::find_if(rs_.begin(), rs_.end(), [&](const Entry &e) { return e.seq > unit.seq; });
     if (p == rs_.end() || p->q.funct != Funct::Preload)
         return nullptr;
     auto m = std::next(p);
@@ -2386,11 +2387,12 @@ GemminiDevice::Tile GemminiDevice::mesh_product(const Tile &a, const Tile &b, co
     return result;
 }
 
-void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
+void GemminiDevice::do_compute(Slot &unit, bool flip)
 {
+    const auto &cmd = unit.q.command;
     const auto ctx = footprint_context();
     if (!exec_.valid)
-        return fault("COMPUTE before CONFIG_EX");
+        return fault(unit, "COMPUTE before CONFIG_EX");
     const auto a = ctx.mesh_operand(cmd.rs1);
     const auto b = ctx.mesh_operand(cmd.rs2);
     const bool ws = exec_.weight_stationary;
@@ -2398,8 +2400,8 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
     preload_.reset();
 
     Tile av, bv;
-    if (!read_tile(a, exec_.a_transpose, exec_.a_stride, av) ||
-        !read_tile(b, !ws && exec_.b_transpose, 1, bv))
+    if (!read_tile(unit, a, exec_.a_transpose, exec_.a_stride, av) ||
+        !read_tile(unit, b, !ws && exec_.b_transpose, 1, bv))
         return;
     /* A single multiply cannot feed an operand through the transposer
      * in the same pass. Without a preload the previous single multiply
@@ -2427,7 +2429,7 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
             macs_ += uint64_t(a.rows) * a.cols * held_cols_;
     }
     if (os_delayed_) {
-        write_tile(*os_delayed_, incoming_, config_.dim, flip ? exec_.shift : 0);
+        write_tile(unit, *os_delayed_, incoming_, config_.dim, flip ? exec_.shift : 0);
         os_delayed_.reset();
     }
     /* No D read in a standalone multiply. A following preload replaces
@@ -2435,7 +2437,7 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
     incoming_.clear();
     incoming_cols_ = 0;
     const uint32_t dim = config_.dim;
-    const Entry *next = tag ? overlapping_preload(*tag) : nullptr;
+    const Entry *next = tag ? overlapping_preload(unit, *tag) : nullptr;
     if (ws) {
         /* On a dataflow switch the selected register may contain an OS
          * sum. PE.scala:121,127 reinterprets its low inputType bits. */
@@ -2449,7 +2451,7 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
         // WS drains only this prefix; padded A rows can still contribute D.
         // Keep the pass length for write_tile, and all PE rows for OS reuse.
         if (tag && !tag->address.garbage && tag->cols && tag->rows)
-            write_tile(*tag, mesh_product(av, held_, bv, std::min<uint32_t>(rows, tag->rows)), rows, 0);
+            write_tile(unit, *tag, mesh_product(av, held_, bv, std::min<uint32_t>(rows, tag->rows)), rows, 0);
     } else {
         held_ = mesh_product(av, bv, held_, dim);
         held_cols_ = 0;                    /* an OS sum, not a weight tile */
@@ -2461,7 +2463,7 @@ void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
         } else if (tag && !tag->address.garbage) {
             held_.swap(incoming_);
             held_cols_ = 0;
-            write_tile(*tag, incoming_, dim, exec_.shift);
+            write_tile(unit, *tag, incoming_, dim, exec_.shift);
             incoming_.clear();
         }
     }

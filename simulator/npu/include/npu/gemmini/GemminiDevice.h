@@ -49,9 +49,9 @@
 #include "npu/Device.h"
 #include "npu/LocalMemory.h"
 #include "npu/NpuConfig.h"
-#include "npu/isa/Decoder.h"
+#include "npu/isa/Operands.h"
+#include "npu/profiles/gemmini/ControllerTypes.h"
 #include "npu/profiles/gemmini/Footprint.h"
-#include "npu/runtime/RowRange.h"
 
 namespace diollama::npu::gemmini
 {
@@ -184,82 +184,6 @@ private:
 
     using Tile = std::vector<int64_t>;     /* row-major, zero-padded to DIM */
 
-    /* ---- the command being executed ----------------------------------- */
-    enum class Phase : uint8_t { Idle, Start, Memory, Mesh, Finish };
-
-    struct Chunk                           /* one DMA request              */
-    {
-        uint64_t address;
-        uint32_t row;                      /* staging row index            */
-        uint32_t offset;                   /* byte offset in that row      */
-        uint32_t size;
-        uint32_t packet_bytes;             /* aligned TL envelope, not payload */
-    };
-
-    enum class RowState { First, WaitFirst, Sending, Done };
-
-    struct Current
-    {
-        bool     faulted = false;
-        MemoryOp op      = MemoryOp::Read;
-
-        /* MVIN destination, applied when the last read returns. */
-        isa::MatrixOperand dst;
-        uint32_t           elem_bits    = 0;
-        bool               wide_mvin    = false; // LoadController.has_acc_bitwidth
-        uint16_t           block_stride = 0;
-        uint8_t            pixel_repeats = 1;
-        std::optional<uint32_t> mvin_scale_bits;
-
-        std::vector<std::vector<uint8_t>>    rows;       /* staging buffers */
-        std::deque<Chunk>                    to_submit;
-        std::unordered_map<uint64_t, Chunk>  in_flight;  /* by request id   */
-        RowState row_state = RowState::First;
-        uint32_t requests_per_row = 1;     /* store blocks or pooling taps */
-        uint32_t requests_sent = 0, requests_total = 0;
-        uint32_t pending_returns = 0;
-        Tick local_done = 0;
-        struct Input {
-            isa::MatrixOperand tile{};
-            uint32_t sent = 0;
-        };
-        Input mesh[3]; // A, B, D; D reads rows in reverse order
-        uint32_t mesh_rows = 0;
-        bool from_acc = false;
-        bool     zero_fill = false, broadcast = false;
-    };
-
-    struct Queued
-    {
-        RawCommand command;
-        isa::Funct funct;
-        uint64_t   parent = 0;             /* LOOP_WS that generated it    */
-        Tick       accepted = 0;           /* trace only                   */
-    };
-
-    /* Work a command's effect did (trace only, never read by the model).
-     * No member initializers, so it can be a default argument here;
-     * always value-initialize it ({}). */
-    struct Work
-    {
-        uint64_t macs, spad_reads, spad_writes, acc_reads, acc_writes;
-
-        Work &operator+=(const Work &o) noexcept
-        {
-            macs += o.macs;
-            spad_reads += o.spad_reads;
-            spad_writes += o.spad_writes;
-            acc_reads += o.acc_reads;
-            acc_writes += o.acc_writes;
-            return *this;
-        }
-        Work operator-(const Work &o) const noexcept
-        {
-            return {macs - o.macs, spad_reads - o.spad_reads, spad_writes - o.spad_writes,
-                    acc_reads - o.acc_reads, acc_writes - o.acc_writes};
-        }
-    };
-
     /* LOOP_WS_CONFIG_* registers (RTL LoopMatmul loop_being_configured). */
     struct LoopConfig
     {
@@ -278,43 +202,14 @@ private:
         uint8_t    dataflows = 0;          /* COMPUTEs ran: 1 WS, 2 OS     */
     };
 
-    /* ---- reservation station -------------------------------------------- */
-    struct Entry
-    {
-        uint64_t seq;                      /* program order                */
-        Queued   q;
-        Queue    queue;
-        runtime::RowRange opa;             /* dst if opa_is_dst, else src  */
-        runtime::RowRange opb;             /* second source                */
-        bool     opa_is_dst = false;
-        bool     issued     = false;
-        bool     faulted    = false;
-        Tick     earliest   = 0;           /* uncontended controller arrival */
-        Work     work{};                   /* credited at effect time      */
-    };
-
-    /* One controller: runs one issued command at a time. */
-    /* One in-flight command slot of a controller. */
-    struct Unit
-    {
-        Queue    queue     = Queue::Load;
-        bool     busy      = false;
-        Phase    phase     = Phase::Idle;
-        Tick     event     = 0;            /* Start, Finish, or next DMA   */
-        bool     pace_wait = false;        /* Memory: next request at event */
-        uint64_t seq       = 0;
-        Queued   q;
-        Current  cur;
-    };
-
     /* ---- execution ------------------------------------------------------ */
     bool  enqueue(const Queued &q);
     void  feed();
     void  start_loop();
     bool  loop_needs_timing() const;
     void  run_functional(std::optional<Queued> first = std::nullopt);
-    void  submit_functional_dma();
-    void  functional_memory_responded();
+    void  submit_functional_dma(Slot &unit);
+    void  functional_memory_responded(Slot &unit);
     void  expand_loop_ws(const Queued &q);
     void  expand_loop_conv(const Queued &q);
     void  do_counter(const RawCommand &cmd);
@@ -330,49 +225,48 @@ private:
     uint32_t capacity(Queue queue) const;
 
     bool issuing(Queue queue) const;
-    void start_unit(Unit &unit);
-    bool start_dma(const Queued &q);
-    void apply_command(const Queued &q);
-    void mesh_edge();
-    void finish_unit(Unit &unit);
+    void start_unit(Slot &unit);
+    bool start_dma(Slot &unit);
+    void apply_command(Slot &unit);
+    void mesh_edge(Slot &unit);
+    void finish_unit(Slot &unit);
     void trace_command(const Queued &q, Stage stage, bool faulted = false,
                        const Work &work = {}) const;
     void trace_loop(const RunningLoop &loop, bool faulted = false) const;
     Work work_now() const noexcept;
     void credit(const Queued &q, Entry *entry, const Work &work);
-    void retire_functional(const Queued &q, const Work &work);
-    void schedule_finish(uint64_t cycles);
+    void retire_functional(const Slot &unit, const Work &work);
+    void schedule_finish(Slot &unit, uint64_t cycles);
 
-    /* The unit whose command is being started, finished or fed by DMA. */
-    Current      &cur() noexcept { return active_->cur; }
-    const Queued &front() const noexcept { return active_->q; }
-    void fault(const char *reason);
-    void reject(const char *reason);
+    void fault(Slot &unit, const char *reason);
+    void reject(Slot &unit, const char *reason);
 
-    void start_mvin(const RawCommand &cmd, const LoadState &ld);
-    void start_mvout(const RawCommand &cmd);
-    void apply_mvin();
+    void start_mvin(Slot &unit, const LoadState &ld);
+    void start_mvout(Slot &unit);
+    void apply_mvin(const Slot &unit);
     void narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation, uint32_t scale_bits) const;
-    bool plan_transfer(MemoryOp op, uint64_t base, uint64_t stride,
+    bool plan_transfer(Slot &unit, MemoryOp op, uint64_t base, uint64_t stride,
                        uint32_t tile_cols = 0, uint32_t image_cols = 0);
-    void dma_edge();
+    void dma_edge(Slot &unit);
     void store_edge();
-    bool issue_packet(); /* true when the stream has consumed the whole row */
+    bool issue_packet(Slot &unit); /* true when the stream has consumed the whole row */
     std::optional<uint64_t> submit_packet(const Queued &q, MemoryOp op, const Chunk &c,
                                           const std::vector<uint8_t> *row = nullptr);
-    void finish_read_packet(const Chunk &c, const MemoryResponse &response);
+    void finish_read_packet(Slot &unit, const Chunk &c, const MemoryResponse &response);
     void finish_write_packet(const Queued &q, const Chunk &c, uint64_t id, bool ok);
-    void finish_dma_if_ready();
-    void reserve_local_writes(Tick first, uint32_t blocks, uint32_t row, uint32_t first_block);
+    void finish_dma_if_ready(Slot &unit);
+    void reserve_local_writes(Slot &unit, Tick first, uint32_t blocks,
+                              uint32_t row, uint32_t first_block);
 
-    void do_config(const RawCommand &cmd);
-    void do_preload(const RawCommand &cmd);
-    void do_compute(const RawCommand &cmd, bool flip);
+    void do_config(Slot &unit);
+    void do_preload(Slot &unit);
+    void do_compute(Slot &unit, bool flip);
 
-    bool read_tile(isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
+    bool read_tile(Slot &unit, isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
     Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
-    const Entry *overlapping_preload(const isa::MatrixOperand &tag) const;
-    void write_tile(const isa::MatrixOperand &c, const Tile &tile, uint32_t rows, uint32_t shift);
+    const Entry *overlapping_preload(const Slot &unit, const isa::MatrixOperand &tag) const;
+    void write_tile(Slot &unit, const isa::MatrixOperand &c, const Tile &tile,
+                    uint32_t rows, uint32_t shift);
     uint32_t max_blocks(uint32_t elem_bits) const;
 
     NpuConfig               config_;
@@ -396,13 +290,14 @@ private:
     bool                     flush_flip_ = false;
 
     std::deque<Entry>       rs_;               /* accepted, not completed */
-    std::vector<Unit>       units_;            /* every slot, all queues  */
+    /* Fixed after construction: Stream::owner and DReturn::unit point into this vector. */
+    std::vector<Slot>       units_;
     static constexpr size_t NO_UNIT = SIZE_MAX;
     size_t earliest_unit() const;
     mutable size_t          earliest_unit_ = NO_UNIT; /* next_event()'s pick */
     Tick                    port_free_[3] = {0, 0, 0}; /* EX mesh issue    */
     struct Stream {
-        Unit *owner = nullptr;             /* one accepted row being packetized */
+        Slot *owner = nullptr;             /* one accepted row being packetized */
         uint32_t outstanding = 0;
         uint32_t bytes = 0, latency = 0;   /* external counters wrap at 32 bits */
     };
@@ -430,7 +325,7 @@ private:
     struct WriteAck { Queued q; Chunk packet; };
     std::unordered_map<uint64_t, WriteAck> write_acks_;
     // Shared TileLink D channel: Get data (unit), or Put ack (id).
-    struct DReturn { Tick at; Unit *unit; uint64_t id; bool ok; };
+    struct DReturn { Tick at; Slot *unit; uint64_t id; bool ok; };
     std::deque<DReturn> d_returns_;
     Tick last_d_beat_ = 0;
     // Independent input-width and full ACC pipelines, including write backpressure.
@@ -449,8 +344,7 @@ private:
     std::deque<AccWrite> acc_writes_;
     std::deque<AccReadUse> sp_writes_; // single-ported SPAD write priority
     uint64_t covered_preload_ = 0; /* seq of PRELOAD fed by a mul_pre pass */
-    Unit                   *active_ = nullptr;
-    std::optional<Unit> functional_unit_;
+    std::optional<Slot> functional_unit_;
     bool functional_active_ = false;
     uint64_t                next_seq_ = 1;
     std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE  */
