@@ -60,7 +60,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial),
       issue_(timing.serial, timing.ex_in_flight),
-      dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8)
+      dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
+      local_ports_(timing.clock, mem_.spad_rows(), config_.spad_bank_rows)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
         timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
@@ -666,8 +667,8 @@ void GemminiDevice::memory_responded()
         x.in_flight.erase(it);
         const Tick last = dma_.queue_read(now(), unit, chunk);
         load_.scale_return(unit, chunk, last, timing_.clock, config_, dma_,
-            [this, &unit](Tick first, uint32_t blocks, uint32_t row, uint32_t first_block) {
-                reserve_local_writes(unit, first, blocks, row, first_block);
+            [this, &x](Tick first, uint32_t blocks, uint32_t row, uint32_t first_block) {
+                x.local_done = local_ports_.reserve_dma_writes(now(), {x, first, blocks, row, first_block});
             });
         finish_read_packet(unit, chunk, *response);
         finish_dma_if_ready(unit);
@@ -874,7 +875,7 @@ void GemminiDevice::advance_mesh(Slot &unit)
         schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_));
         return;
     }
-    const bool done = execute_.mesh_edge(x, now(), sp_writes_);
+    const bool done = execute_.mesh_edge(x, now(), local_ports_.mesh_writes(now()));
     port_free_[int(Queue::Execute)] = edge_after_cycles(1);
     if (done)
         schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_ + 1));
@@ -1097,15 +1098,9 @@ void GemminiDevice::dma_edge(Slot &unit)
         const auto bank_rows = mem_.acc_rows() / config_.acc_banks;
         const int acc_bank = local_read && x.from_acc ? int(source_row / bank_rows) : -1;
         const int sp_bank = local_read && !x.from_acc ? int(source_row / config_.spad_bank_rows) : -1;
-        // AccumulatorMem.scala:294-310,326-335: one unconsumed response
-        // per bank, RMW owns the read port, and no forwarding from either
-        // of the two pending write registers (GemminiConfigs.scala:48).
-        const bool rmw = acc_bank >= 0 && std::any_of(acc_writes_.begin(), acc_writes_.end(),
-            [&](const AccWrite &w) {
-                return (w.accumulate && w.edge == now() && int(w.row / bank_rows) == acc_bank) ||
-                       (w.row == source_row && w.edge < now() &&
-                        now() <= w.edge + 2 * timing_.clock.period);
-            });
+        // AccumulatorMem.scala:294-310,326-335: one unconsumed response per bank.
+        const bool rmw = acc_bank >= 0 &&
+            local_ports_.blocks_acc_read(now(), acc_bank, source_row, bank_rows);
         const bool store_ready = !read && store_.can_accept(acc_bank, sp_bank);
         const bool sending = x.row_state == RowState::Sending;
         if (sending)
@@ -1123,8 +1118,8 @@ void GemminiDevice::dma_edge(Slot &unit)
                 dma_.begin_read(unit);
             } else if (x.zero_fill) {
                 // ZeroWriter.scala:52-64 emits one block per fire; no Get.
-                reserve_local_writes(unit, edge_after_cycles(2), blocks_for(x.dst.cols, config_.dim),
-                                     x.requests_sent - 1, 0);
+                x.local_done = local_ports_.reserve_dma_writes(now(),
+                    {x, edge_after_cycles(2), blocks_for(x.dst.cols, config_.dim), x.requests_sent - 1, 0});
             }
             x.row_state = sending && x.requests_sent == x.requests_total
                               ? RowState::Done : RowState::Sending;
@@ -1142,59 +1137,6 @@ void GemminiDevice::dma_edge(Slot &unit)
     if (unit.pace_wait)
         unit.event = edge_after_cycles(1);
     finish_dma_if_ready(unit);
-}
-
-void GemminiDevice::reserve_local_writes(Slot &unit, Tick first, uint32_t blocks,
-                                         uint32_t row, uint32_t first_block)
-{
-    auto &x = unit.cur;
-    auto &free = local_free_[x.dst.address.is_acc];
-    // VectorScalarMultiplier.scala:65-77,131-138,158-179 and
-    // PixelRepeater.scala:44-54,74-85. Identity bypasses the four scale
-    // units, but neither broadcast nor packed pixels bypasses SRAM writes.
-    const uint32_t repeats = x.broadcast && !x.mvin_scale_bits ? x.dst.rows : 1;
-    const uint64_t writes = uint64_t(blocks) * repeats;
-    const Tick step = x.pixel_repeats * timing_.clock.period;
-    Tick start = std::max(first, free);
-    if (!x.dst.address.is_acc) {
-        while (!sp_writes_.empty() && sp_writes_.front().edge < now())
-            sp_writes_.pop_front();
-        for (uint32_t b = 0; b < blocks; ++b)
-            for (uint32_t i = 0; i < repeats; ++i) {
-                const uint64_t addr = x.dst.address.row + uint64_t(first_block + b) *
-                    x.block_stride + row + repeats - 1 - i;
-                const uint64_t floor = addr < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
-                for (uint32_t j = 0; j < x.pixel_repeats; ++j) {
-                    const uint32_t sub = x.pixel_repeats - 1 - j;
-                    if (addr >= floor + sub)
-                        sp_writes_.push_back({start + (b * repeats + i) * step +
-                            j * timing_.clock.period, uint32_t((addr-sub) / config_.spad_bank_rows)});
-                }
-            }
-    }
-    if (x.dst.address.is_acc) {
-        const Tick latency = 2 * timing_.clock.period; // GemminiConfigs.scala:48
-        while (!acc_writes_.empty() && acc_writes_.front().edge + latency < now())
-            acc_writes_.pop_front();
-        for (uint32_t b = 0; b < blocks; ++b)
-            for (uint32_t i = 0; i < repeats; ++i) {
-                const auto addr = x.dst.address.row + (first_block + b) * x.block_stride +
-                                  row + repeats - 1 - i;
-                const Tick offset = (b * repeats + i) * step;
-                if (x.dst.address.accumulate)
-                    for (auto it = acc_writes_.rbegin(); it != acc_writes_.rend(); ++it) {
-                        if (it->edge + latency < start + offset)
-                            break;
-                        if (it->row == addr) {
-                            start = it->edge + latency + timing_.clock.period - offset;
-                            break;
-                        }
-                    }
-                acc_writes_.push_back({start + offset, uint32_t(addr), x.dst.address.accumulate});
-            }
-    }
-    free = start + writes * step;
-    x.local_done = free;
 }
 
 void GemminiDevice::finish_dma_if_ready(Slot &unit)

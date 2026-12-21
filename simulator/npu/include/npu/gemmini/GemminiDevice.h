@@ -57,6 +57,7 @@
 #include "npu/profiles/gemmini/Footprint.h"
 #include "npu/profiles/gemmini/IssuePolicy.h"
 #include "npu/profiles/gemmini/LoadController.h"
+#include "npu/profiles/gemmini/LocalPorts.h"
 #include "npu/profiles/gemmini/LoopWsEmitter.h"
 #include "npu/profiles/gemmini/StoreController.h"
 
@@ -211,8 +212,6 @@ private:
     void finish_read_packet(Slot &unit, const Chunk &c, const MemoryResponse &response);
     void finish_write_packet(const Queued &q, const Chunk &c, uint64_t id, bool ok);
     void finish_dma_if_ready(Slot &unit);
-    void reserve_local_writes(Slot &unit, Tick first, uint32_t blocks,
-                              uint32_t row, uint32_t first_block);
 
     void do_config(Slot &unit);
 
@@ -240,10 +239,7 @@ private:
         uint32_t bytes = 0, latency = 0;   /* external counters wrap at 32 bits */
     };
     StreamCounters read_stats_, write_stats_;
-    Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
-    struct AccWrite { Tick edge; uint32_t row; bool accumulate; };
-    std::deque<AccWrite> acc_writes_;
-    std::deque<SpWrite> sp_writes_; // single-ported SPAD write priority
+    LocalPorts local_ports_;
     std::optional<Slot> functional_unit_;
     bool functional_active_ = false;
 

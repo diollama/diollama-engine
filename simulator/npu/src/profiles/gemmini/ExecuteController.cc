@@ -107,10 +107,8 @@ void ExecuteController::start_compute(Slot &unit)
     unit.cur.mesh_rows = rows;
 }
 
-bool ExecuteController::mesh_edge(Current &x, Tick now, std::deque<SpWrite> &writes) const
+bool ExecuteController::mesh_edge(Current &x, Tick now, const std::deque<SpWrite> &writes) const
 {
-    while (!writes.empty() && writes.front().edge < now)
-        writes.pop_front();
     // ExecuteController.scala:316-359,424-439: counters advance independently,
     // at most one ahead. Address arbitration includes padded rows, SRAM reads
     // do not. Configs.scala:44 and Scratchpad.scala:137-165 give writes priority.

@@ -3,11 +3,10 @@
 #include <functional>
 
 #include "npu/profiles/gemmini/IssuePolicy.h"
+#include "npu/profiles/gemmini/LocalPorts.h"
 
 namespace diollama::npu::gemmini
 {
-
-struct SpWrite { Tick edge; uint32_t bank; };
 
 class ExecuteController
 {
@@ -27,7 +26,7 @@ public:
     void start_preload(Slot &unit) const;
     void start_compute(Slot &unit);
     /* Advance one nonempty mesh pass by one edge; true on the last input. */
-    bool mesh_edge(Current &x, Tick now, std::deque<SpWrite> &writes) const;
+    bool mesh_edge(Current &x, Tick now, const std::deque<SpWrite> &writes) const;
 
     /* Report each fault synchronously, including a drain that continues to update state. */
     using Fault = std::function<void(const char *)>;
