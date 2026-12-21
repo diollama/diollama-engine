@@ -54,6 +54,7 @@
 #include "npu/profiles/gemmini/DmaFabric.h"
 #include "npu/profiles/gemmini/Footprint.h"
 #include "npu/profiles/gemmini/IssuePolicy.h"
+#include "npu/profiles/gemmini/LoadController.h"
 
 namespace diollama::npu::gemmini
 {
@@ -154,16 +155,6 @@ private:
     }
 
     /* ---- architectural state set by CONFIG ---------------------------- */
-    struct LoadState                       /* one per MVIN, MVIN2, MVIN3   */
-    {
-        bool     valid        = false;
-        bool     shrink       = false;
-        uint16_t block_stride = 0;
-        uint64_t stride       = 0;         /* DRAM bytes between rows      */
-        uint8_t  pixel_repeats = 1;
-        uint32_t scale_bits    = 0;
-    };
-
     struct StoreState
     {
         bool                    valid      = false;
@@ -239,9 +230,7 @@ private:
     void fault(Slot &unit, const char *reason);
     void reject(Slot &unit, const char *reason);
 
-    void start_mvin(Slot &unit, const LoadState &ld);
     void start_mvout(Slot &unit);
-    void apply_mvin(const Slot &unit);
     void narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation, uint32_t scale_bits) const;
     bool plan_transfer(Slot &unit, MemoryOp op, uint64_t base, uint64_t stride,
                        uint32_t tile_cols = 0, uint32_t image_cols = 0);
@@ -273,7 +262,7 @@ private:
     isa::LocalAddressLayout layout_;
     LocalMemory             mem_;
 
-    LoadState                load_[3];
+    LoadController           load_;
     StoreState               store_;
     ExecState                exec_;
     std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */
@@ -317,16 +306,6 @@ private:
     }
     void send_store_beat();
     Tick store_edge_ = 0;
-    // Independent input-width and full ACC pipelines, including write backpressure.
-    struct FpScaler {
-        Tick input_free = 0;
-        std::deque<Tick> writes;
-    } fp_scalers_[2];
-    // INT8 mvin scaler: input register, three in-order vector tags and
-    // four pipelined lanes (VectorScalarMultiplier.scala:65-67,100-121,
-    // 158-179; Configs.scala:106). Edges at which each can be reused.
-    Tick scale_input_free_ = 0, scale_lanes_free_ = 0, scale_tags_free_[3] = {};
-    unsigned scale_tail_ = 0;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     struct AccReadUse { Tick edge; uint32_t bank; };
     struct AccWrite { Tick edge; uint32_t row; bool accumulate; };

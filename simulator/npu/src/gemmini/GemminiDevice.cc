@@ -16,9 +16,6 @@
 #include "npu/isa/Decoder.h"
 
 #include <algorithm>
-#include <cfenv>
-#include <cmath>
-#include <cstring>
 #include <iterator>
 #include <stdexcept>
 
@@ -36,28 +33,6 @@ namespace
 constexpr uint32_t FP32_ONE     = 0x3f800000u;
 constexpr uint32_t SCALE_KEEP   = 0xffffffffu;   /* CONFIG_ST: keep previous scale */
 constexpr uint8_t IGELU         = 3;
-
-/* Configs.scala mvin_scale_args / acc_scale_args: convert to fp32, FMA
- * with +0, round to even, then saturate to the narrow port's width.
- * RecFNToIN also returns signed limits for infinities, and max for NaN. */
-void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits)
-{
-    float scale;
-    std::memcpy(&scale, &scale_bits, sizeof scale);
-    std::fenv_t env;
-    std::feholdexcept(&env);
-    std::fesetround(FE_TONEAREST);
-    for (auto &v : elems) {
-        const float product = std::fma(float(v), scale, 0.0f);
-        if (std::isnan(product) || product >= float(signed_max(bits)))
-            v = signed_max(bits);
-        else if (product <= float(signed_min(bits)))
-            v = signed_min(bits);
-        else
-            v = int64_t(std::nearbyint(product));
-    }
-    std::fesetenv(&env);
-}
 
 const char *decode_reason(DecodeStatus status)
 {
@@ -369,7 +344,7 @@ bool GemminiDevice::loop_needs_timing() const
 {
     // OS fusion depends on which commands are visible to EX at writeback.
     // The RS also has no DRAM alias scoreboarding across LD and ST.
-    LoadState loads[3] = {load_[0], load_[1], load_[2]};
+    LoadController::LoadState loads[3] = {load_.state(0), load_.state(1), load_.state(2)};
     auto st = store_.config;
     using Span = std::pair<uint64_t, uint64_t>; // inclusive byte bounds
     std::vector<Span> reads, writes;
@@ -909,58 +884,10 @@ void GemminiDevice::memory_responded()
         const Chunk chunk = it->second;
         x.in_flight.erase(it);
         const Tick last = dma_.queue_read(now(), unit, chunk);
-        const auto row_bytes = packed_bytes(config_.dim, x.elem_bits);
-        const auto blocks = (chunk.offset + chunk.size - 1) / row_bytes - chunk.offset / row_bytes + 1;
-        // BeatMerger output register, scaler input register; narrow identity
-        // goes through the scale reorder entry and PixelRepeater as well.
-        const bool wide = x.wide_mvin;
-        if (x.mvin_scale_bits) {
-            const Tick period = timing_.clock.period;
-            const uint32_t repeats = x.broadcast ? x.dst.rows : 1;
-            Tick input = timing_.clock.edge_at_or_after(last) + period;
-            auto &fp = fp_scalers_[wide];
-            Tick &input_free = config_.is_float() ? fp.input_free : scale_input_free_;
-            for (uint32_t b = 0; b < blocks; ++b) {
-                input = std::max(input, input_free);
-                // BeatMerger can accept the first beat of the next packet
-                // on the edge its last local block enters the scaler.
-                dma_.hold_d_until(input);
-                for (uint32_t i = 0; i < repeats; ++i) {
-                    if (config_.is_float()) {
-                        // ConfigsFP: num_scale_units = -1. Each input register
-                        // feeds a full vector per edge, even for scale 1.
-                        // Only the narrow path passes through PixelRepeater.
-                        const unsigned stages = wide ? 4 : 5;
-                        input += period;
-                        if (fp.writes.size() == stages) {
-                            input = std::max(input, fp.writes.front());
-                            fp.writes.pop_front();
-                        }
-                        reserve_local_writes(unit, input + stages * period, 1, chunk.row + repeats - 1 - i,
-                                             chunk.offset / row_bytes + b);
-                        fp.writes.push_back(x.local_done - period);
-                        input_free = input;
-                        continue;
-                    }
-                    Tick tag = std::max(input + period, scale_tags_free_[scale_tail_]);
-                    const Tick lanes = std::max(tag + period, scale_lanes_free_);
-                    scale_lanes_free_ = lanes + ((config_.dim + 3) / 4) * period;
-                    // Registered arbitration, four multiply stages, registered
-                    // completion mask; one more edge through PixelRepeater.
-                    const Tick out = scale_lanes_free_ + 5 * period;
-                    reserve_local_writes(unit, out + period, 1, chunk.row + repeats - 1 - i,
-                                         chunk.offset / row_bytes + b);
-                    scale_tags_free_[scale_tail_] = std::max(out + period, x.local_done - period);
-                    scale_tail_ = (scale_tail_ + 1) % 3;
-                    input_free = tag;
-                    input = tag;
-                }
-            }
-        } else {
-            reserve_local_writes(unit, timing_.clock.edge_at_or_after(last) +
-                                 (wide ? 2 : 4) * timing_.clock.period, blocks,
-                                 chunk.row, chunk.offset / row_bytes);
-        }
+        load_.scale_return(unit, chunk, last, timing_.clock, config_, dma_,
+            [this, &unit](Tick first, uint32_t blocks, uint32_t row, uint32_t first_block) {
+                reserve_local_writes(unit, first, blocks, row, first_block);
+            });
         finish_read_packet(unit, chunk, *response);
         finish_dma_if_ready(unit);
     }
@@ -1096,7 +1023,14 @@ bool GemminiDevice::start_dma(Slot &unit)
     switch (q.funct) {
     case Funct::Mvin:
     case Funct::Mvin2:
-    case Funct::Mvin3: start_mvin(unit, load_[command_spec(q.funct).load_state]); return true;
+    case Funct::Mvin3: {
+        const auto &ld = load_.state(command_spec(q.funct).load_state);
+        if (const char *reason = load_.start_mvin(unit, ld, footprint_context()))
+            reject(unit, reason);
+        else if (!plan_transfer(unit, MemoryOp::Read, q.command.rs1, ld.stride))
+            reject(unit, "MVIN DRAM range wraps past 2^64");
+        return true;
+    }
     case Funct::Mvout: start_mvout(unit); return true;
     default:                                       return false;
     }
@@ -1334,7 +1268,7 @@ void GemminiDevice::apply_command(Slot &unit)
         return;
     switch (q.funct) {
     case Funct::Mvin: case Funct::Mvin2: case Funct::Mvin3:
-        apply_mvin(unit); break;
+        load_.apply_mvin(unit, config_, mem_); break;
     case Funct::Config:            do_config(unit);         break;
     case Funct::Preload:           do_preload(unit);        break;
     case Funct::ComputePreloaded:  do_compute(unit, true);  break;
@@ -1380,11 +1314,9 @@ void GemminiDevice::finish_unit(Slot &unit)
 
 /* ---- helpers ------------------------------------------------------------------ */
 
-/* DIM-wide blocks one DMA move may carry (RTL: MAX_BLOCK_LEN, at least 1). */
 uint32_t GemminiDevice::max_blocks(uint32_t elem_bits) const
 {
-    const auto block_bytes = packed_bytes(config_.dim, elem_bits);
-    return std::max<uint32_t>(1, uint32_t(config_.dma_max_bytes / block_bytes));
+    return dma_max_blocks(config_, elem_bits);
 }
 
 /*
@@ -1685,109 +1617,7 @@ void GemminiDevice::finish_dma_if_ready(Slot &unit)
     unit.event = std::max(unit.event, unit.cur.local_done);
 }
 
-/* ---- MVIN / MVOUT ---------------------------------------------------------- */
-
-/*
- * MVIN rs1 = DRAM address, rs2 = T(local, cols, rows).
- * DRAM row r (cols elements) is split into DIM-wide blocks; block b goes to
- * local row  base + b * block_stride + r.  DRAM address 0 means zero-fill.
- */
-void GemminiDevice::start_mvin(Slot &unit, const LoadState &ld)
-{
-    const auto &cmd = unit.q.command;
-    const auto dst = isa::decode_matrix_operand(cmd.rs2, layout_);
-
-    if (!ld.valid)
-        return reject(unit, "MVIN before its CONFIG_LD");
-    if (dst.address.garbage)
-        return reject(unit, "MVIN to a garbage address");
-
-    const bool     to_acc    = dst.address.is_acc;
-    const uint32_t elem_bits = to_acc && !ld.shrink ? config_.accumulator_bits
-                                                    : config_.input_bits;
-    /* FP has no identity bypass, even for full ACC loads. Only the
-     * zero writer skips the multiplier (including its +0 addend). */
-    const bool scaled = cmd.rs1 != 0 && (config_.is_float() ||
-        ((!to_acc || ld.shrink) && ld.scale_bits != FP32_ONE));
-    if (!config_.is_float() && scaled && elem_bits != 8)
-        return reject(unit, "MVIN scaling only modeled for INT8 inputs");
-    const uint32_t blocks    = blocks_for(dst.cols, config_.dim);
-    const uint64_t available = to_acc ? mem_.acc_rows() : mem_.spad_rows();
-
-    if (dst.rows == 0 || dst.rows > config_.dim || dst.cols == 0)
-        return reject(unit, "MVIN shape outside 1..DIM rows");
-    if (blocks > max_blocks(elem_bits))
-        return reject(unit, "MVIN wider than the DMA block limit");
-    if (blocks > 1 && ld.block_stride < dst.rows)
-        return reject(unit, "MVIN block stride smaller than rows");
-    if (dst.address.row + uint64_t(blocks - 1) * ld.block_stride + dst.rows > available)
-        return reject(unit, "MVIN past the end of local memory");
-    const uint8_t pixel_repeats = cmd.rs1 != 0 && to_acc && !ld.shrink ? 1 : ld.pixel_repeats;
-    if (pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * pixel_repeats > config_.dim))
-        return reject(unit, "MVIN pixel packing outside SPAD row");
-
-    unit.cur.dst           = dst;
-    unit.cur.elem_bits     = elem_bits;
-    unit.cur.wide_mvin     = to_acc && (config_.is_float() ? !ld.shrink : elem_bits == config_.accumulator_bits);
-    unit.cur.block_stride  = ld.block_stride;
-    unit.cur.pixel_repeats = pixel_repeats;
-    if (scaled)
-        unit.cur.mvin_scale_bits = ld.scale_bits;
-    unit.cur.rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
-
-    unit.cur.zero_fill = cmd.rs1 == 0;
-    unit.cur.broadcast = !unit.cur.zero_fill && ld.stride == 0;
-    unit.phase = Phase::Memory;
-    if (!plan_transfer(unit, MemoryOp::Read, cmd.rs1, ld.stride))
-        return reject(unit, "MVIN DRAM range wraps past 2^64");
-}
-
-/* Write the staged MVIN rows into SPAD/ACC, block by block. */
-void GemminiDevice::apply_mvin(const Slot &unit)
-{
-    const MatrixOperand &dst  = unit.cur.dst;
-    const uint32_t       dim  = config_.dim;
-    std::vector<int64_t> elems(dst.cols);
-
-    for (uint32_t r = 0; r < dst.rows; ++r) {
-        unpack_elements(unit.cur.rows[unit.cur.broadcast ? 0 : r].data(), elems.data(), dst.cols,
-                        unit.cur.elem_bits, !config_.is_float());
-        if (unit.cur.mvin_scale_bits && config_.is_float()) {
-            const auto fmt = config_.precision;
-            const auto scale_fmt = fmt == Precision::Fp16 ? fmt : Precision::Fp32;
-            const auto bits = *unit.cur.mvin_scale_bits;
-            const auto src = unit.cur.elem_bits == 32 ? Precision::Fp32 : fmt;
-            for (auto &v : elems) {
-                v = scale(src, v, scale_fmt, bits);
-                if (dst.address.is_acc && src != Precision::Fp32)
-                    v = to_format(Precision::Fp32, src, v);
-            }
-        } else if (unit.cur.mvin_scale_bits)
-            scale_row(elems, *unit.cur.mvin_scale_bits, 8);
-
-        for (uint32_t b = 0; b * dim < dst.cols; ++b) {
-            const uint32_t count = std::min(dim, uint32_t(dst.cols) - b * dim);
-            const uint64_t row   = dst.address.row + uint64_t(b) * unit.cur.block_stride + r;
-            const int64_t *src   = elems.data() + b * dim;
-
-            if (dst.address.is_acc)
-                mem_.write_acc(row, src, count, dst.address.accumulate);
-            else {
-                /* PixelRepeater.scala: shift each pixel into earlier rows,
-                 * preserving unmasked columns; never cross a SPAD half. */
-                const uint64_t floor = row < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
-                std::vector<int64_t> packed(dim);
-                for (uint32_t p = unit.cur.pixel_repeats; p-- > 0;) {
-                    if (p > row - floor)
-                        continue;
-                    mem_.read_spad(row - p, packed.data(), false);   /* staging, not a port read */
-                    std::copy_n(src, count, packed.data() + p * count);
-                    mem_.write_spad(row - p, packed.data(), dim);
-                }
-            }
-        }
-    }
-}
+/* ---- MVOUT ---------------------------------------------------------------- */
 
 /* EX and ST have separate controls but share the small ACC read path. */
 void GemminiDevice::narrow_fp_acc(std::vector<int64_t> &row, uint32_t activation,
@@ -1964,15 +1794,10 @@ void GemminiDevice::do_config(Slot &unit)
         exec_.valid = exec_.valid || !f.set_only_strides;
         return;
     }
-    case ConfigKind::Load: {
-        const auto f = isa::decode_config_ld(cmd.rs1, cmd.rs2);
-        if (f.state_id > 2)
-            return fault(unit, "CONFIG_LD state id 3 does not exist");
-        load_[f.state_id] = {true, f.shrink, ctx.narrow_local_stride(f.block_stride),
-                             f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats),
-                             f.scale_bits};
+    case ConfigKind::Load:
+        if (const char *reason = load_.configure(cmd, ctx))
+            fault(unit, reason);
         return;
-    }
     case ConfigKind::Store: {
         const auto f = isa::decode_config_st(cmd.rs1, cmd.rs2);
         store_.valid      = true;

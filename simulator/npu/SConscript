@@ -8,5 +8,6 @@ for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
             'gemmini/Commands.cc', 'gemmini/GemminiDevice.cc', 'gemmini/LoopConv.cc',
             'profiles/gemmini/Footprint.cc', 'profiles/gemmini/IssuePolicy.cc',
             'profiles/gemmini/DmaFabric.cc',
+            'profiles/gemmini/LoadController.cc',
             'isa/Decoder.cc']:
     Source('src/' + src)
