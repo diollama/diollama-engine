@@ -12,6 +12,7 @@
  */
 #include "npu/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/DatapathHelpers.h"
+#include "npu/profiles/gemmini/Emitter.h"
 #include "npu/gemmini/Commands.h"
 #include "npu/isa/Decoder.h"
 
@@ -641,15 +642,8 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
     auto dram = [](uint64_t base, uint64_t offset) {
         return base + (offset & 0xffffffffull);   /* LoopMatmul.castDramOffset */
     };
-    auto emit = [&](Funct funct, uint64_t rs1, uint64_t rs2) {
-        RawCommand c;
-        c.command_id  = uint64_t{1} << 63 | next_internal_++;
-        c.hart_id     = q.command.hart_id;
-        c.instruction = uint32_t(funct) << 25 | 1u << 13 | 1u << 12 | 0x7b;
-        c.rs1         = rs1;
-        c.rs2         = rs2;
-        generated_.push_back({c, funct, loop_id});
-    };
+    EmissionSink sink{generated_, next_internal_, q.command};
+    constexpr auto &ws = emission::loop_ws;
     auto rows_of = [&](uint64_t it, uint64_t max, uint64_t pad) {
         return dim - (it == max - 1 ? pad : 0);
     };
@@ -663,9 +657,9 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
             for (uint64_t i = 0; i < I; ++i) {
                 const uint64_t n    = std::min(step, J - j);
                 const uint64_t cols = n * dim - (j + n >= J ? pad_j : 0);
-                emit(Funct::Mvin3,
-                     dram(loop_.d, (i * loop_.d_stride + j) * dim * (f.low_d ? in_bytes : acc_bytes)),
-                     T(local(c_start + (i * J + j) * dim, true), cols, rows_of(i, I, pad_i)));
+                sink.emit(ws.site(Funct::Mvin3),
+                          dram(loop_.d, (i * loop_.d_stride + j) * dim * (f.low_d ? in_bytes : acc_bytes)),
+                          T(local(c_start + (i * J + j) * dim, true), cols, rows_of(i, I, pad_i)));
             }
     }
 
@@ -689,9 +683,9 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
         const uint64_t a_pad = f.is_resadd ? pad_j : pad_k;
         const uint64_t cols = n * dim - (cb + n >= a_width ? (f.a_transpose ? pad_i : a_pad) : 0);
         const uint64_t base = f.is_resadd ? resadd_base : a_start;
-        emit(Funct::Mvin, dram(loop_.a, (row * loop_.a_stride + cb) * dim * in_bytes),
-             T(local(base + (row * a_width + cb) * dim, f.is_resadd), cols,
-               f.a_transpose ? rows_of(k, ak, a_pad) : rows_of(i, I, pad_i)));
+        sink.emit(ws.site(Funct::Mvin), dram(loop_.a, (row * loop_.a_stride + cb) * dim * in_bytes),
+                  T(local(base + (row * a_width + cb) * dim, f.is_resadd), cols,
+                    f.a_transpose ? rows_of(k, ak, a_pad) : rows_of(i, I, pad_i)));
     };
     auto load_b = [&](uint64_t k, uint64_t j) {
         const uint64_t row = f.b_transpose ? j : k;
@@ -704,16 +698,16 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
         const uint64_t b_pad = f.is_resadd ? pad_i : pad_k;
         const uint64_t cols = n * dim - (cb + n >= b_width ? (f.b_transpose ? b_pad : pad_j) : 0);
         const uint64_t base = f.is_resadd ? resadd_base : b_start;
-        emit(Funct::Mvin2, dram(loop_.b, (row * loop_.b_stride + cb) * dim * in_bytes),
-             T(local(base + (row * b_width + cb) * dim, f.is_resadd, f.is_resadd), cols, dim));
+        sink.emit(ws.site(Funct::Mvin2), dram(loop_.b, (row * loop_.b_stride + cb) * dim * in_bytes),
+                  T(local(base + (row * b_width + cb) * dim, f.is_resadd, f.is_resadd), cols, dim));
     };
     auto store_c = [&](uint64_t i, uint64_t jb) {
         const uint64_t n    = std::min(c_step, J - jb);
         const uint64_t cols = n * dim - (jb + n >= J ? pad_j : 0);
-        emit(Funct::Mvout,
-             dram(loop_.c, (i * loop_.c_stride + jb) * dim * (f.full_c ? acc_bytes : in_bytes)),
-             T(local((f.is_resadd ? resadd_base : c_start) + (i * J + jb) * dim,
-                     true, false, f.full_c), cols, rows_of(i, I, pad_i)));
+        sink.emit(ws.site(Funct::Mvout),
+                  dram(loop_.c, (i * loop_.c_stride + jb) * dim * (f.full_c ? acc_bytes : in_bytes)),
+                  T(local((f.is_resadd ? resadd_base : c_start) + (i * J + jb) * dim,
+                          true, false, f.full_c), cols, rows_of(i, I, pad_i)));
     };
 
     if (f.is_resadd) {
@@ -760,12 +754,12 @@ void GemminiDevice::expand_loop_ws(const Queued &q)
                 const uint64_t b_tile = f.b_transpose ? j * K + k : k * J + j;
                 const uint32_t b_addr = i == 0 ? local(b_start + b_tile * dim, false)
                                                : GARBAGE;
-                emit(Funct::Preload, T(b_addr, b_cols, b_rows),
-                     T(local(c_start + (i * J + j) * dim, true, f.ex_accumulate || k != 0),
-                       b_cols, a_rows));
-                emit(i == 0 ? Funct::ComputePreloaded : Funct::ComputeAccumulate,
-                     T(local(a_start + a_tile * dim, false), a_cols, a_rows),
-                     T(GARBAGE, dim, dim));
+                sink.emit(ws.site(Funct::Preload), T(b_addr, b_cols, b_rows),
+                          T(local(c_start + (i * J + j) * dim, true, f.ex_accumulate || k != 0),
+                            b_cols, a_rows));
+                sink.emit(i == 0 ? ws.site(Funct::ComputePreloaded) : ws.site(Funct::ComputeAccumulate),
+                          T(local(a_start + a_tile * dim, false), a_cols, a_rows),
+                          T(GARBAGE, dim, dim));
 
                 const bool block_done = (j + 1) % c_step == 0 || j == J - 1;
                 if (k == K - 1 && loop_.c != 0 && block_done)

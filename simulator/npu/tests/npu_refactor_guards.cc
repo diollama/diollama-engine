@@ -1,6 +1,7 @@
 /* Gemmini scheduling contracts at the command and memory trace boundary. */
 #include "npu/StandaloneHost.h"
 #include "npu/gemmini/GemminiDevice.h"
+#include "npu/profiles/gemmini/Emitter.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -132,6 +133,35 @@ struct Rig final : TraceSink
     }
 };
 
+void emitter_field_coverage()
+{
+    using S = FieldSource;
+    const EmitterSpec missing_rows{{
+        {isa::Funct::Mvin, EmissionKind::Plain,
+         {{"dram_addr", S::Derived}, {"local_addr", S::Derived}, {"cols", S::Derived}}},
+    }};
+    expect("MVIN without rows source", validate(missing_rows), false);
+
+    // A duplicate cannot supply the missing field, even when counts match.
+    const EmitterSpec duplicate_cols{{
+        {isa::Funct::Mvin, EmissionKind::Plain,
+         {{"dram_addr", S::Derived}, {"local_addr", S::Derived},
+          {"cols", S::Derived}, {"cols", S::Constant}}},
+    }};
+    expect("MVIN with duplicate cols", validate(duplicate_cols), false);
+
+    auto extended = command_fields;
+    const std::initializer_list<std::string_view> names =
+        {"dram_addr", "local_addr", "cols", "rows", "new_field"};
+    for (auto &row : extended)
+        if (row.funct == isa::Funct::Mvin)
+            row.names = names;
+    expect("LOOP_WS sources", validate(emission::loop_ws), true);
+    expect("LOOP_CONV sources", validate(emission::loop_conv), true);
+    expect("LOOP_WS needs new MVIN source", validate(emission::loop_ws, extended), false);
+    expect("LOOP_CONV needs new MVIN source", validate(emission::loop_conv, extended), false);
+}
+
 void same_tick_order()
 {
     Rig r(0);
@@ -244,6 +274,7 @@ void spad_write_priority()
 
 int main()
 {
+    emitter_field_coverage();
     same_tick_order();
     ex_lookups();
     acc_store_read();

@@ -9,6 +9,7 @@
  */
 #include "npu/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/DatapathHelpers.h"
+#include "npu/profiles/gemmini/Emitter.h"
 
 #include <algorithm>
 
@@ -117,19 +118,15 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t accumulate = acc | uint64_t{1} << 30;
     constexpr uint64_t garbage = 0xffffffffu;
     const std::size_t before = generated_.size();
-    auto emit = [&](Funct funct, uint64_t op1, uint64_t op2) {
-        RawCommand cmd;
-        cmd.command_id = uint64_t{1} << 63 | next_internal_++;
-        cmd.hart_id = q.command.hart_id;
-        cmd.instruction = uint32_t(funct) << 25 | 1u << 13 | 1u << 12 | 0x7b;
-        cmd.rs1 = op1;
-        cmd.rs2 = op2;
-        generated_.push_back({cmd, funct, q.command.command_id});
-    };
+    EmissionSink sink{generated_, next_internal_, q.command};
+    constexpr auto &conv = emission::loop_conv;
+    using Kind = EmissionKind;
     auto config_ld = [&](uint64_t state, uint64_t block_stride, uint64_t dram_stride,
                          uint64_t pixel_repeats = 1) {
-        emit(Funct::Config, 0x3f800000ull << 32 | block_stride << 16 |
-                           pixel_repeats << 8 | state << 3 | 1, dram_stride);
+        constexpr Kind kinds[] = {Kind::LoadInput, Kind::LoadWeight, Kind::LoadBias};
+        sink.emit(conv.site(Funct::Config, kinds[state]),
+                  0x3f800000ull << 32 | block_stride << 16 |
+                  pixel_repeats << 8 | state << 3 | 1, dram_stride);
     };
 
     /* LdBias: broadcast each channel's bias to every output pixel. A zero
@@ -141,10 +138,10 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
             for (uint64_t r = 0; r < orows; ++r)
                 for (uint64_t col = 0; col < ocols; col += dim)
                     for (uint64_t ch = 0; ch < ochs; ch += step)
-                        emit(Funct::Mvin3, no_bias ? 0 : dram(bias, ch * acc_bytes),
-                             T(acc | (c_start + ch / dim * output_rows + b * orows * ocols +
-                                      r * ocols + col),
-                               std::min(step, ochs - ch), std::min(dim, ocols - col)));
+                        sink.emit(conv.site(Funct::Mvin3), no_bias ? 0 : dram(bias, ch * acc_bytes),
+                                  T(acc | (c_start + ch / dim * output_rows + b * orows * ocols +
+                                           r * ocols + col),
+                                    std::min(step, ochs - ch), std::min(dim, ocols - col)));
     }
     /* LdInput: padded NHWC pixels, channel blocks separated by input_rows. */
     if (input) {
@@ -163,9 +160,9 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                         const uint64_t offset = zero ? 0 :
                             ((b * in_dim * in_dim + (r - upad) * in_dim + col - lpad) *
                              in_stride + ch) * in_bytes;
-                        emit(Funct::Mvin, zero ? 0 : dram(input, offset),
-                             T(a_start + input_addr(b, r, col, ch),
-                               std::min(step, kchs - ch), span >> downsample));
+                        sink.emit(conv.site(Funct::Mvin), zero ? 0 : dram(input, offset),
+                                  T(a_start + input_addr(b, r, col, ch),
+                                    std::min(step, kchs - ch), span >> downsample));
                     }
                     col += span;
                 }
@@ -182,10 +179,10 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                          * contiguous KxK kernel. The mesh layout is unchanged. */
                         const uint64_t tap = kr * kernel_dim + kc;
                         const uint64_t offset = dw ? tap : (tap * in_channels + k) * weight_stride + ch;
-                        emit(Funct::Mvin2,
-                             dram(weights, offset * in_bytes),
-                             T(b_start + ch / dim * weight_rows + (kr * kcols + kc) * kchs + k,
-                               std::min(step, ochs - ch), std::min(dim, kchs - k)));
+                        sink.emit(conv.site(Funct::Mvin2),
+                                  dram(weights, offset * in_bytes),
+                                  T(b_start + ch / dim * weight_rows + (kr * kcols + kc) * kchs + k,
+                                    std::min(step, ochs - ch), std::min(dim, kchs - k)));
                     }
     }
     /* Execute: reuse each weight tile over batches and output pixels. */
@@ -207,10 +204,11 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                                                    (kr * kcols + kc) * kchs + k;
                                 const uint64_t out = c_start + ch / dim * output_rows +
                                                      b * orows * ocols + r * ocols + col;
-                                emit(Funct::Preload, T(fresh ? w : garbage, J, K),
-                                     T(accumulate | out, J, I));
-                                emit(fresh ? Funct::ComputePreloaded : Funct::ComputeAccumulate,
-                                     T(a, K, I), T(garbage, J, I));
+                                sink.emit(conv.site(Funct::Preload), T(fresh ? w : garbage, J, K),
+                                          T(accumulate | out, J, I));
+                                sink.emit(fresh ? conv.site(Funct::ComputePreloaded)
+                                                : conv.site(Funct::ComputeAccumulate),
+                                          T(a, K, I), T(garbage, J, I));
                             }
     /* St: pixel packing changes K only; ACC and MVOUT keep ordinary pixels. */
     if (output && !no_pool) {
@@ -219,27 +217,29 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
          * ocols. Outer pool_padding is already in software's tile bounds. */
         const uint64_t st = 2 | ((rs2 >> 3) & 3) << 2;
         const uint64_t st2 = 0xffffffffull << 32 | out_stride * in_bytes;
-        emit(Funct::Config, st | (pool_stride & 3) << 4 | (pool_size & 3) << 6 |
-             (pupad & 3) << 8 | (plpad & 3) << 10 | (pool_dim & 255) << 24 |
-             (porows & 255) << 32 | (pocols & 255) << 40 |
-             (orows & 255) << 48 | (ocols & 255) << 56, st2);
+        sink.emit(conv.site(Funct::Config, Kind::PoolSet),
+                  st | (pool_stride & 3) << 4 | (pool_size & 3) << 6 |
+                  (pupad & 3) << 8 | (plpad & 3) << 10 | (pool_dim & 255) << 24 |
+                  (porows & 255) << 32 | (pocols & 255) << 40 |
+                  (orows & 255) << 48 | (ocols & 255) << 56, st2);
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t ch = 0; ch < ochs; ch += dim)
-                emit(Funct::Mvout, output + (b * pool_dim * pool_dim * out_stride + ch) * in_bytes,
-                     T(acc | (c_start + ch / dim * output_rows + b * orows * ocols),
-                       std::min(dim, ochs - ch), 0));
-        emit(Funct::Config, st, st2);
+                sink.emit(conv.site(Funct::Mvout, Kind::Pooled),
+                          output + (b * pool_dim * pool_dim * out_stride + ch) * in_bytes,
+                          T(acc | (c_start + ch / dim * output_rows + b * orows * ocols),
+                            std::min(dim, ochs - ch), 0));
+        sink.emit(conv.site(Funct::Config, Kind::PoolRestore), st, st2);
     } else if (output)
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < orows; ++r)
                 for (uint64_t col = 0; col < ocols; col += dim)
                     for (uint64_t ch = 0; ch < ochs; ch += dim)
-                        emit(Funct::Mvout,
-                             dram(output, ((b * out_dim * out_dim + r * out_dim + col) * out_stride + ch) *
-                                           in_bytes),
-                             T(acc | (c_start + ch / dim * output_rows + b * orows * ocols +
-                                      r * ocols + col),
-                               std::min(dim, ochs - ch), std::min(dim, ocols - col)));
+                        sink.emit(conv.site(Funct::Mvout),
+                                  dram(output, ((b * out_dim * out_dim + r * out_dim + col) * out_stride + ch) *
+                                               in_bytes),
+                                  T(acc | (c_start + ch / dim * output_rows + b * orows * ocols +
+                                           r * ocols + col),
+                                    std::min(dim, ochs - ch), std::min(dim, ocols - col)));
     loops_[q.command.command_id] = {q, generated_.size() - before};
 }
 
