@@ -157,18 +157,24 @@ Accept GemminiDevice::accept(const RawCommand &command)
         start_loop();
         return Accept::Accepted;
     }
-    case CommandKind::LoopConvConfig: {
-        const auto index = spec.conv_register;
-        conv_.rs1[index] = command.rs1;
-        conv_.rs2[index] = command.rs2;
+    case CommandKind::LoopConvConfig:
+        loop_conv_.configure(spec.conv_register, command);
         return retire_now();
-    }
-    case CommandKind::LoopConvWs:
+    case CommandKind::LoopConvWs: {
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
-        expand_loop_conv(q);
+        const auto before = generated_.size();
+        EmissionSink sink{generated_, next_internal_, command};
+        if (const char *fault = loop_conv_.expand_loop_conv(sink, footprint_context(),
+                                                            ignored_training_conv_commands_)) {
+            raise_fault(command.command_id, fault);
+            trace_command(q, Stage::Retired, true);
+        } else {
+            loops_[command.command_id] = {q, generated_.size() - before};
+        }
         start_loop();
         return Accept::Accepted;
+    }
     default:
         break;
     }

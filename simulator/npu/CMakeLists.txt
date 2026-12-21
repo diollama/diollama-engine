@@ -30,7 +30,7 @@ add_library(diollama_npu STATIC
     src/TogsimTrace.cc
     src/gemmini/Commands.cc
     src/gemmini/GemminiDevice.cc
-    src/gemmini/LoopConv.cc
+    src/gemmini/LoopConvEmitter.cc
     src/profiles/gemmini/Footprint.cc
     src/profiles/gemmini/IssuePolicy.cc
     src/profiles/gemmini/DmaFabric.cc

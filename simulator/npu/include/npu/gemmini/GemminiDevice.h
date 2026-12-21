@@ -49,6 +49,7 @@
 #include "npu/Device.h"
 #include "npu/LocalMemory.h"
 #include "npu/NpuConfig.h"
+#include "npu/gemmini/LoopConvEmitter.h"
 #include "npu/isa/Operands.h"
 #include "npu/profiles/gemmini/ControllerTypes.h"
 #include "npu/profiles/gemmini/DmaFabric.h"
@@ -176,7 +177,6 @@ private:
     void  run_functional(std::optional<Queued> first = std::nullopt);
     void  submit_functional_dma(Slot &unit);
     void  functional_memory_responded(Slot &unit);
-    void  expand_loop_conv(const Queued &q);
     void  do_counter(const RawCommand &cmd);
     static bool event_active(uint8_t event, bool ld, bool st, bool ex);
     Tick  event_ticks(uint8_t event) const;
@@ -248,21 +248,13 @@ private:
     bool functional_active_ = false;
 
     LoopWsEmitter                             loop_ws_;
+    LoopConvEmitter                           loop_conv_;
     std::deque<Queued>                        generated_;   /* not yet in RS */
     std::optional<Tick>                      feed_event_;
     Tick                                     alloc_free_ = 0;
     std::unordered_map<uint64_t, RunningLoop> loops_;       /* by LOOP_WS id */
     uint64_t                                  next_internal_ = 1;
 
-    /* Six architectural LOOP_CONV configuration pairs, packed as in
-     * LoopConv.scala CONFIG_1..6. Expansion decodes a stable copy. */
-    struct ConvConfig
-    {
-        uint64_t rs1[6] = {};
-        uint64_t rs2[6] = {};
-    } conv_;
-    uint64_t conv_started_     = 0;
-    uint64_t conv_c_partition_ = 0;
     uint64_t ignored_training_conv_commands_ = 0;
     uint64_t ignored_activation_commands_ = 0;
 

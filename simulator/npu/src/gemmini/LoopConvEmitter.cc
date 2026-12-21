@@ -1,5 +1,5 @@
 /*
- * LoopConv.cc - LoopConv.scala's ordinary NHWC / HWIO convolution stream.
+ * LoopConvEmitter.cc - LoopConv.scala's ordinary NHWC / HWIO convolution stream.
  *
  * As with LoopMatmul, generators are serialized before the RS. Input padding
  * uses zero-fill MVINs, bias uses stride-zero MVIN3, and every partial product
@@ -7,18 +7,24 @@
  * Software supplies CONFIG_EX (A stride = convolution stride, C stride = 1)
  * and CONFIG_ST (output byte stride, activation, scale), as gemmini.h does.
  */
-#include "npu/gemmini/GemminiDevice.h"
-#include "npu/profiles/gemmini/DatapathHelpers.h"
-#include "npu/profiles/gemmini/Emitter.h"
+#include "npu/gemmini/LoopConvEmitter.h"
 
 #include <algorithm>
 
 namespace diollama::npu::gemmini
 {
 
-void GemminiDevice::expand_loop_conv(const Queued &q)
+void LoopConvEmitter::configure(uint8_t index, const RawCommand &command)
+{
+    conv_.rs1[index] = command.rs1;
+    conv_.rs2[index] = command.rs2;
+}
+
+const char *LoopConvEmitter::expand_loop_conv(EmissionSink sink, const FootprintContext &ctx,
+                                              uint64_t &ignored_training_conv_commands)
 {
     using isa::Funct;
+    const auto &config = ctx.config;
     const ConvConfig c = conv_;
     auto field = [](uint64_t word, unsigned shift) { return (word >> shift) & 0xffff; };
     const uint64_t batch_size = field(c.rs1[0], 0), in_dim = field(c.rs1[0], 16);
@@ -43,23 +49,18 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     /* LoopConv.scala gates these six bits with has_training_convs. Kernel
      * dilation in CONFIG_4 is separate and remains active in baseline RTL. */
     constexpr uint64_t training_rs1 = 0x3e, training_rs2 = 1u << 2;
-    if ((q.command.rs1 & training_rs1) || (q.command.rs2 & training_rs2))
-        ++ignored_training_conv_commands_;
-    const uint64_t rs1 = q.command.rs1 & ~training_rs1;
-    const uint64_t rs2 = q.command.rs2 & ~training_rs2;
+    if ((sink.parent.rs1 & training_rs1) || (sink.parent.rs2 & training_rs2))
+        ++ignored_training_conv_commands;
+    const uint64_t rs1 = sink.parent.rs1 & ~training_rs1;
+    const uint64_t rs2 = sink.parent.rs2 & ~training_rs2;
     const uint64_t pixels = std::max<uint64_t>(1, (rs1 >> 8) & 0xff);
     const uint64_t a_id = (rs1 >> 18) & 3, b_id = (rs1 >> 16) & 3;
     const bool no_bias = rs1 & 1;
     const bool dw = rs1 & 64, no_pool = rs2 & 1, downsample = rs2 & 2;
-    auto reject = [&](const char *reason) {
-        raise_fault(q.command.command_id, reason);
-        trace_command(q, Stage::Retired, true);
-    };
 
     if ((rs1 & ~uint64_t{0xfff41}) || (rs2 & ~uint64_t{0x1b}) ||
         ((rs2 >> 3) & 3) > 1 || a_id > 2 || b_id > 2) {
-        reject("LOOP_CONV unsupported layout/flags");
-        return;
+        return "LOOP_CONV unsupported layout/flags";
     }
     if (!batch_size || !in_dim || !in_channels || !out_channels || !out_dim ||
         !stride || !kernel_dim || !dilation || !batches || !orows || !ocols || !ochs ||
@@ -67,23 +68,20 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
         krows > kernel_dim || kcols > kernel_dim || kchs > in_channels ||
         ochs > out_channels || orows > out_dim || ocols > out_dim ||
         in_stride < in_channels || (!dw && weight_stride < out_channels) || out_stride < out_channels) {
-        reject("LOOP_CONV invalid dimensions or strides");
-        return;
+        return "LOOP_CONV invalid dimensions or strides";
     }
 
-    const uint64_t dim = config_.dim, in_bytes = config_.input_bits / 8;
-    const uint64_t acc_bytes = config_.accumulator_bits / 8;
+    const uint64_t dim = config.dim, in_bytes = config.input_bits / 8;
+    const uint64_t acc_bytes = config.accumulator_bits / 8;
     if (pixels > 1 && pixels * kchs > dim) {
-        reject("LOOP_CONV pixel packing exceeds mesh row");
-        return;
+        return "LOOP_CONV pixel packing exceeds mesh row";
     }
     /* RTL includes the unused trailing stride-1 input pixels in each tile. */
     const uint64_t irows = orows * stride + (krows - 1) * dilation;
     const uint64_t icols = ocols * stride + (kcols - 1) * dilation;
     if (upad + dpad >= irows || lpad + rpad >= icols ||
         irows - upad - dpad > in_dim || icols - lpad - rpad > in_dim) {
-        reject("LOOP_CONV invalid input padding");
-        return;
+        return "LOOP_CONV invalid input padding";
     }
     const uint64_t packed_cols = icols >> downsample;
     const uint64_t batch_rows = (irows >> downsample) * packed_cols;
@@ -97,18 +95,17 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t a_rows = ((kchs + dim - 1) / dim) * input_rows;
     const uint64_t b_rows = ((ochs + dim - 1) / dim) * weight_rows;
     const uint64_t c_rows = ((ochs + dim - 1) / dim) * output_rows;
-    const uint64_t half = mem_.spad_rows() / 2;
-    if (a_id > 2 || b_id > 2 || a_rows + b_rows > half || c_rows > mem_.acc_rows() / 2 ||
+    const uint64_t half = ctx.mem.spad_rows() / 2;
+    if (a_id > 2 || b_id > 2 || a_rows + b_rows > half || c_rows > ctx.mem.acc_rows() / 2 ||
         input_rows > 65535 || weight_rows > 65535 || output_rows > 65535) {
-        reject("LOOP_CONV tile exceeds local memory");
-        return;
+        return "LOOP_CONV tile exceeds local memory";
     }
     const uint64_t slot = conv_started_++ % 2;
     const uint64_t a_start = (a_id ? a_id - 1 : slot) * half;
     const uint64_t b_start = (b_id ? b_id : slot + 1) * half - b_rows;
     const uint64_t c_start = conv_c_partition_;
     if (output)
-        conv_c_partition_ = (conv_c_partition_ + mem_.acc_rows() / 2) % mem_.acc_rows();
+        conv_c_partition_ = (conv_c_partition_ + ctx.mem.acc_rows() / 2) % ctx.mem.acc_rows();
 
     auto T = [](uint64_t addr, uint64_t cols, uint64_t rows) {
         return rows << 48 | cols << 32 | addr;
@@ -117,8 +114,6 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     const uint64_t acc = uint64_t{1} << 31;
     const uint64_t accumulate = acc | uint64_t{1} << 30;
     constexpr uint64_t garbage = 0xffffffffu;
-    const std::size_t before = generated_.size();
-    EmissionSink sink{generated_, next_internal_, q.command};
     constexpr auto &conv = emission::loop_conv;
     using Kind = EmissionKind;
     auto config_ld = [&](uint64_t state, uint64_t block_stride, uint64_t dram_stride,
@@ -133,7 +128,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
      * bias pointer skips initialization (partial convolution across loops). */
     if (bias) {
         config_ld(2, output_rows, 0);
-        const uint64_t step = std::min(ochs, uint64_t(dma_max_blocks(config_, config_.accumulator_bits)) * dim);
+        const uint64_t step = std::min(ochs, uint64_t(dma_max_blocks(config, config.accumulator_bits)) * dim);
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < orows; ++r)
                 for (uint64_t col = 0; col < ocols; col += dim)
@@ -146,7 +141,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     /* LdInput: padded NHWC pixels, channel blocks separated by input_rows. */
     if (input) {
         config_ld(0, input_rows, (in_stride * in_bytes) << downsample, pixels);
-        const uint64_t step = std::min(kchs, uint64_t(dma_max_blocks(config_, config_.input_bits)) * dim);
+        const uint64_t step = std::min(kchs, uint64_t(dma_max_blocks(config, config.input_bits)) * dim);
         for (uint64_t b = 0; b < batches; ++b)
             for (uint64_t r = 0; r < irows; r += 1u << downsample)
                 for (uint64_t col = 0; col < icols;) {
@@ -170,7 +165,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
     /* LdWeight: HWIO, with output-channel blocks separated by weight_rows. */
     if (weights) {
         config_ld(1, weight_rows, (dw ? 1 : weight_stride) * in_bytes);
-        const uint64_t step = std::min(ochs, uint64_t(dma_max_blocks(config_, config_.input_bits)) * dim);
+        const uint64_t step = std::min(ochs, uint64_t(dma_max_blocks(config, config.input_bits)) * dim);
         for (uint64_t ch = 0; ch < ochs; ch += step)
             for (uint64_t kr = 0; kr < krows; ++kr)
                 for (uint64_t kc = 0; kc < kcols; ++kc)
@@ -240,7 +235,7 @@ void GemminiDevice::expand_loop_conv(const Queued &q)
                                   T(acc | (c_start + ch / dim * output_rows + b * orows * ocols +
                                            r * ocols + col),
                                     std::min(dim, ochs - ch), std::min(dim, ocols - col)));
-    loops_[q.command.command_id] = {q, generated_.size() - before};
+    return nullptr;
 }
 
 } /* namespace diollama::npu::gemmini */

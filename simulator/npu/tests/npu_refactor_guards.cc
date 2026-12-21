@@ -162,6 +162,54 @@ void emitter_field_coverage()
     expect("LOOP_CONV needs new MVIN source", validate(emission::loop_conv, extended), false);
 }
 
+void conv_capacity_fault_preserves_slot()
+{
+    Rig r;
+    r.host.write_bytes(4096, {3});
+    r.host.write_bytes(8192, {7});
+    r.cmd(0, LD, 1);
+    r.cmd(2, 4096, tile(0));             // Only the first SPAD half holds input.
+    r.cmd(0, WS, 1ull << 48);
+    r.cmd(0, 2, ONE | 1);
+
+    // A 1x1 kernel over 32x32 pixels needs 1024 rows in a 512-row ACC half.
+    constexpr uint64_t side = 32;
+    constexpr uint64_t strides = 1ull << 48 | 1ull << 32 | 1ull << 16;
+    r.cmd(16, 1ull << 48 | 1ull << 32 | side << 16 | 1, 1ull << 32 | side);
+    r.cmd(17, 1ull << 48, 1ull << 48 | 1);
+    r.cmd(18, strides, 0);
+    r.cmd(19, side << 48 | 1, strides | side);
+    r.cmd(20, 8192, 12288);
+    r.cmd(21, 0, 0);                     // Reuse the resident input.
+    const auto bad = r.cmd(15, 1, 1);
+    r.cmd(19, 1ull << 48 | 1, strides | 1);
+    const auto good = r.cmd(15, 1, 1);
+    r.host.run();
+
+    expect("conv fault count", r.host.faults.size(), std::size_t{1});
+    expect("conv fault parent", r.host.faults.front().command_id, bad);
+    expect("conv capacity", r.host.faults.front().reason,
+           std::string("LOOP_CONV tile exceeds local memory"));
+    expect("conv quiescent", r.device.quiescent(), true);
+    expect("conv resident input", int(r.host.read_bytes(12288, 1)[0]), 21);
+    expect("conv rejected retirement", r.tick(bad), Tick{0});
+    expect("conv valid retirement", r.tick(good), Tick{48000});
+    std::vector<Tick> children;
+    for (const auto &e : r.commands) {
+        if (e.stage != Stage::Retired)
+            continue;
+        if (e.command_id == bad) {
+            expect("conv fault trace", e.faulted, true);
+            expect("conv rejected before expansion", e.conv, false);
+        }
+        if (e.parent_id == good)
+            children.push_back(e.tick);
+    }
+    // CONFIG_LD, MVIN2, PRELOAD, COMPUTE_PRELOADED, MVOUT.
+    expect("conv child retirements",
+           children == std::vector<Tick>{10000, 17000, 47000, 47000, 48000}, true);
+}
+
 void same_tick_order()
 {
     Rig r(0);
@@ -275,9 +323,10 @@ void spad_write_priority()
 int main()
 {
     emitter_field_coverage();
+    conv_capacity_fault_preserves_slot();
     same_tick_order();
     ex_lookups();
     acc_store_read();
     spad_write_priority();
-    std::cout << "PASS same-tick order, EX lookups, ACC store reads, SPAD write priority\n";
+    std::cout << "PASS conv capacity, same-tick order, EX lookups, ACC store reads, SPAD write priority\n";
 }
