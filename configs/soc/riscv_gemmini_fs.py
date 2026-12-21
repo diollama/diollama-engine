@@ -46,7 +46,7 @@ from gem5.resources.resource import obtain_resource
 from gem5.simulate.exit_handler import ExitHandler, ExitHypercall
 from gem5.simulate.simulator import Simulator
 from gem5.utils.override import overrides
-from gemmini_options import add_gemmini_options, gemmini_overrides
+from gemmini_options import add_gemmini_options, add_npu_profile, gemmini_overrides
 from m5.objects import GemminiRocc
 
 parser = argparse.ArgumentParser()
@@ -61,7 +61,7 @@ parser.add_argument("--togsim-trace", default="")
 parser.add_argument("--serial", action="store_true")
 parser.add_argument("--num-cores", type=int, default=1)
 parser.add_argument("--validate-only", action="store_true")
-parser.add_argument("--npu-profile", help="Registered NPU device profile")
+add_npu_profile(parser)
 add_gemmini_options(parser)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--checkpoint-out", type=Path)

@@ -10,6 +10,11 @@ _FIELDS = (
 )
 
 
+def add_npu_profile(parser: ArgumentParser) -> None:
+    """Keep profile selection separate from the geometry Studio discovers."""
+    parser.add_argument("--npu-profile", help="Registered NPU device profile")
+
+
 def add_gemmini_options(parser: ArgumentParser) -> None:
     """Register geometry overrides without duplicating SimObject defaults."""
     geometry = parser.add_argument_group("Gemmini geometry")
@@ -34,9 +39,11 @@ def add_gemmini_options(parser: ArgumentParser) -> None:
 def gemmini_overrides(args: Namespace) -> dict[str, int | str]:
     """Pass explicit options and any widths fixed by floating-point precision."""
     overrides = {
-        field: value for field in (*_FIELDS, "dataflow", "precision", "npu_profile")
+        field: value for field in (*_FIELDS, "dataflow", "precision")
         if (value := getattr(args, field)) is not None
     }
+    if (profile := getattr(args, "npu_profile", None)) is not None:
+        overrides["npu_profile"] = profile
     if args.precision in (None, "int8"):
         return overrides
     if args.precision in ("fp16", "bf16") and args.dataflow != "ws":

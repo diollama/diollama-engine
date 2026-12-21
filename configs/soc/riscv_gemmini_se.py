@@ -43,7 +43,7 @@ from pathlib import Path
 from struct import error as StructError
 
 import m5
-from gemmini_options import add_gemmini_options, gemmini_overrides
+from gemmini_options import add_gemmini_options, add_npu_profile, gemmini_overrides
 from m5.objects import *
 
 
@@ -208,7 +208,7 @@ parser.add_argument("--secondary-binary", default="",
                          "cores take the one program's threads")
 parser.add_argument("--validate-only", action="store_true",
                     help="instantiate, write config.json and exit")
-parser.add_argument("--npu-profile", help="Registered NPU device profile")
+add_npu_profile(parser)
 add_gemmini_options(parser)
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
