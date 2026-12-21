@@ -31,6 +31,7 @@ add_library(diollama_npu STATIC
     src/gemmini/Commands.cc
     src/gemmini/GemminiDevice.cc
     src/gemmini/LoopConvEmitter.cc
+    src/gemmini/Validation.cc
     src/profiles/gemmini/Footprint.cc
     src/profiles/gemmini/IssuePolicy.cc
     src/profiles/gemmini/DmaFabric.cc
