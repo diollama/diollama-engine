@@ -51,6 +51,7 @@
 #include "npu/NpuConfig.h"
 #include "npu/isa/Operands.h"
 #include "npu/profiles/gemmini/ControllerTypes.h"
+#include "npu/profiles/gemmini/DmaFabric.h"
 #include "npu/profiles/gemmini/Footprint.h"
 #include "npu/profiles/gemmini/IssuePolicy.h"
 
@@ -149,7 +150,7 @@ private:
     bool work_pending() const override
     {
         return functional_active_ || !rs_.empty() || !generated_.empty() || !loops_.empty() ||
-               store_pending() || !write_acks_.empty();
+               store_pending() || !dma_.write_acks().empty();
     }
 
     /* ---- architectural state set by CONFIG ---------------------------- */
@@ -246,7 +247,7 @@ private:
                        uint32_t tile_cols = 0, uint32_t image_cols = 0);
     void dma_edge(Slot &unit);
     void store_edge();
-    bool issue_packet(Slot &unit); /* true when the stream has consumed the whole row */
+    void issue_packet(Slot &unit);
     std::optional<uint64_t> submit_packet(const Queued &q, MemoryOp op, const Chunk &c,
                                           const std::vector<uint8_t> *row = nullptr);
     void finish_read_packet(Slot &unit, const Chunk &c, const MemoryResponse &response);
@@ -294,12 +295,11 @@ private:
     size_t earliest_unit() const;
     mutable size_t          earliest_unit_ = NO_UNIT; /* next_event()'s pick */
     Tick                    port_free_[3] = {0, 0, 0}; /* EX mesh issue    */
-    struct Stream {
-        Slot *owner = nullptr;             /* one accepted row being packetized */
-        uint32_t outstanding = 0;
+    DmaFabric dma_;
+    struct StreamCounters {
         uint32_t bytes = 0, latency = 0;   /* external counters wrap at 32 bits */
     };
-    Stream reader_, writer_;
+    StreamCounters read_stats_, write_stats_;
     // One metadata entry per local read, not per outgoing DRAM row.
     struct StoreRow {
         Queued q;
@@ -317,15 +317,6 @@ private:
     }
     void send_store_beat();
     Tick store_edge_ = 0;
-    uint32_t write_beat_ = 0;
-    Tick next_a_ = 0;
-    bool prefer_get_ = false;
-    struct WriteAck { Queued q; Chunk packet; };
-    std::unordered_map<uint64_t, WriteAck> write_acks_;
-    // Shared TileLink D channel: Get data (unit), or Put ack (id).
-    struct DReturn { Tick at; Slot *unit; uint64_t id; bool ok; };
-    std::deque<DReturn> d_returns_;
-    Tick last_d_beat_ = 0;
     // Independent input-width and full ACC pipelines, including write backpressure.
     struct FpScaler {
         Tick input_free = 0;

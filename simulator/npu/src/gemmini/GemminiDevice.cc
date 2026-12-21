@@ -87,7 +87,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       layout_(isa::LocalAddressLayout::from(config)),
       mem_(config, AccumulatePolicy::Wrap),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store}),
-      issue_(timing.serial, timing.ex_in_flight)
+      issue_(timing.serial, timing.ex_in_flight),
+      dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
         timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
@@ -212,7 +213,7 @@ Accept GemminiDevice::accept(const RawCommand &command)
     }
 
     if (timing_.functional && rs_.empty() && generated_.empty() &&
-        !store_pending() && write_acks_.empty()) {
+        !store_pending() && dma_.write_acks().empty()) {
         run_functional(q);
         return Accept::Accepted;
     }
@@ -257,8 +258,8 @@ void GemminiDevice::track_activity()
     if (timing_.functional)
         return;
     const Tick cycles = now() / timing_.clock.period - last_entry_ / timing_.clock.period;
-    for (auto *stream : {&reader_, &writer_})
-        stream->latency += uint32_t(cycles * stream->outstanding);
+    read_stats_.latency += uint32_t(cycles * dma_.reader().outstanding);
+    write_stats_.latency += uint32_t(cycles * dma_.writer().outstanding);
     if (!activity_followed_) {
         last_entry_ = now();
         return;
@@ -293,10 +294,10 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
         if (!external)
             return uint32_t((event_ticks(c.event) - c.base) / timing_.clock.period);
         switch (c.event) {
-        case 4: return reader_.bytes;
-        case 5: return writer_.bytes;
-        case 6: return timing_.functional ? 0 : reader_.latency;
-        case 7: return timing_.functional ? 0 : writer_.latency;
+        case 4: return read_stats_.bytes;
+        case 5: return write_stats_.bytes;
+        case 6: return timing_.functional ? 0 : read_stats_.latency;
+        case 7: return timing_.functional ? 0 : write_stats_.latency;
         }
         if (timing_.functional || c.event < 1 || c.event > 3)
             return 0;
@@ -308,7 +309,7 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
     const uint32_t value = counter_snapshot_ ? selected.snapshot :
                                               live(selected, selected.external);
     if (f.reset) {
-        reader_.bytes = writer_.bytes = reader_.latency = writer_.latency = 0;
+        read_stats_ = write_stats_ = {};
         counter_snapshot_ = false;
         for (Counter &c : counters_) {
             c.snapshot = 0;
@@ -358,7 +359,7 @@ bool GemminiDevice::enqueue(const Queued &q)
 void GemminiDevice::start_loop()
 {
     if (timing_.functional && rs_.empty() && !store_pending() &&
-        write_acks_.empty() && !loop_needs_timing())
+        dma_.write_acks().empty() && !loop_needs_timing())
         run_functional();
     else
         feed();
@@ -813,8 +814,8 @@ std::optional<Tick> GemminiDevice::next_event() const
     std::optional<Tick> next;
     if (store_pending())
         next = store_edge_;
-    if (!d_returns_.empty() && (!next || d_returns_.front().at < *next))
-        next = d_returns_.front().at;
+    if (const auto d = dma_.next_return(); d && (!next || *d < *next))
+        next = d;
     if (feed_event_ && (!next || *feed_event_ < *next))
         next = feed_event_;
     earliest_unit_ = earliest_unit();
@@ -849,18 +850,14 @@ void GemminiDevice::process_event()
         feed();
         return;
     }
-    if (!d_returns_.empty() && d_returns_.front().at == now()) {
-        const auto d = d_returns_.front();
-        d_returns_.pop_front();
+    if (dma_.next_return() == now()) {
+        const auto d = dma_.pop_return();
         if (d.unit) {
-            --reader_.outstanding;
-            --d.unit->cur.pending_returns;
             finish_dma_if_ready(*d.unit);
         } else {
-            const auto &[q, c] = write_acks_.at(d.id);
+            const auto &[q, c] = dma_.write_acks().at(d.id);
             finish_write_packet(q, c, d.id, d.ok);
-            write_acks_.erase(d.id);
-            --writer_.outstanding;
+            dma_.release_write(d.id);
             if (timing_.serial)
                 try_issue();
         }
@@ -897,16 +894,8 @@ void GemminiDevice::memory_responded()
         return functional_memory_responded(*functional_unit_);
     track_activity();
     while (auto response = memory_port().poll_response()) {
-        const auto ack = write_acks_.find(response->id);
-        if (ack != write_acks_.end()) {
-            // Scratchpad.scala:197-202: independent stream IDs but a
-            // single D sink. A Put ack cannot pass a held Get beat.
-            const Tick at = std::max(now(), last_d_beat_);
-            d_returns_.push_back({at, nullptr, response->id,
-                                  response->status == MemoryStatus::Ok});
-            last_d_beat_ = at + timing_.clock.period;
+        if (dma_.queue_ack(now(), *response))
             continue;
-        }
         Slot *owner = nullptr;
         for (Slot &u : units_)
             if (u.busy && u.cur.in_flight.count(response->id))
@@ -919,15 +908,7 @@ void GemminiDevice::memory_responded()
         const auto it = x.in_flight.find(response->id);
         const Chunk chunk = it->second;
         x.in_flight.erase(it);
-        // The host returns a whole packet, but StreamReader pops its ID
-        // on the last D beat (DMA.scala:85-92). Serialize the returned
-        // packets, not the Gets: up to 16 independent reads can be pending.
-        const uint32_t beats = chunk.packet_bytes / (config_.dma_bus_bits / 8);
-        const Tick first = std::max(now(), last_d_beat_);
-        const Tick last = first + (beats - 1) * timing_.clock.period;
-        last_d_beat_ = last + timing_.clock.period;
-        ++x.pending_returns;
-        d_returns_.push_back({last, owner, 0, true});
+        const Tick last = dma_.queue_read(now(), unit, chunk);
         const auto row_bytes = packed_bytes(config_.dim, x.elem_bits);
         const auto blocks = (chunk.offset + chunk.size - 1) / row_bytes - chunk.offset / row_bytes + 1;
         // BeatMerger output register, scaler input register; narrow identity
@@ -943,7 +924,7 @@ void GemminiDevice::memory_responded()
                 input = std::max(input, input_free);
                 // BeatMerger can accept the first beat of the next packet
                 // on the edge its last local block enters the scaler.
-                last_d_beat_ = std::max(last_d_beat_, input);
+                dma_.hold_d_until(input);
                 for (uint32_t i = 0; i < repeats; ++i) {
                     if (config_.is_float()) {
                         // ConfigsFP: num_scale_units = -1. Each input register
@@ -995,7 +976,7 @@ void GemminiDevice::finish_read_packet(Slot &unit, const Chunk &c, const MemoryR
         return;
     }
     /* DMA.scala:317/618 counts each Get D beat, but only one Put ack. */
-    reader_.bytes += c.packet_bytes * (c.packet_bytes / (config_.dma_bus_bits / 8));
+    read_stats_.bytes += c.packet_bytes * (c.packet_bytes / (config_.dma_bus_bits / 8));
     std::copy(response.data.begin(), response.data.end(),
               unit.cur.rows[c.row].begin() + c.offset);
 }
@@ -1004,7 +985,7 @@ void GemminiDevice::finish_write_packet(const Queued &q, const Chunk &c, uint64_
 {
     trace(MemoryEvent{0, id, q.command.command_id, MemoryOp::Write, c.address, c.size, true});
     if (ok)
-        writer_.bytes += c.packet_bytes;
+        write_stats_.bytes += c.packet_bytes;
     else
         raise_fault(q.parent ? q.parent : q.command.command_id, "DMA write failed");
 }
@@ -1021,7 +1002,7 @@ Entry GemminiDevice::make_entry(const Queued &q) const
 void GemminiDevice::try_issue()
 {
     issue_.try_issue(rs_, units_, edge_after_cycles(0), port_free_,
-                     store_pending() || !write_acks_.empty());
+                     store_pending() || !dma_.write_acks().empty());
 }
 
 /* Retire an entry: its hazards clear and its RS slot frees. */
@@ -1079,7 +1060,7 @@ std::vector<UnfinishedCommand> GemminiDevice::unfinished_stores() const
                 add(row.q, "store_buffered");
     if (writer_row_ && !writer_row_->packets.empty())
         add(writer_row_->q, "store_buffered");
-    for (const auto &[id, ack] : write_acks_)
+    for (const auto &[id, ack] : dma_.write_acks())
         add(ack.q, "dma_outstanding");
     std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) {
         return a.accepted != b.accepted ? a.accepted < b.accepted : a.command_id < b.command_id;
@@ -1468,24 +1449,13 @@ std::optional<uint64_t> GemminiDevice::submit_packet(const Queued &q, MemoryOp o
  * a Put one per A beat. The next row can fire on the last packet's edge.
  * Trace/MemoryPort see useful payload only; no invented padding accesses.
  */
-bool GemminiDevice::issue_packet(Slot &unit)
+void GemminiDevice::issue_packet(Slot &unit)
 {
     auto &x = unit.cur;
-    if (reader_.outstanding == timing_.xacts_per_stream ||
-        now() < next_a_ || write_beat_)
-        return false;
-    const Chunk &c = x.to_submit.front();
-
-    const auto id = submit_packet(unit.q, x.op, c);
-    if (!id)
-        return false;
-    next_a_ = edge_after_cycles(1);
-    prefer_get_ = false;
-    ++reader_.outstanding;
-    x.in_flight.emplace(*id, c);
-    const auto row = c.row;
-    x.to_submit.pop_front();
-    return x.to_submit.empty() || x.to_submit.front().row != row;
+    if (!dma_.can_get(now()))
+        return;
+    if (const auto id = submit_packet(unit.q, x.op, x.to_submit.front()))
+        dma_.accept_get(now(), unit, *id);
 }
 
 // Local read responses and metadata are ordered. A TL Put occupies the A
@@ -1529,29 +1499,12 @@ void GemminiDevice::send_store_beat()
     if (!row.packets.empty()) {
         activity_[21].total += timing_.clock.period;
         const Chunk &c = row.packets.front();
-        if (write_beat_ == 0 && writer_.outstanding == timing_.xacts_per_stream)
+        if (!dma_.put_ready(now(), c))
             return;
-        // Scratchpad.scala:197-202, tilelink/Arbiter.scala:87-114:
-        // one A grant, round-robin between messages, locked over Put beats.
-        if (now() < next_a_ || (!write_beat_ && prefer_get_ &&
-            reader_.owner && reader_.owner->event == now() &&
-            reader_.outstanding < timing_.xacts_per_stream))
-            return;
-        if (write_beat_ + 1 < c.packet_bytes / (config_.dma_bus_bits / 8)) {
-            if (write_beat_++ == 0)
-                ++writer_.outstanding;
-            next_a_ = edge_after_cycles(1);
-            return;
-        }
         const auto id = submit_packet(row.q, MemoryOp::Write, c, &row.data);
         if (!id)
             return;
-        next_a_ = edge_after_cycles(1);
-        prefer_get_ = true;
-        if (!write_beat_)
-            ++writer_.outstanding;
-        write_beat_ = 0;
-        write_acks_.emplace(*id, WriteAck{row.q, c});
+        dma_.accept_put(now(), row.q, c, *id);
         row.packets.pop_front();
     }
     if (row.packets.empty())
@@ -1562,12 +1515,11 @@ void GemminiDevice::dma_edge(Slot &unit)
 {
     auto &x = unit.cur;
     const bool read = x.op == MemoryOp::Read;
-    auto &stream = read ? reader_ : writer_;
+    const auto &stream = read ? dma_.reader() : dma_.writer();
     auto count = [&](unsigned e) { activity_[e].total += timing_.clock.period; };
     if (stream.owner == &unit) {
         count(read ? 18 : 21);
-        if (issue_packet(unit))
-            stream.owner = nullptr;
+        issue_packet(unit);
     }
 
     if (x.row_state != RowState::Done) {
@@ -1638,7 +1590,7 @@ void GemminiDevice::dma_edge(Slot &unit)
                     }
                 }
             } else if (last_block && !x.zero_fill) {
-                stream.owner = &unit;
+                dma_.begin_read(unit);
             } else if (x.zero_fill) {
                 // ZeroWriter.scala:52-64 emits one block per fire; no Get.
                 reserve_local_writes(unit, edge_after_cycles(2), blocks_for(x.dst.cols, config_.dim),
