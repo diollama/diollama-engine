@@ -85,7 +85,9 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       config_(validated_config(config)),
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),
-      mem_(config, AccumulatePolicy::Wrap)
+      mem_(config, AccumulatePolicy::Wrap),
+      rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store}),
+      issue_(timing.serial, timing.ex_in_flight)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
         timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
@@ -300,8 +302,7 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
             return 0;
         const Queue queue = c.event == 1 ? Queue::Load :
                             c.event == 2 ? Queue::Store : Queue::Execute;
-        return uint32_t(std::count_if(rs_.begin(), rs_.end(),
-                                     [&](const Entry &e) { return e.queue == queue; }));
+        return rs_.occupancy(queue);
     };
     Counter &selected = counters_[f.index];
     const uint32_t value = counter_snapshot_ ? selected.snapshot :
@@ -335,25 +336,21 @@ void GemminiDevice::do_counter(const RawCommand &cmd)
 /* Put @q into its RS queue if that queue has room. */
 bool GemminiDevice::enqueue(const Queued &q)
 {
-    Entry e = make_entry(q);
-    const auto used = std::count_if(rs_.begin(), rs_.end(),
-                                    [&](const Entry &o) { return o.queue == e.queue; });
-    if (uint32_t(used) >= capacity(e.queue))
+    Entry *e = rs_.allocate(make_entry(q));
+    if (!e)
         return false;
 
     if (q.funct == Funct::Config)
         allocation_.apply_config(q.command, footprint_context());
 
-    e.seq = next_seq_++;
     // Controller.scala:131,145,155,162; LoopConv:1212, LoopMatmul:808.
     // Raw commands traverse four registered queues before RS, generated
     // matmul commands only unrolled_cmd (conv also traverses LoopMatmul).
     // RS alloc -> issue and controller command FIFO are also registered.
     const unsigned ingress = !q.parent ? 4 :
         loops_.at(q.parent).q.funct == Funct::LoopConvWs ? 2 : 1;
-    e.earliest = edge_after_cycles(ingress + 2);
-    e.q.accepted = now();
-    rs_.push_back(e);
+    e->earliest = edge_after_cycles(ingress + 2);
+    e->q.accepted = now();
     trace_command(q, Stage::Accepted);
     return true;
 }
@@ -565,7 +562,7 @@ void GemminiDevice::feed()
                         }
                         o.opa.valid = true;
                     }
-                    return conflicts(e, o);
+                    return issue_.conflicts(e, o);
                 });
                 if (!hazard && enqueue(*ld)) {
                     grant = ld;
@@ -1014,16 +1011,6 @@ void GemminiDevice::finish_write_packet(const Queued &q, const Chunk &c, uint64_
 
 /* ---- reservation station --------------------------------------------------- */
 
-uint32_t GemminiDevice::capacity(Queue queue) const
-{
-    switch (queue) {
-    case Queue::Load:    return timing_.rs_entries_load;
-    case Queue::Execute: return timing_.rs_entries_execute;
-    case Queue::Store:   return timing_.rs_entries_store;
-    }
-    return 0;
-}
-
 Entry GemminiDevice::make_entry(const Queued &q) const
 {
     const auto fp = evaluate_footprint(command_spec(q.funct), q.command, allocation_,
@@ -1031,121 +1018,16 @@ Entry GemminiDevice::make_entry(const Queued &q) const
     return {0, q, fp.queue, fp.opa, fp.opb, fp.opa_is_dst};
 }
 
-
-/*
- * Must @newer wait for @older (older in program order, not completed)?
- * Same queue: no; issue order alone serializes it. Across queues the RTL
- * hazards (RAW / WAR / WAW on local rows):
- *
- *   newer LD  vs EX: dst overlaps EX opa or opb    vs ST: dst overlaps ST src
- *   newer EX  vs LD: opa or opb overlaps LD dst    vs ST: EX dst overlaps ST src
- *   newer ST  vs LD: src overlaps LD dst           vs EX: src overlaps EX dst
- */
-bool GemminiDevice::conflicts(const Entry &newer, const Entry &older) const
-{
-    if (timing_.serial)
-        return true;
-    if (newer.queue == older.queue)
-        return false;
-
-    switch (newer.queue) {
-    case Queue::Load:
-        return older.queue == Queue::Execute
-                   ? newer.opa.overlaps(older.opa) || newer.opa.overlaps(older.opb)
-                   : newer.opa.overlaps(older.opa);
-    case Queue::Execute:
-        return older.queue == Queue::Load
-                   ? newer.opa.overlaps(older.opa) || newer.opb.overlaps(older.opa)
-                   : newer.opa_is_dst && newer.opa.overlaps(older.opa);
-    case Queue::Store:
-        return older.queue == Queue::Load
-                   ? newer.opa.overlaps(older.opa)
-                   : older.opa_is_dst && newer.opa.overlaps(older.opa);
-    }
-    return false;
-}
-
-/*
- * An LD/ST controller issues one command at a time: a command still
- * starting, running its CONFIG, or with DMA requests left to send blocks
- * the next one (only waiting for responses may overlap, up to nCmds).
- */
-bool GemminiDevice::issuing(Queue queue) const
-{
-    return std::any_of(units_.begin(), units_.end(), [&](const Slot &u) {
-        return u.busy && u.queue == queue &&
-               (u.phase == Phase::Start ||
-                (u.phase == Phase::Finish && u.q.funct == Funct::Config) ||
-                 (u.phase == Phase::Memory && u.cur.row_state != RowState::Done));
-    });
-}
-
-/*
- * Give free slots the oldest unissued commands of their queue, in order,
- * while each is free of hazards. Same-queue dependence clears on issue,
- * not completion (ReservationStation.scala:312,319,334,417-431).
- */
 void GemminiDevice::try_issue()
 {
-    if (timing_.serial && (store_pending() || !write_acks_.empty()))
-        return;
-    for (Queue queue : {Queue::Load, Queue::Execute, Queue::Store}) {
-        for (auto it = rs_.begin(); it != rs_.end(); ++it) {
-            if (it->queue != queue || it->issued)
-                continue;
-
-            if (queue != Queue::Execute && issuing(queue))
-                break;
-            if (queue == Queue::Execute &&
-                std::count_if(units_.begin(), units_.end(), [&](const Slot &u) {
-                    return u.busy && u.queue == queue &&
-                           (u.q.funct == Funct::Preload) == (it->q.funct == Funct::Preload);
-                }) >= timing_.ex_in_flight)
-                break;
-            auto slot = units_.end();
-            for (auto u = units_.begin(); u != units_.end(); ++u)
-                if (u->queue == queue && !u->busy && (slot == units_.end() || u->event < slot->event))
-                    slot = u;
-            if (slot == units_.end())
-                break;
-
-            const bool blocked = std::any_of(rs_.begin(), it, [&](const Entry &o) {
-                /* CONFIG changes the writeback controls too; it may not
-                 * overtake an older mesh result (ExecuteController:541). */
-                if (queue == Queue::Execute && o.queue == queue &&
-                    (o.q.funct == Funct::Config || (it->q.funct == Funct::Config &&
-                                                    o.seq != pending_preload_ && o.seq != delayed_preload_)))
-                    return true;
-                return conflicts(*it, o);
-            });
-            if (blocked)
-                break;                     /* only the oldest may issue */
-
-            it->issued  = true;
-            slot->busy  = true;
-            slot->seq   = it->seq;
-            slot->q     = it->q;
-            slot->phase = Phase::Start;
-            slot->event = std::max({slot->event, edge_after_cycles(0), port_free_[int(queue)], it->earliest});
-        }
-    }
-}
-
-Entry *GemminiDevice::find(uint64_t seq)
-{
-    for (Entry &e : rs_)
-        if (e.seq == seq)
-            return &e;
-    throw std::logic_error("GemminiDevice: unknown RS entry");
+    issue_.try_issue(rs_, units_, edge_after_cycles(0), port_free_,
+                     store_pending() || !write_acks_.empty());
 }
 
 /* Retire an entry: its hazards clear and its RS slot frees. */
 void GemminiDevice::complete(uint64_t seq)
 {
-    const auto it = std::find_if(rs_.begin(), rs_.end(),
-                                 [&](const Entry &e) { return e.seq == seq; });
-    if (it == rs_.end())
-        throw std::logic_error("GemminiDevice: unknown RS entry");
+    const auto it = rs_.find(seq);
     trace_command(it->q, Stage::Retired, it->faulted, it->work);
     const uint64_t parent = it->q.parent;
     rs_.erase(it);
@@ -1255,7 +1137,7 @@ void GemminiDevice::start_unit(Slot &unit)
     trace_command(q, Stage::Issued);
     const Work before = work_now();
     if (start_dma(unit)) {
-        credit(q, find(unit.seq), work_now() - before);   /* MVOUT reads its rows now */
+        credit(q, &*rs_.find(unit.seq), work_now() - before);   /* MVOUT reads its rows now */
         return;
     }
 
@@ -1491,8 +1373,9 @@ void GemminiDevice::finish_unit(Slot &unit)
     const Work before = work_now();
     apply_command(unit);
     const bool faulted = unit.cur.faulted;
-    find(seq)->faulted = faulted;
-    credit(q, find(seq), work_now() - before);   /* the RS entry outlives this unit */
+    const auto entry = rs_.find(seq);
+    entry->faulted = faulted;
+    credit(q, &*entry, work_now() - before);   /* the RS entry outlives this unit */
     const Queue queue = unit.queue;
     unit       = Slot{};
     unit.queue = queue;
@@ -1501,43 +1384,8 @@ void GemminiDevice::finish_unit(Slot &unit)
     if (queue == Queue::Load && q.funct != Funct::Config)
         unit.event = edge_after_cycles(1);
 
-    const bool compute = q.funct == Funct::ComputePreloaded ||
-                         q.funct == Funct::ComputeAccumulate;
-    if (q.funct == Funct::Config && queue == Queue::Execute) {
-        for (auto *id : {&pending_preload_, &delayed_preload_}) {
-            if (*id)
-                complete(**id);
-            id->reset();
-        }
-    }
-    if (delayed_preload_ && (compute || (q.funct == Funct::Preload && !os_delayed_))) {
-        complete(*delayed_preload_);
-        delayed_preload_.reset();
-    }
-    if (q.funct == Funct::Preload && !timing_.serial) {
-        if (pending_preload_) {
-            if (os_delayed_) {
-                if (delayed_preload_)
-                    complete(*delayed_preload_);
-                delayed_preload_ = pending_preload_;
-            } else
-                complete(*pending_preload_);
-        }
-        pending_preload_.reset();
-        if (!faulted)
-            pending_preload_ = seq;
-        else
-            complete(seq);
-    } else {
-        if (compute && pending_preload_) {
-            if (os_delayed_)
-                delayed_preload_ = pending_preload_;
-            else
-                complete(*pending_preload_);
-            pending_preload_.reset();
-        }
-        complete(seq);
-    }
+    issue_.finish(queue, q.funct, seq, faulted, os_delayed_.has_value(),
+                  [this](uint64_t id) { complete(id); });
     // A later MVIN may have all its payloads before an overlapping older
     // MVIN. Publish staged rows in command order, without holding up Gets.
     if (queue == Queue::Load) {
@@ -1873,7 +1721,7 @@ void GemminiDevice::finish_dma_if_ready(Slot &unit)
         !unit.cur.in_flight.empty() || unit.cur.pending_returns)
         return;
     if (unit.queue == Queue::Load) {
-        const Entry &load = *find(unit.seq);
+        const Entry &load = *rs_.find(unit.seq);
         for (const Entry &older : rs_) {
             if (older.seq == load.seq)
                 break;

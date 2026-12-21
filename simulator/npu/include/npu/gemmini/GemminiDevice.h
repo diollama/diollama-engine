@@ -52,6 +52,7 @@
 #include "npu/isa/Operands.h"
 #include "npu/profiles/gemmini/ControllerTypes.h"
 #include "npu/profiles/gemmini/Footprint.h"
+#include "npu/profiles/gemmini/IssuePolicy.h"
 
 namespace diollama::npu::gemmini
 {
@@ -217,14 +218,10 @@ private:
     Tick  event_ticks(uint8_t event) const;
     void  track_activity();
     Entry make_entry(const Queued &q) const;
-    bool  conflicts(const Entry &newer, const Entry &older) const;
     void  try_issue();
     void  complete(uint64_t seq);
     void  retire_loop_child(uint64_t parent);
-    Entry *find(uint64_t seq);
-    uint32_t capacity(Queue queue) const;
 
-    bool issuing(Queue queue) const;
     void start_unit(Slot &unit);
     bool start_dma(Slot &unit);
     void apply_command(Slot &unit);
@@ -289,7 +286,8 @@ private:
     Work                     functional_work_{};  /* functional command in DMA */
     bool                     flush_flip_ = false;
 
-    std::deque<Entry>       rs_;               /* accepted, not completed */
+    Station                 rs_;               /* accepted, not completed */
+    IssuePolicy             issue_;
     /* Fixed after construction: Stream::owner and DReturn::unit point into this vector. */
     std::vector<Slot>       units_;
     static constexpr size_t NO_UNIT = SIZE_MAX;
@@ -346,9 +344,6 @@ private:
     uint64_t covered_preload_ = 0; /* seq of PRELOAD fed by a mul_pre pass */
     std::optional<Slot> functional_unit_;
     bool functional_active_ = false;
-    uint64_t                next_seq_ = 1;
-    std::optional<uint64_t> pending_preload_;  /* completes with COMPUTE  */
-    std::optional<uint64_t> delayed_preload_;  /* OS tag still in flight  */
 
     LoopConfig                                loop_;
     std::deque<Queued>                        generated_;   /* not yet in RS */
