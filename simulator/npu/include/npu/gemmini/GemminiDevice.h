@@ -279,8 +279,6 @@ private:
     };
 
     /* ---- reservation station -------------------------------------------- */
-    enum class Queue : uint8_t { Load, Execute, Store };
-
     struct Entry
     {
         uint64_t seq;                      /* program order                */

@@ -1,12 +1,29 @@
 #pragma once
 
 #include "npu/LocalMemory.h"
+#include "npu/gemmini/Commands.h"
 #include "npu/isa/Decoder.h"
+#include "npu/runtime/RowRange.h"
 
 namespace diollama::npu::gemmini
 {
 
 uint32_t log2_up(uint64_t n);
+
+inline uint32_t blocks_for(uint32_t cols, uint32_t dim)
+{
+    return (cols + dim - 1) / dim;
+}
+
+enum class Queue : uint8_t { Load, Execute, Store };
+
+struct Footprint
+{
+    Queue             queue;
+    runtime::RowRange opa;
+    runtime::RowRange opb;
+    bool              opa_is_dst;
+};
 
 /* Read-only geometry shared by allocation and execution, not their registers. */
 struct FootprintContext
@@ -38,5 +55,8 @@ struct AllocationState
 
     void apply_config(const RawCommand &cmd, const FootprintContext &ctx);
 };
+
+Footprint evaluate_footprint(const CommandSpec &spec, const RawCommand &cmd,
+                             const AllocationState &state, const FootprintContext &ctx);
 
 } /* namespace diollama::npu::gemmini */

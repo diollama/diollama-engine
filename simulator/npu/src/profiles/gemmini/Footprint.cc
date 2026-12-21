@@ -78,4 +78,81 @@ void AllocationState::apply_config(const RawCommand &cmd, const FootprintContext
     }
 }
 
+/* ReservationStation.scala: op1 / op2 / dst, then opa / opb.
+ * A garbage operand has no range and never conflicts. */
+Footprint evaluate_footprint(const CommandSpec &spec, const RawCommand &cmd,
+                             const AllocationState &state, const FootprintContext &ctx)
+{
+    const auto &fp = spec.footprint;
+    Queue queue = Queue::Execute;          /* unlisted commands fault at start */
+    switch (fp.queue) {
+    case QueueRule::Execute: break;
+    case QueueRule::Load:    queue = Queue::Load;  break;
+    case QueueRule::Store:   queue = Queue::Store; break;
+    case QueueRule::ConfigKind:
+        switch (isa::decode_config_kind(cmd.rs1)) {
+        case ConfigKind::Execute: break;
+        case ConfigKind::Load:    queue = Queue::Load;  break;
+        default:                  queue = Queue::Store; break;  /* ST/NORM */
+        }
+        break;
+    }
+
+    const auto dim = ctx.config.dim;
+    auto range = [&](const OperandSpec &op) -> runtime::RowRange {
+        if (op.extent == Extent::None)
+            return {};
+        const auto reg = op.reg == OperandReg::Rs1 ? cmd.rs1 : cmd.rs2;
+        const auto m = queue == Queue::Execute ? ctx.mesh_operand(reg) :
+                                                 isa::decode_matrix_operand(reg, ctx.layout);
+        const auto &a = m.address;
+        const auto id = spec.load_state;
+        uint64_t rows = 0;
+        switch (op.extent) {
+        case Extent::None: return {};
+        case Extent::LoadBlocks:
+        case Extent::StoreBlocksOrSpatial: {
+            const uint64_t blocks = blocks_for(m.cols, dim);
+            const bool load = op.extent == Extent::LoadBlocks;
+            const auto stride = load ? state.alloc_block_stride_[id] : dim;
+            rows = !load && state.alloc_store_rows_ ? state.alloc_store_rows_ :
+                   (blocks ? blocks - 1 : 0) * stride + m.rows;
+            break;
+        }
+        case Extent::MeshOutputC:
+            rows = uint64_t(m.rows) * std::max<uint16_t>(1, state.alloc_c_stride_);
+            break;
+        case Extent::MeshPreloadB:
+            rows = state.alloc_ws_ && state.alloc_b_transpose_ ? m.cols : m.rows;
+            break;
+        case Extent::MeshInputA:
+            rows = uint64_t(state.alloc_a_transpose_ ? m.cols : m.rows) *
+                   std::max<uint16_t>(1, state.alloc_a_stride_);
+            break;
+        case Extent::MeshInputD:
+            rows = !state.alloc_ws_ && state.alloc_b_transpose_ ? m.cols : m.rows;
+            break;
+        }
+
+        runtime::RowRange r{!a.garbage && rows > 0, a.is_acc, a.row, a.row + rows};
+        const uint64_t capacity = r.acc ? ctx.mem.acc_rows() : ctx.mem.spad_rows();
+        if (op.extent == Extent::LoadBlocks && !r.acc) {
+            const uint64_t floor = a.row < capacity / 2 ? 0 : capacity / 2;
+            r.start -= std::min<uint64_t>(state.alloc_pixel_repeats_[id] - 1, r.start - floor);
+        } else if (op.extent == Extent::MeshOutputC && !state.alloc_ws_ && r.valid) {
+            /* OS counts backwards: base + DIM-1 - counter*c_stride. */
+            const uint64_t end = uint64_t(a.row) + dim;
+            const uint64_t offset = uint64_t(dim - 1) * state.alloc_c_stride_;
+            const bool wraps = end <= offset || end > capacity;
+            r.start = wraps ? 0 : end - 1 - offset;
+            r.end = wraps ? capacity : end;
+        } else if (queue == Queue::Execute && r.end > capacity) {
+            r.start = 0;     /* one conservative interval for a wrapped tile */
+            r.end = capacity;
+        }
+        return r;
+    };
+    return {queue, range(fp.opa), range(fp.opb), fp.opa.access == Access::Write};
+}
+
 } /* namespace diollama::npu::gemmini */

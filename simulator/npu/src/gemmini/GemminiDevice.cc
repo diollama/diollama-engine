@@ -70,11 +70,6 @@ const char *decode_reason(DecodeStatus status)
     return "decoder error";
 }
 
-uint32_t blocks_for(uint32_t cols, uint32_t dim)
-{
-    return (cols + dim - 1) / dim;
-}
-
 NpuConfig validated_config(const NpuConfig &config)
 {
     config.validate_gemmini();
@@ -1029,103 +1024,13 @@ uint32_t GemminiDevice::capacity(Queue queue) const
     return 0;
 }
 
-/*
- * Queue and local-memory operand ranges of a command (RTL
- * ReservationStation.scala: op1 / op2 / dst, then opa / opb):
- *
- *   MVINx    opa = dst rows: (blocks - 1) * block_stride + rows
- *   MVOUT    opa = source rows
- *   PRELOAD  opa = C rows * c_stride (dst), opb = B rows
- *   COMPUTE  opa = A rows * a_stride,       opb = D rows
- *   CONFIG   no operand; queue by kind (EX, LD, ST/NORM)
- *
- * A garbage operand has no range and never conflicts.
- */
 GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q) const
 {
-    const auto ctx = footprint_context();
-    Entry e{0, q, Queue::Execute, {}, {}, false, false, false};
-    const RawCommand &c = q.command;
-    switch (command_spec(q.funct).kind) {
-    case CommandKind::Load:  e.queue = Queue::Load;  break;
-    case CommandKind::Store: e.queue = Queue::Store; break;
-    default:                                         break;
-    }
-
-    auto range = [&](uint64_t reg, uint64_t rows) {
-        const auto m = isa::decode_matrix_operand(reg, layout_);
-        runtime::RowRange r;
-        r.valid = !m.address.garbage && rows > 0;
-        r.acc   = m.address.is_acc;
-        r.start = m.address.row;
-        r.end   = m.address.row + rows;
-        if (e.queue == Queue::Execute && r.end > (r.acc ? mem_.acc_rows() : mem_.spad_rows())) {
-            r.start = 0;     /* one conservative interval for a wrapped tile */
-            r.end = r.acc ? mem_.acc_rows() : mem_.spad_rows();
-        }
-        return r;
-    };
-    const auto &state = allocation_;
-    auto operand = [&](uint64_t reg) { return ctx.mesh_operand(reg); };
-
-    switch (q.funct) {
-    case Funct::Mvin:
-    case Funct::Mvin2:
-    case Funct::Mvin3: {
-        const uint32_t id     = command_spec(q.funct).load_state;
-        const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
-        const uint64_t blocks = blocks_for(m.cols, config_.dim);
-        e.opa        = range(c.rs2, (blocks ? blocks - 1 : 0) * state.alloc_block_stride_[id] + m.rows);
-        if (!m.address.is_acc) {
-            const uint64_t floor = m.address.row < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
-            e.opa.start -= std::min<uint64_t>(state.alloc_pixel_repeats_[id] - 1,
-                                             e.opa.start - floor);
-        }
-        e.opa_is_dst = true;
-        break;
-    }
-    case Funct::Mvout: {
-        const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
-        const uint64_t blocks = blocks_for(m.cols, config_.dim);
-        e.opa   = range(c.rs2, state.alloc_store_rows_ ? state.alloc_store_rows_ :
-                            (blocks ? blocks - 1 : 0) * config_.dim + m.rows);
-        break;
-    }
-    case Funct::Preload:
-        e.opa = range(c.rs2, uint64_t(operand(c.rs2).rows) * std::max<uint16_t>(1, state.alloc_c_stride_));
-        if (!state.alloc_ws_ && e.opa.valid) {
-            /* OS counts backwards: base + DIM-1 - counter*c_stride. */
-            const uint64_t capacity = e.opa.acc ? mem_.acc_rows() : mem_.spad_rows();
-            const uint64_t end = uint64_t(operand(c.rs2).address.row) + config_.dim;
-            const uint64_t offset = uint64_t(config_.dim - 1) * state.alloc_c_stride_;
-            const bool wraps = end <= offset || end > capacity;
-            e.opa.start = wraps ? 0 : end - 1 - offset;
-            e.opa.end = wraps ? capacity : end;
-        }
-        e.opb = range(c.rs1, state.alloc_ws_ && state.alloc_b_transpose_ ?
-                              operand(c.rs1).cols : operand(c.rs1).rows);
-        e.opa_is_dst = true;
-        break;
-    case Funct::ComputePreloaded:
-    case Funct::ComputeAccumulate:
-        e.opa = range(c.rs1, uint64_t(state.alloc_a_transpose_ ? operand(c.rs1).cols :
-                                                                 operand(c.rs1).rows) *
-                             std::max<uint16_t>(1, state.alloc_a_stride_));
-        e.opb = range(c.rs2, !state.alloc_ws_ && state.alloc_b_transpose_ ?
-                             operand(c.rs2).cols : operand(c.rs2).rows);
-        break;
-    case Funct::Config:
-        switch (isa::decode_config_kind(c.rs1)) {
-        case ConfigKind::Execute: e.queue = Queue::Execute; break;
-        case ConfigKind::Load:    e.queue = Queue::Load;    break;
-        default:                  e.queue = Queue::Store;   break;
-        }
-        break;
-    default:
-        break;                             /* faulted when started */
-    }
-    return e;
+    const auto fp = evaluate_footprint(command_spec(q.funct), q.command, allocation_,
+                                       footprint_context());
+    return {0, q, fp.queue, fp.opa, fp.opb, fp.opa_is_dst};
 }
+
 
 /*
  * Must @newer wait for @older (older in program order, not completed)?

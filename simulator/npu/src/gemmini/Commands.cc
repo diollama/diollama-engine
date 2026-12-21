@@ -10,16 +10,28 @@ namespace
 
 using isa::Funct;
 using K = CommandKind;
+using R = OperandReg;
+
+constexpr FootprintSpec load{QueueRule::Load,
+                             {R::Rs2, Access::Write, Extent::LoadBlocks}};
+constexpr FootprintSpec store{QueueRule::Store,
+                              {R::Rs2, Access::Read, Extent::StoreBlocksOrSpatial}};
+constexpr FootprintSpec preload{QueueRule::Execute,
+                                {R::Rs2, Access::Write, Extent::MeshOutputC},
+                                {R::Rs1, Access::Read,  Extent::MeshPreloadB}};
+constexpr FootprintSpec compute{QueueRule::Execute,
+                                {R::Rs1, Access::Read, Extent::MeshInputA},
+                                {R::Rs2, Access::Read, Extent::MeshInputD}};
 
 constexpr CommandSpec rows[] = {
-    {Funct::Mvin,              "MVIN",                Unit::Load,    K::Load,           0},
-    {Funct::Mvin2,             "MVIN2",               Unit::Load,    K::Load,           1},
-    {Funct::Mvin3,             "MVIN3",               Unit::Load,    K::Load,           2},
-    {Funct::Mvout,             "MVOUT",               Unit::Store,   K::Store,          0},
-    {Funct::Preload,           "PRELOAD",             Unit::Execute, K::Preload,        0},
-    {Funct::ComputePreloaded,  "COMPUTE_PRELOADED",   Unit::Execute, K::Compute,        0},
-    {Funct::ComputeAccumulate, "COMPUTE_ACCUMULATED", Unit::Execute, K::Compute,        0},
-    {Funct::Config,            "CONFIG",              Unit::Config,  K::Config,         0},
+    {Funct::Mvin,              "MVIN",                Unit::Load,    K::Load,           0, load},
+    {Funct::Mvin2,             "MVIN2",               Unit::Load,    K::Load,           1, load},
+    {Funct::Mvin3,             "MVIN3",               Unit::Load,    K::Load,           2, load},
+    {Funct::Mvout,             "MVOUT",               Unit::Store,   K::Store,          0, store},
+    {Funct::Preload,           "PRELOAD",             Unit::Execute, K::Preload,        0, preload},
+    {Funct::ComputePreloaded,  "COMPUTE_PRELOADED",   Unit::Execute, K::Compute,        0, compute},
+    {Funct::ComputeAccumulate, "COMPUTE_ACCUMULATED", Unit::Execute, K::Compute,        0, compute},
+    {Funct::Config,            "CONFIG",              Unit::Config,  K::Config,         0, {QueueRule::ConfigKind}},
     {Funct::Flush,             "FLUSH",               Unit::Config,  K::Flush,          0},
     {Funct::LoopWs,            "LOOP_WS",             Unit::Config,  K::LoopWs,         0},
     {Funct::LoopWsBounds,      "LOOP_WS_CONFIG",      Unit::Config,  K::LoopWsConfig,   0},

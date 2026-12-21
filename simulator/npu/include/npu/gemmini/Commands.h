@@ -32,6 +32,34 @@ enum class CommandKind : uint8_t
     Unknown,
 };
 
+enum class QueueRule : uint8_t { Load, Execute, Store, ConfigKind };
+enum class OperandReg : uint8_t { Rs1, Rs2 };
+enum class Access : uint8_t { Read, Write };
+enum class Extent : uint8_t
+{
+    None,
+    LoadBlocks,                 /* uses CommandSpec::load_state */
+    StoreBlocksOrSpatial,
+    MeshOutputC,
+    MeshPreloadB,
+    MeshInputA,
+    MeshInputD,
+};
+
+struct OperandSpec
+{
+    OperandReg reg;
+    Access     access;
+    Extent     extent;
+};
+
+struct FootprintSpec
+{
+    QueueRule   queue = QueueRule::Execute;
+    OperandSpec opa{};          /* destination or first source */
+    OperandSpec opb{};          /* second source */
+};
+
 struct CommandSpec
 {
     isa::Funct  funct;
@@ -39,6 +67,7 @@ struct CommandSpec
     Unit        unit;
     CommandKind kind;
     uint8_t     load_state;     /* CONFIG_LD state; Load kind only */
+    FootprintSpec footprint{};
 };
 
 /* The row for @funct; an unlisted funct gets kind Unknown, name "OTHER". */
