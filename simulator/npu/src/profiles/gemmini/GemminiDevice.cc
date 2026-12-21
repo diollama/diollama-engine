@@ -10,10 +10,10 @@
  *   Finish  (at a clock edge)  apply CONFIG/PRELOAD/COMPUTE, retire the
  *                              command, lift a Stall, start the next one
  */
-#include "npu/gemmini/GemminiDevice.h"
+#include "npu/profiles/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/DatapathHelpers.h"
 #include "npu/profiles/gemmini/Emitter.h"
-#include "npu/gemmini/Commands.h"
+#include "npu/profiles/gemmini/Commands.h"
 #include "npu/isa/Decoder.h"
 
 #include <algorithm>

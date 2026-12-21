@@ -1,4 +1,4 @@
-#include "npu/gemmini/Commands.h"
+#include "npu/profiles/gemmini/Commands.h"
 
 #include <array>
 #include <cstddef>

@@ -28,10 +28,10 @@ add_library(diollama_npu STATIC
     src/MemoryPort.cc
     src/StandaloneHost.cc
     src/TogsimTrace.cc
-    src/gemmini/Commands.cc
-    src/gemmini/GemminiDevice.cc
-    src/gemmini/LoopConvEmitter.cc
-    src/gemmini/Validation.cc
+    src/profiles/gemmini/Commands.cc
+    src/profiles/gemmini/GemminiDevice.cc
+    src/profiles/gemmini/LoopConvEmitter.cc
+    src/profiles/gemmini/Validation.cc
     src/profiles/gemmini/Footprint.cc
     src/profiles/gemmini/IssuePolicy.cc
     src/profiles/gemmini/DmaFabric.cc

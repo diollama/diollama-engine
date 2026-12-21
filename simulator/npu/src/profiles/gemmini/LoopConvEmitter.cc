@@ -7,7 +7,7 @@
  * Software supplies CONFIG_EX (A stride = convolution stride, C stride = 1)
  * and CONFIG_ST (output byte stride, activation, scale), as gemmini.h does.
  */
-#include "npu/gemmini/LoopConvEmitter.h"
+#include "npu/profiles/gemmini/LoopConvEmitter.h"
 
 #include <algorithm>
 
