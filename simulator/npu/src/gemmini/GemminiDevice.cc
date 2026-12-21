@@ -58,24 +58,6 @@ void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits)
     std::fesetenv(&env);
 }
 
-/* Chisel log2Up: bits needed to index @n entries (at least 1). */
-uint32_t log2_up(uint64_t n)
-{
-    uint32_t bits = 1;
-    while ((uint64_t{1} << bits) < n)
-        ++bits;
-    return bits;
-}
-
-/* CONFIG_LD block stride and CONFIG_EX A/C strides share this width
- * (GemminiConfigs.scala:166-169). */
-uint16_t narrow_local_stride(uint16_t stride, const LocalMemory &mem)
-{
-    const uint32_t bits = std::min<uint32_t>(
-        16, std::max(log2_up(mem.acc_rows()), log2_up(mem.spad_rows())));
-    return uint16_t(stride & ((1u << bits) - 1));
-}
-
 const char *decode_reason(DecodeStatus status)
 {
     switch (status) {
@@ -363,7 +345,8 @@ bool GemminiDevice::enqueue(const Queued &q)
     if (uint32_t(used) >= capacity(e.queue))
         return false;
 
-    allocate_config(q);
+    if (q.funct == Funct::Config)
+        allocation_.apply_config(q.command, footprint_context());
 
     e.seq = next_seq_++;
     // Controller.scala:131,145,155,162; LoopConv:1212, LoopMatmul:808.
@@ -377,42 +360,6 @@ bool GemminiDevice::enqueue(const Queued &q)
     rs_.push_back(e);
     trace_command(q, Stage::Accepted);
     return true;
-}
-
-void GemminiDevice::allocate_config(const Queued &q)
-{
-    /* Later operand ranges see this CONFIG's strides (RTL: config regs). */
-    if (q.funct == Funct::Config) {
-        switch (isa::decode_config_kind(q.command.rs1)) {
-        case ConfigKind::Execute: {
-            const auto f = isa::decode_config_ex(q.command.rs1, q.command.rs2);
-            alloc_a_stride_ = narrow_local_stride(f.a_stride, mem_);
-            alloc_c_stride_ = narrow_local_stride(f.c_stride, mem_);
-            if (!f.set_only_strides) {
-                alloc_a_transpose_ = f.a_transpose;
-                alloc_b_transpose_ = f.b_transpose;
-                alloc_ws_ = configured_ws(f.weight_stationary);
-            }
-            break;
-        }
-        case ConfigKind::Load: {
-            const auto f = isa::decode_config_ld(q.command.rs1, q.command.rs2);
-            if (f.state_id <= 2) {
-                alloc_block_stride_[f.state_id] = narrow_local_stride(f.block_stride, mem_);
-                alloc_pixel_repeats_[f.state_id] = std::max<uint8_t>(1, f.pixel_repeats);
-            }
-            break;
-        }
-        case ConfigKind::Store: {
-            const auto f = isa::decode_config_st(q.command.rs1, q.command.rs2);
-            alloc_store_rows_ = f.pool_stride || f.pool_size ? f.orows * f.ocols : 0;
-            break;
-        }
-        default:
-            break;
-        }
-    }
-
 }
 
 void GemminiDevice::start_loop()
@@ -505,7 +452,8 @@ void GemminiDevice::run_functional(std::optional<Queued> first)
         active_->q = q;
         active_->q.accepted = now();
         functional_active_ = true;
-        allocate_config(q);
+        if (q.funct == Funct::Config)
+            allocation_.apply_config(q.command, footprint_context());
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
         const Work before = work_now();
@@ -1093,8 +1041,9 @@ uint32_t GemminiDevice::capacity(Queue queue) const
  *
  * A garbage operand has no range and never conflicts.
  */
-GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
+GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q) const
 {
+    const auto ctx = footprint_context();
     Entry e{0, q, Queue::Execute, {}, {}, false, false, false};
     const RawCommand &c = q.command;
     switch (command_spec(q.funct).kind) {
@@ -1105,7 +1054,7 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
 
     auto range = [&](uint64_t reg, uint64_t rows) {
         const auto m = isa::decode_matrix_operand(reg, layout_);
-        Range r;
+        runtime::RowRange r;
         r.valid = !m.address.garbage && rows > 0;
         r.acc   = m.address.is_acc;
         r.start = m.address.row;
@@ -1116,7 +1065,8 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
         }
         return r;
     };
-    auto operand = [&](uint64_t reg) { return mesh_operand(reg); };
+    const auto &state = allocation_;
+    auto operand = [&](uint64_t reg) { return ctx.mesh_operand(reg); };
 
     switch (q.funct) {
     case Funct::Mvin:
@@ -1125,10 +1075,10 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
         const uint32_t id     = command_spec(q.funct).load_state;
         const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
-        e.opa        = range(c.rs2, (blocks ? blocks - 1 : 0) * alloc_block_stride_[id] + m.rows);
+        e.opa        = range(c.rs2, (blocks ? blocks - 1 : 0) * state.alloc_block_stride_[id] + m.rows);
         if (!m.address.is_acc) {
             const uint64_t floor = m.address.row < mem_.spad_rows() / 2 ? 0 : mem_.spad_rows() / 2;
-            e.opa.start -= std::min<uint64_t>(alloc_pixel_repeats_[id] - 1,
+            e.opa.start -= std::min<uint64_t>(state.alloc_pixel_repeats_[id] - 1,
                                              e.opa.start - floor);
         }
         e.opa_is_dst = true;
@@ -1137,30 +1087,31 @@ GemminiDevice::Entry GemminiDevice::make_entry(const Queued &q)
     case Funct::Mvout: {
         const auto     m      = isa::decode_matrix_operand(c.rs2, layout_);
         const uint64_t blocks = blocks_for(m.cols, config_.dim);
-        e.opa   = range(c.rs2, alloc_store_rows_ ? alloc_store_rows_ :
+        e.opa   = range(c.rs2, state.alloc_store_rows_ ? state.alloc_store_rows_ :
                             (blocks ? blocks - 1 : 0) * config_.dim + m.rows);
         break;
     }
     case Funct::Preload:
-        e.opa = range(c.rs2, uint64_t(operand(c.rs2).rows) * std::max<uint16_t>(1, alloc_c_stride_));
-        if (!alloc_ws_ && e.opa.valid) {
+        e.opa = range(c.rs2, uint64_t(operand(c.rs2).rows) * std::max<uint16_t>(1, state.alloc_c_stride_));
+        if (!state.alloc_ws_ && e.opa.valid) {
             /* OS counts backwards: base + DIM-1 - counter*c_stride. */
             const uint64_t capacity = e.opa.acc ? mem_.acc_rows() : mem_.spad_rows();
             const uint64_t end = uint64_t(operand(c.rs2).address.row) + config_.dim;
-            const uint64_t offset = uint64_t(config_.dim - 1) * alloc_c_stride_;
+            const uint64_t offset = uint64_t(config_.dim - 1) * state.alloc_c_stride_;
             const bool wraps = end <= offset || end > capacity;
             e.opa.start = wraps ? 0 : end - 1 - offset;
             e.opa.end = wraps ? capacity : end;
         }
-        e.opb = range(c.rs1, alloc_ws_ && alloc_b_transpose_ ?
+        e.opb = range(c.rs1, state.alloc_ws_ && state.alloc_b_transpose_ ?
                               operand(c.rs1).cols : operand(c.rs1).rows);
         e.opa_is_dst = true;
         break;
     case Funct::ComputePreloaded:
     case Funct::ComputeAccumulate:
-        e.opa = range(c.rs1, uint64_t(alloc_a_transpose_ ? operand(c.rs1).cols :
-                                                        operand(c.rs1).rows) * std::max<uint16_t>(1, alloc_a_stride_));
-        e.opb = range(c.rs2, !alloc_ws_ && alloc_b_transpose_ ?
+        e.opa = range(c.rs1, uint64_t(state.alloc_a_transpose_ ? operand(c.rs1).cols :
+                                                                 operand(c.rs1).rows) *
+                             std::max<uint16_t>(1, state.alloc_a_stride_));
+        e.opb = range(c.rs2, !state.alloc_ws_ && state.alloc_b_transpose_ ?
                              operand(c.rs2).cols : operand(c.rs2).rows);
         break;
     case Funct::Config:
@@ -1384,6 +1335,7 @@ bool GemminiDevice::start_dma(const Queued &q)
 
 void GemminiDevice::start_unit(Unit &unit)
 {
+    const auto ctx = footprint_context();
     /* The mesh may have been reserved after this command was issued (by an
      * older COMPUTE starting at the same tick): start when it is free. */
     const Tick port = port_free_[int(unit.queue)];
@@ -1410,23 +1362,23 @@ void GemminiDevice::start_unit(Unit &unit)
         return;
 
     case Funct::Preload: {
-        auto b = mesh_operand(q.command.rs1);
+        auto b = ctx.mesh_operand(q.command.rs1);
         // A PRELOAD not consumed by the preceding mul_pre needs a mesh
         // pass of its own (ExecuteController.scala:584-596,285-301).
         const bool short_pass = exec_.weight_stationary && b.address.garbage &&
                                 !exec_.a_transpose && !exec_.b_transpose;
         const auto rows = covered_preload_ == unit.seq ? 0 :
                           short_pass ? std::min(timing_.ex_min_rows, config_.dim) : config_.dim;
-        auto a = mesh_operand(UINT32_MAX), bt = a;
+        auto a = ctx.mesh_operand(UINT32_MAX), bt = a;
         const auto m = std::find_if(rs_.begin(), rs_.end(), [&](const Entry &e) {
             return e.queue == Queue::Execute && e.seq > unit.seq;
         });
         if (m != rs_.end() && (m->q.funct == Funct::ComputePreloaded ||
                                m->q.funct == Funct::ComputeAccumulate)) {
             if (exec_.weight_stationary ? exec_.a_transpose : !exec_.a_transpose)
-                a = mesh_operand(m->q.command.rs1);
+                a = ctx.mesh_operand(m->q.command.rs1);
             if (!exec_.weight_stationary && exec_.b_transpose)
-                bt = mesh_operand(m->q.command.rs2);
+                bt = ctx.mesh_operand(m->q.command.rs2);
         }
         if (exec_.a_transpose) std::swap(a.rows, a.cols);
         if (exec_.b_transpose && exec_.weight_stationary) std::swap(b.rows, b.cols);
@@ -1440,7 +1392,7 @@ void GemminiDevice::start_unit(Unit &unit)
     }
     case Funct::ComputePreloaded:
     case Funct::ComputeAccumulate: {
-        auto a = mesh_operand(q.command.rs1), b = mesh_operand(q.command.rs2);
+        auto a = ctx.mesh_operand(q.command.rs1), b = ctx.mesh_operand(q.command.rs2);
         const Entry *next = nullptr;
         // Scan the controller's queue, not intervening LD/ST commands.
         // A command still behind an RS hazard is not visible to EX.
@@ -1461,21 +1413,21 @@ void GemminiDevice::start_unit(Unit &unit)
             }
             break;
         }
-        auto d = mesh_operand(next ? next->q.command.rs1 : UINT32_MAX);
+        auto d = ctx.mesh_operand(next ? next->q.command.rs1 : UINT32_MAX);
         if (next) {
             // EX:220-228: don't fuse through a pending destination alias.
             for (const Entry &e : rs_) {
                 if (e.seq >= unit.seq || e.q.funct != Funct::Preload)
                     continue;
-                auto tag = mesh_operand(e.q.command.rs2).address;
+                auto tag = ctx.mesh_operand(e.q.command.rs2).address;
                 auto aliases = [&](const MatrixOperand &m) {
                     return !tag.garbage && !m.address.garbage && tag.is_acc == m.address.is_acc &&
                            tag.row == m.address.row;
                 };
-                if (aliases(d) || aliases(mesh_operand(following_compute->q.command.rs1)) ||
-                    aliases(mesh_operand(following_compute->q.command.rs2))) {
+                if (aliases(d) || aliases(ctx.mesh_operand(following_compute->q.command.rs1)) ||
+                    aliases(ctx.mesh_operand(following_compute->q.command.rs2))) {
                     next = nullptr;
-                    d = mesh_operand(UINT32_MAX);
+                    d = ctx.mesh_operand(UINT32_MAX);
                     break;
                 }
             }
@@ -1485,9 +1437,9 @@ void GemminiDevice::start_unit(Unit &unit)
         // belongs to the following multiply on mul_pre; on single_mul it
         // is disabled (the current tile is already in the transposer).
         if (exec_.weight_stationary ? exec_.a_transpose : !exec_.a_transpose)
-            a = mesh_operand(next ? following_compute->q.command.rs1 : UINT32_MAX);
+            a = ctx.mesh_operand(next ? following_compute->q.command.rs1 : UINT32_MAX);
         if (!exec_.weight_stationary && exec_.b_transpose)
-            b = mesh_operand(next ? following_compute->q.command.rs2 : UINT32_MAX);
+            b = ctx.mesh_operand(next ? following_compute->q.command.rs2 : UINT32_MAX);
         const uint32_t rows = !exec_.weight_stationary || !d.address.garbage ||
             exec_.a_transpose || exec_.b_transpose ? config_.dim :
             std::max({uint32_t(a.address.garbage ? 1 : a.rows),
@@ -2274,18 +2226,9 @@ void GemminiDevice::start_mvout(const RawCommand &cmd)
 
 /* ---- CONFIG ----------------------------------------------------------------- */
 
-bool GemminiDevice::configured_ws(bool requested) const noexcept
-{
-    switch (config_.dataflow) {
-    case Dataflow::WeightStationary: return true;
-    case Dataflow::OutputStationary: return false;
-    case Dataflow::Both:             break;
-    }
-    return requested;
-}
-
 void GemminiDevice::do_config(const RawCommand &cmd)
 {
+    const auto ctx = footprint_context();
     switch (isa::decode_config_kind(cmd.rs1)) {
     case ConfigKind::Execute: {
         const auto f = isa::decode_config_ex(cmd.rs1, cmd.rs2);
@@ -2299,10 +2242,10 @@ void GemminiDevice::do_config(const RawCommand &cmd)
         preload_.reset();
         os_delayed_.reset();
         fused_preload_ = false;
-        exec_.a_stride = narrow_local_stride(f.a_stride, mem_);
-        exec_.c_stride = narrow_local_stride(f.c_stride, mem_);
+        exec_.a_stride = ctx.narrow_local_stride(f.a_stride);
+        exec_.c_stride = ctx.narrow_local_stride(f.c_stride);
         if (!f.set_only_strides) {
-            exec_.weight_stationary = configured_ws(f.weight_stationary);
+            exec_.weight_stationary = ctx.configured_ws(f.weight_stationary);
             if (exec_.weight_stationary != f.weight_stationary)
                 ++ignored_dataflow_requests_;
             exec_.a_transpose = f.a_transpose;
@@ -2320,7 +2263,7 @@ void GemminiDevice::do_config(const RawCommand &cmd)
         const auto f = isa::decode_config_ld(cmd.rs1, cmd.rs2);
         if (f.state_id > 2)
             return fault("CONFIG_LD state id 3 does not exist");
-        load_[f.state_id] = {true, f.shrink, narrow_local_stride(f.block_stride, mem_),
+        load_[f.state_id] = {true, f.shrink, ctx.narrow_local_stride(f.block_stride),
                              f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats),
                              f.scale_bits};
         return;
@@ -2339,16 +2282,6 @@ void GemminiDevice::do_config(const RawCommand &cmd)
 }
 
 /* ---- PRELOAD / COMPUTE ----------------------------------------------------- */
-
-MatrixOperand GemminiDevice::mesh_operand(uint64_t reg) const
-{
-    auto m = isa::decode_matrix_operand(reg, layout_);
-    /* EX:154-168 slices log2Up(DIM+1) bits, not all 16 bits of each
-     * software field. DIM is a power of two. */
-    m.rows &= 2 * config_.dim - 1;
-    m.cols &= 2 * config_.dim - 1;
-    return m;
-}
 
 /* Command dimensions are logical. EX swaps the physical read dimensions
  * before zero-padding; the OS array consumes A down columns by default. */
@@ -2447,10 +2380,11 @@ void GemminiDevice::write_tile(const MatrixOperand &c, const Tile &tile, uint32_
 
 void GemminiDevice::do_preload(const RawCommand &cmd)
 {
+    const auto ctx = footprint_context();
     if (!exec_.valid)
         return fault("PRELOAD before CONFIG_EX");
-    const auto d = mesh_operand(cmd.rs1);
-    const auto c = mesh_operand(cmd.rs2);
+    const auto d = ctx.mesh_operand(cmd.rs1);
+    const auto c = ctx.mesh_operand(cmd.rs2);
     const bool ws = exec_.weight_stationary;
     if (!c.address.garbage && (c.rows > config_.dim || c.cols > config_.dim))
         return fault("mesh output larger than DIM");
@@ -2549,10 +2483,11 @@ GemminiDevice::Tile GemminiDevice::mesh_product(const Tile &a, const Tile &b, co
 
 void GemminiDevice::do_compute(const RawCommand &cmd, bool flip)
 {
+    const auto ctx = footprint_context();
     if (!exec_.valid)
         return fault("COMPUTE before CONFIG_EX");
-    const auto a = mesh_operand(cmd.rs1);
-    const auto b = mesh_operand(cmd.rs2);
+    const auto a = ctx.mesh_operand(cmd.rs1);
+    const auto b = ctx.mesh_operand(cmd.rs2);
     const bool ws = exec_.weight_stationary;
     const auto tag = preload_;
     preload_.reset();

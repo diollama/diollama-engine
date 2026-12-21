@@ -50,6 +50,8 @@
 #include "npu/LocalMemory.h"
 #include "npu/NpuConfig.h"
 #include "npu/isa/Decoder.h"
+#include "npu/profiles/gemmini/Footprint.h"
+#include "npu/runtime/RowRange.h"
 
 namespace diollama::npu::gemmini
 {
@@ -279,26 +281,13 @@ private:
     /* ---- reservation station -------------------------------------------- */
     enum class Queue : uint8_t { Load, Execute, Store };
 
-    struct Range                           /* local rows [start, end)      */
-    {
-        bool     valid = false;            /* false: garbage or no operand */
-        bool     acc   = false;            /* ACC rows, else SPAD rows     */
-        uint64_t start = 0;
-        uint64_t end   = 0;
-
-        bool overlaps(const Range &o) const noexcept
-        {
-            return valid && o.valid && acc == o.acc && start < o.end && o.start < end;
-        }
-    };
-
     struct Entry
     {
         uint64_t seq;                      /* program order                */
         Queued   q;
         Queue    queue;
-        Range    opa;                      /* dst if opa_is_dst, else src  */
-        Range    opb;                      /* second source                */
+        runtime::RowRange opa;             /* dst if opa_is_dst, else src  */
+        runtime::RowRange opb;             /* second source                */
         bool     opa_is_dst = false;
         bool     issued     = false;
         bool     faulted    = false;
@@ -322,7 +311,6 @@ private:
 
     /* ---- execution ------------------------------------------------------ */
     bool  enqueue(const Queued &q);
-    void  allocate_config(const Queued &q);
     void  feed();
     void  start_loop();
     bool  loop_needs_timing() const;
@@ -335,7 +323,7 @@ private:
     static bool event_active(uint8_t event, bool ld, bool st, bool ex);
     Tick  event_ticks(uint8_t event) const;
     void  track_activity();
-    Entry make_entry(const Queued &q);
+    Entry make_entry(const Queued &q) const;
     bool  conflicts(const Entry &newer, const Entry &older) const;
     void  try_issue();
     void  complete(uint64_t seq);
@@ -383,7 +371,6 @@ private:
     void do_preload(const RawCommand &cmd);
     void do_compute(const RawCommand &cmd, bool flip);
 
-    isa::MatrixOperand mesh_operand(uint64_t reg) const;
     bool read_tile(isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
     Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
     const Entry *overlapping_preload(const isa::MatrixOperand &tag) const;
@@ -493,20 +480,8 @@ private:
     uint64_t ignored_activation_commands_ = 0;
     uint64_t ignored_dataflow_requests_ = 0;
 
-    /* The dataflow a CONFIG_EX selects: its own bit only when the array
-     * supports both (ExecuteController.scala:77,559). */
-    bool configured_ws(bool requested) const noexcept;
-
-    /* CONFIG values as seen at allocation, for operand ranges (the RTL
-     * reads its config registers the same way). */
-    uint16_t alloc_block_stride_[3] = {0, 0, 0};
-    uint8_t  alloc_pixel_repeats_[3] = {1, 1, 1};
-    uint16_t alloc_a_stride_        = 1;
-    uint16_t alloc_c_stride_        = 1;
-    bool     alloc_a_transpose_     = false;
-    bool     alloc_b_transpose_     = false;
-    bool     alloc_ws_              = false;
-    uint32_t alloc_store_rows_      = 0;  /* pooled MVOUT ignores operand.rows */
+    AllocationState allocation_;
+    FootprintContext footprint_context() const { return {config_, mem_, layout_}; }
 
     /* CounterFile: selectors survive reset; snapshots do not; configure and
      * reset zero a counter (CounterFile.scala). External selectors 1/2/3 are
