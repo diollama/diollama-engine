@@ -26,7 +26,7 @@ def main() -> None:
     npu = root / "simulator/npu"
     cmake = section(npu / "CMakeLists.txt", "add_library(diollama_npu STATIC", ")")
     scons = section(npu / "SConscript", "for src in [", "]")
-    engine = section(root / "tools/build-model.sh", "g++ ", " -o ")
+    engine = section(root / "tools/build-model.sh", "fast_sources=(", ")")
 
     # Only standalone builds use StandaloneHost; both simulator builds
     # include the trace writers that the fast-forward library omits.

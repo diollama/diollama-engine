@@ -1,0 +1,15 @@
+"""Keep the fast-forward objects outside the (possibly read-only) source tree."""
+import os
+from pathlib import Path
+
+cache = Path(os.environ["FFG_CACHE"])
+SConsignFile(str(cache / "signatures"))
+env = Environment(CCFLAGS=["-O3", "-fPIC"], CXXFLAGS=["-std=c++20"],
+                  CPPPATH=["simulator/npu/include", "gem5/ext/softfloat"],
+                  CPPDEFINES=["SOFTFLOAT_FAST_INT64"])
+Decider("MD5")
+objects = [
+    env.SharedObject(str(cache / f"{index}-{Path(src).stem}"), src)
+    for index, src in enumerate(os.environ["FFG_SOURCES"].split())
+]
+Default(env.SharedLibrary(str(cache / "ffgemmini"), objects))

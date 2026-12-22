@@ -1,8 +1,14 @@
+import os
+
 Import('*')
 
 SimObject('NpuBridge.py', sim_objects=['NpuBridge'])
 Source('npu_bridge.cc')
 Source('address_space.cc')
+
+# The model builder keeps its generated source outside the read-only engine mount.
+if 'DIOLLAMA_PROFILE_CC' in os.environ:
+    Source(os.environ['DIOLLAMA_PROFILE_CC'])
 
 if env['CONF']['USE_RISCV_ISA']:
     SimObject('DioEventRecorder.py', sim_objects=['DioEventRecorder'],
