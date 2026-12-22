@@ -1,9 +1,30 @@
 #pragma once
 
+#include <optional>
+
+#include "npu/profiles/gemmini/Isa.h"
 #include "npu/runtime/DeviceFactory.h"
 
 namespace diollama::npu::gemmini
 {
+
+/* Non-stallable mesh output. Active lanes are the prefix [0, lanes).
+ * The payload is borrowed only for the duration of the stage call. */
+struct MeshRow
+{
+    int64_t *payload;
+    uint32_t lanes;
+    isa::LocalAddress destination;
+    uint64_t sequence, parent;
+    bool last;
+    std::optional<uint64_t> completion;
+};
+
+struct MeshStage
+{
+    uint32_t latency = 0;
+    void (*apply)(const MeshRow &) = nullptr;
+};
 
 inline std::set<ProfileEdge> insertion_edges()
 {
@@ -23,6 +44,7 @@ struct GeneratedProfile
     std::map<uint8_t, Descriptor> descriptors; // RoCC funct7
     std::set<std::string> units;
     std::map<ProfileEdge, std::string> edges;  // insertion edge -> unit
+    std::optional<MeshStage> mesh_to_acc;
 };
 
 void register_generated(DeviceFactory &factory, const std::string &digest,

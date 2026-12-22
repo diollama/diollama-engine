@@ -61,7 +61,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       mem_(config, AccumulatePolicy::Wrap),
       store_(timing.clock, timing.sp_read_delay, timing.acc_scale_latency),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store}),
-      execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial),
+      execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial,
+               additions_ && additions_->mesh_to_acc ? &*additions_->mesh_to_acc : nullptr),
       issue_(timing.serial, timing.ex_in_flight),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
       local_ports_(timing.clock, config_)
@@ -92,6 +93,11 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
             u.queue = queue;
             units_.push_back(u);
         }
+    if (additions_ && additions_->mesh_to_acc) {
+        if (!additions_->mesh_to_acc->apply)
+            throw std::invalid_argument("mesh output stage requires a row operation");
+        writebacks_.resize(units_.size());
+    }
 }
 
 /* ---- Device hooks -------------------------------------------------------- */
@@ -932,7 +938,7 @@ void GemminiDevice::trace_loop(const RunningLoop &loop, bool faulted) const
  * the RS until the COMPUTE that consumes it finishes (outside serial
  * mode), because a MVOUT of C depends on the PRELOAD entry.
  */
-void GemminiDevice::apply_command(Slot &unit)
+void GemminiDevice::apply_command(Slot &unit, ExecuteController::Writeback *out)
 {
     const auto &q = unit.q;
     if (unit.cur.faulted)
@@ -942,9 +948,9 @@ void GemminiDevice::apply_command(Slot &unit)
     switch (spec.kind) {
     case CommandKind::Load:    load_.apply_mvin(unit, config_, mem_); break;
     case CommandKind::Config:  do_config(unit); break;
-    case CommandKind::Preload: execute_.do_preload(unit, report); break;
+    case CommandKind::Preload: execute_.do_preload(unit, report, out); break;
     case CommandKind::Compute:
-        execute_.do_compute(unit, spec.flip, report);
+        execute_.do_compute(unit, spec.flip, report, out);
         /* The dataflow in effect at execution, not at allocation. */
         if (q.parent)
             loops_.at(q.parent).dataflows |= execute_.weight_stationary() ? 1 : 2;
@@ -954,12 +960,39 @@ void GemminiDevice::apply_command(Slot &unit)
     }
 }
 
+bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out, const Work &before)
+{
+    if (!out.pending) {
+        out.completion.reset();
+        apply_command(unit, &out);
+        // Capture pass state before another in-flight pass changes the PE banks.
+        out.os_delayed = execute_.os_delayed();
+        if (out.results.empty())
+            out.completion = unit.seq;
+        else
+            last_commit_ = edge_after_cycles(additions_->mesh_to_acc->latency);
+        // An output-free pass must not overtake an older PRELOAD tag.
+        if (last_commit_ > now()) {
+            credit(unit.q, &*rs_.find(unit.seq), work_now() - before);
+            out.pending = true;
+            unit.event = last_commit_;
+            return false;
+        }
+    }
+    execute_.commit(out, [&](const char *reason) { fault(unit, reason); });
+    return true;
+}
+
 void GemminiDevice::finish_unit(Slot &unit)
 {
     const Queued   q   = unit.q;
     const uint64_t seq = unit.seq;
     const Work before = work_now();
-    apply_command(unit);
+    auto *out = unit.queue == Queue::Execute && !writebacks_.empty() ? &writebacks_[selected_unit_] : nullptr;
+    if (!out)
+        apply_command(unit);
+    else if (!finish_staged(unit, *out, before))
+        return;
     const bool faulted = unit.cur.faulted;
     const auto entry = rs_.find(seq);
     entry->faulted = faulted;
@@ -972,9 +1005,13 @@ void GemminiDevice::finish_unit(Slot &unit)
     if (queue == Queue::Load && command_spec(q.funct).kind != CommandKind::Config)
         unit.event = edge_after_cycles(1);
 
-    if (queue == Queue::Execute)
-        execute_.finish(command_spec(q.funct).kind, seq, faulted, [this](uint64_t id) { complete(id); });
-    else
+    if (queue == Queue::Execute) {
+        const auto tag = out ? out->completion : std::optional{seq};
+        if (tag)
+            execute_.finish(command_spec(q.funct).kind, *tag, faulted,
+                            out ? out->os_delayed : execute_.os_delayed(),
+                            [this](uint64_t id) { complete(id); });
+    } else
         complete(seq);
     // A later MVIN may have all its payloads before an overlapping older
     // MVIN. Publish staged rows in command order, without holding up Gets.

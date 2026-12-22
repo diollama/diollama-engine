@@ -86,6 +86,7 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endforeach()
     add_test(NAME npu_ws_partial_rows COMMAND npu_gemmini_smoke --partial-rows)
+    add_test(NAME npu_mesh_writeback COMMAND npu_gemmini_smoke --mesh-writeback)
 
     add_executable(npu_device_profile tests/npu_device_profile.cc tests/test_profile.cc)
     target_link_libraries(npu_device_profile PRIVATE diollama_npu)

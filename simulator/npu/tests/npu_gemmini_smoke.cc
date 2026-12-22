@@ -107,8 +107,8 @@ struct Rig
     {}
 
     Rig(const NpuConfig &config, const GemminiTiming &t, std::size_t memory_bytes,
-        Tick memory_latency)
-        : host(memory_bytes, memory_latency), device(host, config, t)
+        Tick memory_latency, std::shared_ptr<const GeneratedProfile> profile = {})
+        : host(memory_bytes, memory_latency), device(host, config, t, profile)
     {
         host.attach(device);
     }
@@ -2968,6 +2968,85 @@ static void mesh_compute_retirement()
     }
 }
 
+static void mesh_writeback()
+{
+    enum class Path { Compute, ConsecutivePreload, DelayedOS };
+    for (auto path : {Path::Compute, Path::ConsecutivePreload, Path::DelayedOS}) {
+        const bool consecutive = path == Path::ConsecutivePreload;
+        const bool os = path == Path::DelayedOS;
+        Tick baseline = 0;
+        std::vector<Tick> original;
+        for (int latency : {-1, 0, 1}) {
+            auto profile = std::make_shared<GeneratedProfile>();
+            if (latency >= 0)
+                profile->mesh_to_acc = MeshStage{uint32_t(latency), [](const MeshRow &) {}};
+            const auto t = timing(16);
+            Rig r(gemmini_d16(), t, 1 << 16, 100, latency < 0 ? nullptr : profile);
+            Recorder rec;
+            r.device.set_trace(&rec);
+            store(r.host, 0x1000, 16, {{3}}, 1);
+            r.config_ld(0, 16);
+            r.mvin(0x1000, spad(0), 1, 1);
+            r.config_st(4);
+            if (os)
+                r.cmd(0, FP32_ONE << 32 | 1u << 16, 1ull << 48);
+            else
+                r.config_ex(1, 1, consecutive);
+            if (consecutive) {
+                // Load the held weights without writing an earlier result.
+                r.preload(spad(0), 1, 1, GARBAGE, 0, 0);
+                r.compute(true, spad(0), 1, 1);
+            }
+            const auto pre = r.next_id;
+            r.preload(consecutive ? GARBAGE : spad(0), 1, 1, acc(0), 1, 1);
+            if (consecutive)
+                r.preload(spad(0), 1, 1, GARBAGE, 0, 0);
+            if (os) {
+                r.compute(true, spad(0), 1, 1, spad(0), 1, 1);
+                r.preload(GARBAGE, 0, 0, acc(16), 1, 1);
+            }
+            const auto compute = r.next_id;
+            r.compute(true, spad(0), 1, 1, os ? spad(0) : GARBAGE, 1, 1);
+            const auto mvout = r.next_id;
+            r.mvout(0x2000, acc(0, false, true), 1, 1);
+
+            const auto &mem = r.device.local_memory();
+            if (latency >= 0) {
+                const Tick commit = baseline + latency * t.clock.period;
+                r.host.run(commit - 1);
+                CHECK(mem.accesses().acc_writes == 0);
+                r.host.run(commit);
+                CHECK(mem.accesses().acc_writes == (os ? 2u : 1u));
+            }
+            r.run_clean();
+            const Tick tick = event_tick(rec, pre, Stage::Retired);
+            if (latency < 0)
+                baseline = tick;
+            else
+                CHECK(tick == baseline + latency * t.clock.period);
+            CHECK(event_tick(rec, mvout, Stage::Issued) >= tick);
+            if (!consecutive)
+                CHECK(event_tick(rec, compute, Stage::Retired) == tick);
+            if (os) {
+                CHECK(event_tick(rec, pre + 1, Stage::Retired) < tick);
+                CHECK(event_tick(rec, pre + 2, Stage::Retired) == tick);
+                int64_t row[16];
+                mem.read_acc(16, row, false);
+                CHECK(row[0] == 9);
+            }
+            CHECK(load(r.host, 0x2000, 4, 1, 1, 4) == Matrix{{os ? 12 : 9}});
+            check_conserved(rec, r.device);
+            std::vector<Tick> ticks;
+            for (const auto &e : rec.commands)
+                ticks.push_back(e.tick);
+            if (latency < 0)
+                original = ticks;
+            if (latency == 0)
+                CHECK(ticks == original);
+        }
+    }
+}
+
 static void functional_fp32_loop_ws_output_backing()
 {
     // First FP32 LOOP_WS tile: 4 rows, 128 columns, K=896, full C,
@@ -3180,6 +3259,10 @@ static void run_case(const char *name, void (*body)())
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "--mesh-writeback") {
+        run_case("mesh_writeback", mesh_writeback);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--partial-rows") {
         run_case("ws_partial_rows_match_full_product", ws_partial_rows_match_full_product);
         return 0;

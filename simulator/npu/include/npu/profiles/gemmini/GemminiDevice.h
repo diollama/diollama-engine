@@ -208,9 +208,10 @@ private:
 
     void start_unit(Slot &unit);
     bool start_dma(Slot &unit);
-    void apply_command(Slot &unit);
+    void apply_command(Slot &unit, ExecuteController::Writeback *out = nullptr);
     void advance_mesh(Slot &unit);
     void finish_unit(Slot &unit);
+    bool finish_staged(Slot &unit, ExecuteController::Writeback &out, const Work &before);
     void trace_command(const Queued &q, Stage stage, bool faulted = false,
                        const Work &work = {}) const;
     void trace_loop(const RunningLoop &loop, bool faulted = false) const;
@@ -250,6 +251,8 @@ private:
     IssuePolicy             issue_;
     /* Fixed after construction: Stream::owner and DReturn::unit point into this vector. */
     std::vector<Slot>       units_;
+    std::vector<ExecuteController::Writeback> writebacks_;  /* staged profiles only, by slot */
+    Tick                    last_commit_ = 0;
     enum class Priority { Feed, DReturn, Store, Unit };
     mutable Priority        selected_ = Priority::Feed;
     mutable size_t          selected_unit_ = 0;

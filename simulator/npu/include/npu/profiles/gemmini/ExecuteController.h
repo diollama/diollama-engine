@@ -4,16 +4,34 @@
 
 #include "npu/profiles/gemmini/IssuePolicy.h"
 #include "npu/profiles/gemmini/LocalPorts.h"
+#include "npu/profiles/gemmini/GeneratedProfile.h"
 
 namespace diollama::npu::gemmini
 {
 
 class ExecuteController
 {
+    using Tile = std::vector<int64_t>;     /* row-major, zero-padded to DIM */
+
 public:
+    /* A single OS pass can drain both the delayed and the current tag. */
+    struct Writeback
+    {
+        struct Result {
+            isa::MatrixOperand destination;
+            Tile tile;
+            uint32_t rows, shift;
+        };
+        std::vector<Result> results;
+        std::optional<uint64_t> completion;
+        bool os_delayed = false;
+        bool pending = false;
+    };
+
     ExecuteController(const NpuConfig &config, LocalMemory &mem, const isa::LocalAddressLayout &layout,
-                      const Station &rs, uint32_t min_rows, bool serial)
-        : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial) {}
+                      const Station &rs, uint32_t min_rows, bool serial, const MeshStage *stage = nullptr)
+        : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial),
+          stage_(stage) {}
 
     bool weight_stationary() const noexcept { return exec_.weight_stationary; }
     uint64_t macs_total() const noexcept { return macs_; }
@@ -31,16 +49,17 @@ public:
     /* Report each fault synchronously, including a drain that continues to update state. */
     using Fault = std::function<void(const char *)>;
     void configure(const RawCommand &cmd, const Fault &fault);
-    void do_preload(const Slot &unit, const Fault &fault);
-    void do_compute(const Slot &unit, bool flip, const Fault &fault);
+    void do_preload(const Slot &unit, const Fault &fault, Writeback *out);
+    void do_compute(const Slot &unit, bool flip, const Fault &fault, Writeback *out);
+    void commit(Writeback &out, const Fault &fault);
+    bool os_delayed() const { return os_delayed_.has_value(); }
 
     /* A PRELOAD can outlive its slot. Retire each tag through the device
      * at the point its dependency clears, before processing the next tag. */
     template<class Complete>
-    void finish(CommandKind kind, uint64_t seq, bool faulted, Complete complete)
+    void finish(CommandKind kind, uint64_t seq, bool faulted, bool os_delayed, Complete complete)
     {
         const bool compute = kind == CommandKind::Compute;
-        const bool os_delayed = os_delayed_.has_value();
         if (kind == CommandKind::Config) {
             for (auto *id : {&pending_preload_, &delayed_preload_}) {
                 if (*id)
@@ -92,11 +111,11 @@ private:
         uint16_t c_stride          = 0;
     };
 
-    using Tile = std::vector<int64_t>;     /* row-major, zero-padded to DIM */
-
     bool read_tile(const Fault &fault, isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
     Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
     const Entry *overlapping_preload(const Slot &unit, const isa::MatrixOperand &tag) const;
+    void produce(const Slot &unit, const Fault &fault, Writeback *out, const isa::MatrixOperand &c,
+                 Tile &&tile, uint32_t rows, uint32_t shift);
     void write_tile(const Fault &fault, const isa::MatrixOperand &c, const Tile &tile,
                     uint32_t rows, uint32_t shift);
 
@@ -106,6 +125,7 @@ private:
     const Station                 &rs_;
     uint32_t min_rows_;
     bool serial_;
+    const MeshStage *stage_;
 
     ExecState                exec_;
     std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */

@@ -204,8 +204,14 @@ static int64_t rounded_shift(int64_t v, uint32_t shift)
     return v < 0 ? -result : result;
 }
 
-void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, const Tile &tile, uint32_t rows,
-                               uint32_t shift)
+static uint64_t output_row(const MatrixOperand &c, bool ws, uint32_t rows, uint32_t counter, uint16_t stride)
+{
+    const uint64_t offset = uint64_t(counter) * stride;
+    return c.address.row + (ws ? offset : rows - 1 - offset);
+}
+
+void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, const Tile &tile,
+                                   uint32_t rows, uint32_t shift)
 {
     if (c.address.garbage || !c.cols || !c.rows)
         return;
@@ -219,8 +225,7 @@ void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, c
         const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
         if (i >= c.rows)
             continue;
-        const uint64_t offset = uint64_t(counter) * exec_.c_stride;
-        const uint64_t addr = c.address.row + (exec_.weight_stationary ? offset : rows - 1 - offset);
+        const uint64_t addr = output_row(c, exec_.weight_stationary, rows, counter, exec_.c_stride);
         for (uint32_t j = 0; j < c.cols; ++j) {
             if (config_.is_float()) {
                 const auto fmt = config_.precision;
@@ -247,7 +252,40 @@ void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, c
     }
 }
 
-void ExecuteController::do_preload(const Slot &unit, const Fault &fault)
+void ExecuteController::produce(const Slot &unit, const Fault &fault, Writeback *out,
+                                const MatrixOperand &c, Tile &&tile, uint32_t rows, uint32_t shift)
+{
+    if (!stage_ || !c.address.is_acc || c.address.garbage || !c.rows || !c.cols || tile.empty())
+        return write_tile(fault, c, tile, rows, shift);
+
+    for (uint32_t counter = 0; counter < rows; ++counter) {
+        const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
+        const uint32_t lanes = i < c.rows ? c.cols : 0;
+        const bool last = counter + 1 == rows;
+        auto dst = c.address;
+        dst.row = output_row(c, exec_.weight_stationary, rows, counter, exec_.c_stride) % mem_.acc_rows();
+        // A short WS tile has no backing storage for its masked tail.
+        MeshRow row{lanes ? tile.data() + i * config_.dim : nullptr, lanes, dst,
+                    unit.seq, unit.q.parent, last, last ? std::optional{unit.seq} : std::nullopt};
+        stage_->apply(row);
+        if (out && last)
+            out->completion = row.completion;
+    }
+    if (out)
+        out->results.push_back({c, std::move(tile), rows, shift});
+    else // Functional execution has no timing queue.
+        write_tile(fault, c, tile, rows, shift);
+}
+
+void ExecuteController::commit(Writeback &out, const Fault &fault)
+{
+    for (const auto &r : out.results)
+        write_tile(fault, r.destination, r.tile, r.rows, r.shift);
+    out.results.clear();
+    out.pending = false;
+}
+
+void ExecuteController::do_preload(const Slot &unit, const Fault &fault, Writeback *out)
 {
     const auto &cmd = unit.q.command;
     const FootprintContext ctx{config_, mem_, layout_};
@@ -275,10 +313,10 @@ void ExecuteController::do_preload(const Slot &unit, const Fault &fault)
             if (!d.address.garbage && !held_.empty())
                 macs_ += uint64_t(d.rows) * d.cols * held_cols_;
             if (preload_->cols && preload_->rows)
-                write_tile(fault, *preload_, mesh_product(a, held_, Tile(next.size(), 0), preload_->rows),
-                           config_.dim, 0);
+                produce(unit, fault, out, *preload_,
+                        mesh_product(a, held_, Tile(next.size(), 0), preload_->rows), config_.dim, 0);
         } else {
-            write_tile(fault, *preload_, Tile(next.size(), 0), config_.dim, 0);
+            produce(unit, fault, out, *preload_, Tile(next.size(), 0), config_.dim, 0);
         }
     }
     if (!ws) {
@@ -288,7 +326,8 @@ void ExecuteController::do_preload(const Slot &unit, const Fault &fault)
                 std::swap(held_cols_, incoming_cols_);
             }
             if (os_delayed_)
-                write_tile(fault, *os_delayed_, incoming_, config_.dim, flush_flip_ ? exec_.shift : 0);
+                produce(unit, fault, out, *os_delayed_, std::move(incoming_), config_.dim,
+                        flush_flip_ ? exec_.shift : 0);
             os_delayed_ = preload_;
         }
         fused_preload_ = false;
@@ -353,7 +392,7 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
     return result;
 }
 
-void ExecuteController::do_compute(const Slot &unit, bool flip, const Fault &fault)
+void ExecuteController::do_compute(const Slot &unit, bool flip, const Fault &fault, Writeback *out)
 {
     const auto &cmd = unit.q.command;
     const FootprintContext ctx{config_, mem_, layout_};
@@ -395,7 +434,7 @@ void ExecuteController::do_compute(const Slot &unit, bool flip, const Fault &fau
             macs_ += uint64_t(a.rows) * a.cols * held_cols_;
     }
     if (os_delayed_) {
-        write_tile(fault, *os_delayed_, incoming_, config_.dim, flip ? exec_.shift : 0);
+        produce(unit, fault, out, *os_delayed_, std::move(incoming_), config_.dim, flip ? exec_.shift : 0);
         os_delayed_.reset();
     }
     /* No D read in a standalone multiply. A following preload replaces
@@ -417,7 +456,8 @@ void ExecuteController::do_compute(const Slot &unit, bool flip, const Fault &fau
         // WS drains only this prefix; padded A rows can still contribute D.
         // Keep the pass length for write_tile, and all PE rows for OS reuse.
         if (tag && !tag->address.garbage && tag->cols && tag->rows)
-            write_tile(fault, *tag, mesh_product(av, held_, bv, std::min<uint32_t>(rows, tag->rows)), rows, 0);
+            produce(unit, fault, out, *tag,
+                    mesh_product(av, held_, bv, std::min<uint32_t>(rows, tag->rows)), rows, 0);
     } else {
         held_ = mesh_product(av, bv, held_, dim);
         held_cols_ = 0;                    /* an OS sum, not a weight tile */
@@ -429,7 +469,7 @@ void ExecuteController::do_compute(const Slot &unit, bool flip, const Fault &fau
         } else if (tag && !tag->address.garbage) {
             held_.swap(incoming_);
             held_cols_ = 0;
-            write_tile(fault, *tag, incoming_, dim, exec_.shift);
+            produce(unit, fault, out, *tag, std::move(incoming_), dim, exec_.shift);
             incoming_.clear();
         }
     }
