@@ -63,8 +63,7 @@ void register_profile(DeviceFactory &factory)
 {
     ProfileCapabilities caps{
         HostInterface::RoCC,
-        {{"mesh.resp", "acc.write"}, {"spad.read", "mesh.a"},
-         {"spad.read", "mesh.b"}, {"spad.read", "mesh.d"}},
+        insertion_edges(),
         {Precision::Int8, Precision::Fp32, Precision::Fp16, Precision::Bf16},
         true};
     factory.add("gemmini", {caps, configure, construct});

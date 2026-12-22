@@ -66,6 +66,16 @@ option(DIOLLAMA_NPU_BUILD_TESTS "Build NPU smoke tests" ON)
 if(DIOLLAMA_NPU_BUILD_TESTS)
     enable_testing()
 
+    # Independent of the emitters: stale field names must produce a diff
+    # even when the emitter's compile-time coverage check would also fail.
+    add_executable(gemmini_catalog tools/gemmini_catalog.cc src/profiles/gemmini/Commands.cc)
+    target_include_directories(gemmini_catalog PRIVATE include)
+    target_compile_features(gemmini_catalog PRIVATE cxx_std_17)
+    add_test(NAME gemmini_catalog_consistency
+             COMMAND bash -o pipefail -c "\"$1\" | diff -u \"$2\" -" catalog
+                     "$<TARGET_FILE:gemmini_catalog>"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/profiles/gemmini/catalog.json")
+
     # Self-contained tests: one executable per file, run by ctest.
     foreach(test_name memory_port_smoke npu_config_smoke npu_decoder_smoke
                      npu_time_smoke npu_local_memory_smoke npu_float_smoke

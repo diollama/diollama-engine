@@ -1,10 +1,11 @@
 /*
  * Decoder.cc - bit layouts of the Gemmini/PoTAL base ISA.
  *
- * All bit positions live in the tables below, one line per field, in the
+ * Bit positions live here and in BitFields.h, one line per field, in the
  * same order as isa-contract.md. To check this file against the RTL,
  * compare the tables with that document; the functions only copy fields.
  */
+#include "npu/profiles/gemmini/BitFields.h"
 #include "npu/profiles/gemmini/Isa.h"
 #include "npu/profiles/potal/Isa.h"
 
@@ -22,12 +23,6 @@ namespace
  *
  * Example: {16, 16} is bits [31:16].
  */
-struct BitField
-{
-    unsigned low;
-    unsigned width;
-};
-
 /* Return the bits of @value described by @f, converted to T. */
 template <class T>
 T get(uint64_t value, BitField f) noexcept
@@ -46,14 +41,6 @@ constexpr BitField LA_ACCUMULATE = {30,  1};
 constexpr BitField LA_READ_FULL  = {29,  1};
 constexpr BitField LA_NORM_CMD   = {26,  3};
 
-/* ---- T(address, cols, rows) operand ------------------------------------- */
-constexpr BitField MAT_ADDRESS   = { 0, 32};
-constexpr BitField MAT_COLS      = {32, 16};
-constexpr BitField MAT_ROWS      = {48, 16};
-
-/* ---- CONFIG (funct 0): rs1[1:0] selects the sub-mode -------------------- */
-constexpr BitField CFG_KIND      = { 0,  2};
-
 /* CONFIG_EX                                   rs1 */
 constexpr BitField EX_DATAFLOW   = { 2,  1};
 constexpr BitField EX_ACTIVATION = { 3,  2};
@@ -66,28 +53,6 @@ constexpr BitField EX_ACC_SCALE  = {32, 32};
 constexpr BitField EX_IN_SHIFT   = { 0, 32};
 constexpr BitField EX_RELU6_SHFT = {32, 16};
 constexpr BitField EX_C_STRIDE   = {48, 16};
-
-/* CONFIG_LD                                   rs1 (rs2 = 64-bit DRAM stride) */
-constexpr BitField LD_SHRINK     = { 2,  1};
-constexpr BitField LD_STATE_ID   = { 3,  2};
-constexpr BitField LD_PIXEL_REP  = { 8,  8};
-constexpr BitField LD_BLK_STRIDE = {16, 16};
-constexpr BitField LD_SCALE      = {32, 32};
-
-/* CONFIG_ST                                   rs1 */
-constexpr BitField ST_ACTIVATION = { 2,  2};
-constexpr BitField ST_POOL_STRD  = { 4,  2};
-constexpr BitField ST_POOL_SIZE  = { 6,  2};
-constexpr BitField ST_UPAD       = { 8,  2};
-constexpr BitField ST_LPAD       = {10,  2};
-constexpr BitField ST_POOL_OUT   = {24,  8};
-constexpr BitField ST_POROWS     = {32,  8};
-constexpr BitField ST_POCOLS     = {40,  8};
-constexpr BitField ST_OROWS      = {48,  8};
-constexpr BitField ST_OCOLS      = {56,  8};
-/*                                             rs2 */
-constexpr BitField ST_DRAM_STRD  = { 0, 32};
-constexpr BitField ST_ACC_SCALE  = {32, 32};
 
 /* CONFIG_NORM                                 rs1 */
 constexpr BitField NM_STATS_ID   = { 8,  8};

@@ -29,6 +29,10 @@ namespace diollama::npu
     // support belong to the Device and experiment records.
     struct NpuConfig
     {
+        static constexpr uint32_t min_banks = 2;
+        // 32-bit local address: 6 metadata bits + 1 garbage bit.
+        static constexpr uint64_t max_local_rows = 1ULL << 25;
+
         IsaRevision isa_revision = IsaRevision::Unspecified;
         uint32_t input_bits = 0, array_output_bits = 0, accumulator_bits = 0;
         uint32_t dim = 0;
@@ -139,7 +143,7 @@ namespace diollama::npu
                     "Packed SPAD row must be whole bytes");
             }
 
-            if (spad_banks < 2 ||
+            if (spad_banks < min_banks ||
                 !is_power_of_two(spad_banks) ||
                 !is_power_of_two(spad_bank_rows))
             {
@@ -147,7 +151,7 @@ namespace diollama::npu
                     "Invalid scratchpad geometry");
             }
 
-            if (acc_banks < 2 ||
+            if (acc_banks < min_banks ||
                 !is_power_of_two(acc_banks) ||
                 !is_power_of_two(acc_rows) ||
                 acc_rows % acc_banks != 0 ||
@@ -163,11 +167,6 @@ namespace diollama::npu
                 throw std::invalid_argument(
                     "Bank cannot hold a full tile");
             }
-
-            // 32-bit local address:
-            // 6 metadata bits + 1 garbage bit.
-            constexpr uint64_t max_local_rows =
-                1ULL << 25;
 
             if (spad_rows() > max_local_rows ||
                 acc_rows > max_local_rows)

@@ -5,6 +5,12 @@
 namespace diollama::npu::gemmini
 {
 
+inline std::set<ProfileEdge> insertion_edges()
+{
+    return {{"mesh.resp", "acc.write"}, {"spad.read", "mesh.a"},
+            {"spad.read", "mesh.b"}, {"spad.read", "mesh.d"}};
+}
+
 /* Additions only. The base command table and built-in units remain shared. */
 struct GeneratedProfile
 {
