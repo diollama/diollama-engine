@@ -14,7 +14,6 @@ struct MeshReadSet {
 struct StoreRead {
     int acc_bank, sp_bank; // both -1 for a padding tap
     uint32_t row;
-    uint64_t acc_bank_rows;
 };
 
 struct StoreOccupancy {

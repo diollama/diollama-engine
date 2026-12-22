@@ -3,6 +3,7 @@
 #include "npu/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/Emitter.h"
 #include "npu/runtime/EventSelect.h"
+#include "npu/runtime/Reservations.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -287,6 +288,27 @@ void ex_lookups()
     }
 }
 
+void independent_ports()
+{
+    using namespace diollama::npu::runtime;
+    using diollama::npu::runtime::Access;
+    Reservations ports;
+    const Resource split{2, 0, PortClass::Split};
+    const Reservation read{7, split, Access::Read, 5};
+    ports.reserve({9, split, Access::ReadModifyWrite, 6});
+    expect("probe before future write", ports.probe(read), true);
+    expect("probe did not claim read", ports.grant(read), true);
+    expect("second read on same bank", ports.grant({7, split, Access::Read, 6}), false);
+    expect("RMW needs read port", ports.grant({7, split, Access::ReadModifyWrite, 6}), false);
+    expect("failed RMW leaves write free", ports.grant({7, split, Access::Write, 6}), true);
+    expect("independent memory", ports.grant({7, {3, 0, PortClass::Split}, Access::Read, 5}), true);
+    expect("independent bank", ports.grant({7, {2, 1, PortClass::Split}, Access::Read, 5}), true);
+    expect("independent class", ports.grant({7, {2, 0, PortClass::Shared}, Access::Write, 5}), true);
+    ports.expire(8);
+    expect("expired read", ports.probe(read), true);
+    expect("future RMW owns write", ports.probe({9, split, Access::Write, 5}), false);
+}
+
 void acc_store_read()
 {
     // ZeroWriter starts at 7 and reserves row 5 at 9. At 9 use another
@@ -341,5 +363,6 @@ int main()
     ex_lookups();
     acc_store_read();
     spad_write_priority();
+    independent_ports();
     std::cout << "PASS conv capacity, same-tick order, EX lookups, ACC store reads, SPAD write priority\n";
 }

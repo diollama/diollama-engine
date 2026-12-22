@@ -64,7 +64,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial),
       issue_(timing.serial, timing.ex_in_flight),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
-      local_ports_(timing.clock, mem_.spad_rows(), config_.spad_bank_rows)
+      local_ports_(timing.clock, config_)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
         timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
@@ -1092,7 +1092,7 @@ void GemminiDevice::dma_edge(Slot &unit)
         const auto bank_rows = mem_.acc_rows() / config_.acc_banks;
         const int acc_bank = local_read && x.from_acc ? int(source_row / bank_rows) : -1;
         const int sp_bank = local_read && !x.from_acc ? int(source_row / config_.spad_bank_rows) : -1;
-        const StoreRead request{acc_bank, sp_bank, source_row, bank_rows};
+        const StoreRead request{acc_bank, sp_bank, source_row};
         const bool store_ready = !read &&
             !local_ports_.store_read_blocked(now(), request, store_.occupancy(request));
         const bool sending = x.row_state == RowState::Sending;
