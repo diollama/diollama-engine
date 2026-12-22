@@ -15,6 +15,7 @@
 #include "npu/profiles/gemmini/Emitter.h"
 #include "npu/profiles/gemmini/Commands.h"
 #include "npu/profiles/gemmini/Isa.h"
+#include "npu/runtime/EventSelect.h"
 
 #include <algorithm>
 #include <iterator>
@@ -558,51 +559,43 @@ void GemminiDevice::feed()
     try_issue();
 }
 
-/* Earliest event of any slot: Start, Finish, or a DMA request held by the beat pace. */
+/* Device::advance sets now() and dispatches only this pick before rescanning. */
 std::optional<Tick> GemminiDevice::next_event() const
 {
     if (functional_active_)
         return std::nullopt;
-    std::optional<Tick> next;
+    EventSelect<Priority> next;
+    if (feed_event_)
+        next.consider({*feed_event_, Priority::Feed, 0, 0});
+    if (const auto d = dma_.next_return())
+        next.consider({*d, Priority::DReturn, 0, 0});
     if (store_.pending())
-        next = store_.next_edge();
-    if (const auto d = dma_.next_return(); d && (!next || *d < *next))
-        next = d;
-    if (feed_event_ && (!next || *feed_event_ < *next))
-        next = feed_event_;
-    earliest_unit_ = earliest_unit();
-    if (earliest_unit_ != NO_UNIT && (!next || units_[earliest_unit_].event < *next))
-        next = units_[earliest_unit_].event;
-    return next;
-}
+        next.consider({store_.next_edge(), Priority::Store, 0, 0});
 
-/* The unit with the earliest event, equal ticks in program order (RS seq). */
-size_t GemminiDevice::earliest_unit() const
-{
-    size_t next = NO_UNIT;
+    /* Equal-tick EX results retire in program order (RS seq). */
     for (size_t i = 0; i < units_.size(); ++i) {
         const Slot &u = units_[i];
         const bool has_event = u.phase == Phase::Start || u.phase == Phase::Finish || u.phase == Phase::Mesh ||
                                (u.phase == Phase::Memory && u.pace_wait);
-        if (has_event && (next == NO_UNIT || u.event < units_[next].event ||
-                          (u.event == units_[next].event && u.seq < units_[next].seq)))
-            next = i;
+        if (has_event)
+            next.consider({u.event, Priority::Unit, u.seq, i});
     }
-    return next;
+    const auto &pick = next.best();
+    if (!pick)
+        return std::nullopt;
+    selected_ = pick->priority;
+    selected_unit_ = pick->source;
+    return pick->tick;
 }
 
-/*
- * Run the earliest event; equal ticks go in program order (RS seq), so an
- * EX pipeline retires in issue order even when two results land together.
- */
 void GemminiDevice::process_event()
 {
     track_activity();
-    if (feed_event_ && *feed_event_ == now()) {
+    if (selected_ == Priority::Feed) {
         feed();
         return;
     }
-    if (dma_.next_return() == now()) {
+    if (selected_ == Priority::DReturn) {
         const auto d = dma_.pop_return();
         if (d.unit) {
             finish_dma_if_ready(*d.unit);
@@ -615,7 +608,7 @@ void GemminiDevice::process_event()
         }
         return;
     }
-    if (store_.pending() && store_.next_edge() == now()) {
+    if (selected_ == Priority::Store) {
         store_.store_edge(now(), [this](const Queued &q, const Chunk &c, const std::vector<uint8_t> &data) {
             activity_[21].total += timing_.clock.period;
             if (!dma_.put_ready(now(), c))
@@ -628,10 +621,7 @@ void GemminiDevice::process_event()
         });
         return;
     }
-    /* Device::advance asks next_event() right before this and only sets now() in between. */
-    const size_t index = earliest_unit_ != NO_UNIT ? earliest_unit_ : earliest_unit();
-    earliest_unit_ = NO_UNIT;
-    Slot &unit = units_[index];
+    Slot &unit = units_[selected_unit_];
 
     if (unit.phase == Phase::Start) {
         start_unit(unit);

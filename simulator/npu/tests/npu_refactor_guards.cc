@@ -2,6 +2,7 @@
 #include "npu/StandaloneHost.h"
 #include "npu/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/Emitter.h"
+#include "npu/runtime/EventSelect.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -210,6 +211,17 @@ void conv_capacity_fault_preserves_slot()
            children == std::vector<Tick>{10000, 17000, 47000, 47000, 48000}, true);
 }
 
+void stable_source_order()
+{
+    for (std::size_t first : {3u, 7u}) {
+        EventSelect<int> next;
+        next.consider({15, 1, 4, first});
+        next.consider({15, 1, 4, 10 - first});
+        next.consider({15, 1, 5, 0});   // A younger command owns a lower slot.
+        expect("stable source after RS sequence", next.best().value().source, std::size_t{3});
+    }
+}
+
 void same_tick_order()
 {
     Rig r(0);
@@ -324,6 +336,7 @@ int main()
 {
     emitter_field_coverage();
     conv_capacity_fault_preserves_slot();
+    stable_source_order();
     same_tick_order();
     ex_lookups();
     acc_store_read();

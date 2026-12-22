@@ -250,9 +250,9 @@ private:
     IssuePolicy             issue_;
     /* Fixed after construction: Stream::owner and DReturn::unit point into this vector. */
     std::vector<Slot>       units_;
-    static constexpr size_t NO_UNIT = SIZE_MAX;
-    size_t earliest_unit() const;
-    mutable size_t          earliest_unit_ = NO_UNIT; /* next_event()'s pick */
+    enum class Priority { Feed, DReturn, Store, Unit };
+    mutable Priority        selected_ = Priority::Feed;
+    mutable size_t          selected_unit_ = 0;
     Tick                    port_free_[3] = {0, 0, 0}; /* EX mesh issue    */
     DmaFabric dma_;
     struct StreamCounters {
