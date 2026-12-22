@@ -1,5 +1,6 @@
 #include "npu/profiles/gemmini/GemminiDevice.h"
-#include "npu/runtime/DeviceFactory.h"
+#include "npu/profiles/gemmini/GeneratedProfile.h"
+#include "npu/profiles/potal/Isa.h"
 
 #include <stdexcept>
 
@@ -42,20 +43,64 @@ NpuConfig configure(const ProfileConfig &options)
     return c;
 }
 
-std::unique_ptr<Device> construct(DeviceHost &host, const NpuConfig &config,
-                                  const ProfileTiming &timing)
+const GemminiTiming &gemmini_timing(const ProfileTiming &timing)
 {
     const auto *t = std::any_cast<GemminiTiming>(&timing);
     if (!t)
         throw std::invalid_argument("gemmini profile requires GemminiTiming");
-    return std::make_unique<GemminiDevice>(host, config, *t);
+    return *t;
+}
+
+std::unique_ptr<Device> construct(DeviceHost &host, const NpuConfig &config,
+                                  const ProfileTiming &timing)
+{
+    return std::make_unique<GemminiDevice>(host, config, gemmini_timing(timing));
 }
 
 } // anonymous namespace
 
 void register_profile(DeviceFactory &factory)
 {
-    factory.add("gemmini", {HostInterface::RoCC, configure, construct});
+    ProfileCapabilities caps{
+        HostInterface::RoCC,
+        {{"mesh.resp", "acc.write"}, {"spad.read", "mesh.a"},
+         {"spad.read", "mesh.b"}, {"spad.read", "mesh.d"}},
+        {Precision::Int8, Precision::Fp32, Precision::Fp16, Precision::Bf16},
+        true};
+    factory.add("gemmini", {caps, configure, construct});
+}
+
+void register_generated(DeviceFactory &factory, const std::string &digest,
+                        GeneratedProfile additions)
+{
+    if (digest.empty() || digest.find('@') != std::string::npos)
+        throw std::invalid_argument("invalid Gemmini profile digest");
+
+    auto profile = factory.profile("gemmini");
+    const auto &caps = profile.capabilities;
+    if (!caps.command_extensions && !additions.descriptors.empty())
+        throw std::invalid_argument("unsupported command extensions");
+    if (additions.units.count(""))
+        throw std::invalid_argument("empty generated unit name");
+    for (const auto &[funct, desc] : additions.descriptors) {
+        if (funct >= 128 || isa::is_base_funct(isa::Funct(funct)) ||
+            potal::is_extension(potal::Funct(funct)))
+            throw std::invalid_argument("unavailable funct7: " + std::to_string(funct));
+        if (desc.name.empty() || !additions.units.count(desc.unit))
+            throw std::invalid_argument("invalid command descriptor for unit: " + desc.unit);
+    }
+    for (const auto &[edge, unit] : additions.edges) {
+        if (!caps.edges.count(edge))
+            throw std::invalid_argument("unsupported edge: " + edge.first + " -> " + edge.second);
+        if (!additions.units.count(unit))
+            throw std::invalid_argument("unknown edge unit: " + unit);
+    }
+
+    auto data = std::make_shared<const GeneratedProfile>(std::move(additions));
+    profile.construct = [data](DeviceHost &host, const NpuConfig &config, const ProfileTiming &timing) {
+        return std::make_unique<GemminiDevice>(host, config, gemmini_timing(timing), data);
+    };
+    factory.add("gemmini@" + digest, std::move(profile));
 }
 
 } // namespace diollama::npu::gemmini

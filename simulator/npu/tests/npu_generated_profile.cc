@@ -1,0 +1,79 @@
+#include "npu/StandaloneHost.h"
+#include "npu/profiles/gemmini/GemminiDevice.h"
+#include "npu/profiles/gemmini/GeneratedProfile.h"
+
+#include <iostream>
+#include <stdexcept>
+
+using namespace diollama::npu;
+using namespace diollama::npu::gemmini;
+
+template<class F>
+static void rejects(const char *reason, F operation)
+{
+    try {
+        operation();
+    } catch (const std::invalid_argument &error) {
+        if (std::string_view(error.what()).find(reason) == std::string_view::npos)
+            throw;
+        std::cout << error.what() << '\n';
+        return;
+    }
+    throw std::runtime_error(std::string("expected rejection: ") + reason);
+}
+
+int main()
+{
+    auto &factory = DeviceFactory::instance();
+    auto incompatible = factory.profile("gemmini");
+    incompatible.capabilities.interface = HostInterface::MMIO;
+    rejects("MMIO", [&] { factory.add("invalid", incompatible); });
+    rejects("unknown NPU profile", [&] { factory.profile("invalid"); });
+
+    GeneratedProfile design;
+    design.units.insert("shift");
+    design.descriptors.emplace(64, GeneratedProfile::Descriptor{"SHIFT", "shift"});
+    design.edges[{"mesh.resp", "acc.write"}] = "shift";
+    register_generated(factory, "example", design);
+    rejects("duplicate", [&] { register_generated(factory, "example", {}); });
+    design.edges[{"mesh.resp", "mesh.a"}] = "shift";
+    rejects("unsupported edge", [&] { register_generated(factory, "invalid", design); });
+    design.edges.clear();
+    design.descriptors[2] = {"OVERRIDE_MVIN", "shift"};
+    rejects("funct7", [&] { register_generated(factory, "invalid", design); });
+
+    StandaloneHost host(64, 1);
+    ProfileConfig config;
+    auto &c = config.geometry;
+    c.input_bits = 8;
+    c.array_output_bits = 20;
+    c.accumulator_bits = 32;
+    c.dim = 16;
+    c.spad_banks = 4;
+    c.spad_bank_rows = 4096;
+    c.acc_banks = 2;
+    c.acc_rows = 1024;
+    c.dma_max_bytes = 64;
+    c.dma_bus_bits = 128;
+    GemminiTiming timing;
+    timing.clock = Clock{1};
+    timing.rs_entries_load = timing.rs_entries_execute = timing.rs_entries_store = 1;
+    timing.dma_requests_in_flight = timing.ex_in_flight = 1;
+
+    auto make = [&](const char *name) {
+        return factory.create(name, HostInterface::RoCC, host, config, timing);
+    };
+    auto generated = make("gemmini@example");
+    auto original = make("gemmini");
+    const auto *data = dynamic_cast<GemminiDevice &>(*generated).extensions();
+    if (!data || data->descriptors.size() != 1 || data->descriptors.at(64).name != "SHIFT" ||
+        !data->units.count("shift") || data->edges.at({"mesh.resp", "acc.write"}) != "shift")
+        throw std::runtime_error("generated device lost its registered extensions");
+    if (dynamic_cast<GemminiDevice &>(*original).extensions())
+        throw std::runtime_error("extensions leaked into the default profile");
+
+    auto restricted = factory.profile("gemmini@example");
+    restricted.capabilities.precisions = {Precision::Fp32};
+    factory.add("fp32-only", restricted);
+    rejects("precision", [&] { make("fp32-only"); });
+}

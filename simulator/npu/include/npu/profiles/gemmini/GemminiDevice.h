@@ -42,6 +42,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -125,10 +126,15 @@ struct GemminiTiming
     bool     functional             = false; /* host drains each raw command */
 };
 
+struct GeneratedProfile;
+
 class GemminiDevice final : public Device
 {
 public:
-    GemminiDevice(DeviceHost &host, const NpuConfig &config, const GemminiTiming &timing);
+    GemminiDevice(DeviceHost &host, const NpuConfig &config, const GemminiTiming &timing,
+                  std::shared_ptr<const GeneratedProfile> additions = {});
+
+    const GeneratedProfile *extensions() const noexcept { return additions_.get(); }
 
     /* Read-only view of SPAD/ACC, for tests and debugging. */
     const LocalMemory &local_memory() const noexcept { return mem_; }
@@ -228,6 +234,7 @@ private:
 
     void do_config(Slot &unit);
 
+    std::shared_ptr<const GeneratedProfile> additions_;
     NpuConfig               config_;
     GemminiTiming           timing_;
     int64_t                 mesh_extra_cycles_;

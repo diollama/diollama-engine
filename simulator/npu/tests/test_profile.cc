@@ -44,7 +44,7 @@ struct Registration
 {
     Registration()
     {
-        DeviceFactory::instance().add("toy", {HostInterface::RoCC, configure, construct});
+        DeviceFactory::instance().add("toy", {{HostInterface::RoCC}, configure, construct});
     }
 } registration;
 

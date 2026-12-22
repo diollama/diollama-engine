@@ -50,8 +50,10 @@ NpuConfig validated_config(const NpuConfig &config)
 } /* anonymous namespace */
 
 GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
-                             const GemminiTiming &timing)
+                             const GemminiTiming &timing,
+                             std::shared_ptr<const GeneratedProfile> additions)
     : Device(host, timing.clock, timing.dma_requests_in_flight),
+      additions_(std::move(additions)),
       config_(validated_config(config)),
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),

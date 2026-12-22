@@ -1,9 +1,11 @@
 #pragma once
 
 #include <any>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -13,7 +15,17 @@
 namespace diollama::npu
 {
 
-enum class HostInterface { RoCC };
+enum class HostInterface { RoCC, MMIO };
+
+using ProfileEdge = std::pair<std::string, std::string>;
+
+struct ProfileCapabilities
+{
+    HostInterface interface;
+    std::set<ProfileEdge> edges{};
+    std::set<Precision> precisions{};
+    bool command_extensions = false;
+};
 
 /* The binary ABI supplies typed fields. Text options, when present, are
  * parsed by the selected profile before it validates the geometry. */
@@ -28,9 +40,10 @@ using ProfileTiming = std::any;
 
 struct DeviceProfile
 {
-    HostInterface interface;
+    ProfileCapabilities capabilities;
     NpuConfig (*configure)(const ProfileConfig &);
-    std::unique_ptr<Device> (*construct)(DeviceHost &, const NpuConfig &, const ProfileTiming &);
+    std::function<std::unique_ptr<Device>(DeviceHost &, const NpuConfig &, const ProfileTiming &)>
+        construct;
 };
 
 class DeviceFactory
@@ -40,6 +53,7 @@ public:
 
     /* Register during startup, before hosts start creating devices. */
     void add(const std::string &name, DeviceProfile profile);
+    const DeviceProfile &profile(const std::string &name) const;
     std::unique_ptr<Device> create(const std::string &name, HostInterface interface,
                                    DeviceHost &host, const ProfileConfig &config,
                                    const ProfileTiming &timing) const;

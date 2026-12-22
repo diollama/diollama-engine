@@ -23,12 +23,14 @@
  *   npu_trace_replay --write <digests> [golden...]   record fingerprints
  *   npu_trace_replay --check <digests> [golden...]   exit 1 on any difference
  *   npu_trace_replay --dump <case> [golden...]       print one case's record
- * Prefix any action with --order for inline callbacks (W before END is a
+ * Prefix any action with --profile <name> to select a registered profile,
+ * or --order for inline callbacks (W before END is a
  * wakeup, P a memory notification), sparse arrivals, FP and counter cases.
  */
 #include "npu/StandaloneHost.h"
 #include "npu/Trace.h"
 #include "npu/gemmini/GemminiDevice.h"
+#include "npu/profiles/gemmini/GeneratedProfile.h"
 
 #include <array>
 #include <cstdio>
@@ -403,15 +405,19 @@ static std::vector<Program> builtin_programs(bool order)
 
 /* ---- running one case ----------------------------------------------------- */
 
-static std::string run(const Program &program, const char *mode, bool order)
+static std::string run(const Program &program, const char *mode, bool order,
+                       const std::string &profile)
 {
     StandaloneHost host(MEMORY_BYTES, 100);
     Recorder       recorder(host, order);
     DeviceHost    &callbacks = order ? static_cast<DeviceHost &>(recorder) : host;
-    GemminiDevice  device(callbacks, program.config, gem5_timing(mode));
+    ProfileConfig config;
+    config.geometry = program.config;
+    auto device = DeviceFactory::instance().create(profile, HostInterface::RoCC, callbacks,
+                                                   config, gem5_timing(mode));
 
-    host.attach(device);
-    device.set_trace(&recorder);
+    host.attach(*device);
+    device->set_trace(&recorder);
 
     /* Deterministic DRAM contents: small signed values in the first MiB of
      * the low region and of every golden buffer. */
@@ -465,7 +471,7 @@ static std::string run(const Program &program, const char *mode, bool order)
         for (const auto &f : host.faults)
             t << "F " << f.when << ' ' << f.command_id << ' ' << f.reason << '\n';
     }
-    recorder.event() << "END " << host.now() << ' ' << device.quiescent() << '\n';
+    recorder.event() << "END " << host.now() << ' ' << device->quiescent() << '\n';
     for (const auto &[address, size] : recorder.written_ranges) {
         const auto bytes = host.read_bytes(address, size);
         t << "W " << address << ' ' << size << ' ';
@@ -482,19 +488,31 @@ static std::string run(const Program &program, const char *mode, bool order)
 
 int main(int argc, char **argv)
 {
-    const bool order = argc > 1 && std::strcmp(argv[1], "--order") == 0;
-    if (order) {
+    bool order = false;
+    std::string profile = "gemmini";
+    while (argc > 1) {
+        if (std::strcmp(argv[1], "--order") == 0) {
+            order = true;
+        } else if (argc > 2 && std::strcmp(argv[1], "--profile") == 0) {
+            profile = argv[2];
+            --argc;
+            ++argv;
+        } else {
+            break;
+        }
         --argc;
         ++argv;
     }
     if (argc < 3) {
-        std::cerr << "usage: npu_trace_replay [--order] --write|--check <digests> | --dump <case> "
+        std::cerr << "usage: npu_trace_replay [--profile <name>] [--order] "
+                     "--write|--check <digests> | --dump <case> "
                      "[golden...]\n";
         return 2;
     }
     const std::string action = argv[1], target = argv[2];
 
     try {
+        register_generated(DeviceFactory::instance(), "empty", {});
         std::vector<Program> programs = builtin_programs(order);
         const bool with_golden = argc > 3;
         for (int i = 3; i < argc; ++i)
@@ -510,12 +528,12 @@ int main(int argc, char **argv)
                 const std::string name = p.name + "@" + mode;
                 if (action == "--dump") {
                     if (name == target) {
-                        std::cout << run(p, mode, order);
+                        std::cout << run(p, mode, order, profile);
                         return 0;
                     }
                     continue;
                 }
-                digests[name] = sha256(run(p, mode, order));
+                digests[name] = sha256(run(p, mode, order, profile));
             }
         if (action == "--dump") {
             std::cerr << "no case " << target << "\n";
