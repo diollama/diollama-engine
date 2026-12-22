@@ -25,6 +25,7 @@ root=$PWD
 # signatures in the builder, including for header changes in local workspaces.
 softfloat=(
         f16_mulAdd.c f32_mulAdd.c f16_to_f32.c f32_to_f16.c f32_lt_quiet.c
+        i32_to_f32.c f32_mul.c f32_to_i32.c s_normRoundPackToF32.c s_roundToI32.c
         s_mulAddF16.c s_mulAddF32.c s_roundPackToF16.c s_roundPackToF32.c
         s_normSubnormalF16Sig.c s_normSubnormalF32Sig.c
         s_propagateNaNF16UI.c s_propagateNaNF32UI.c

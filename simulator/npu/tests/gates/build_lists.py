@@ -28,17 +28,27 @@ def main() -> None:
     scons = section(npu / "SConscript", "for src in [", "]")
     engine = section(root / "tools/build-model.sh", "fast_sources=(", ")")
 
+    # gem5 links its own SoftFloat library; compare only the NPU subset.
+    required = set(section(npu / "CMakeLists.txt", "set(softfloat_sources", ")").split())
+    simulator = set(section(npu / "SConscript", 'softfloat_sources = """', '"""').split())
+    forward = set(section(root / "tools/build-model.sh", "softfloat=(", ")").split())
+    if not required or required != simulator or required != forward:
+        raise SystemExit(
+            f"SoftFloat sources differ from CMake: SConscript {sorted(required ^ simulator)}, "
+            + f"build-model.sh {sorted(required ^ forward)}"
+        )
+
     # Only standalone builds use StandaloneHost; both simulator builds
     # include the trace writers that the fast-forward library omits.
     traces = {"ChromeTrace.cc", "TogsimTrace.cc"}
     model = set(re.findall(r"\bsrc/([\w./-]+\.cc)\b", cmake)) - traces - {"StandaloneHost.cc"}
     gem5 = set(re.findall(r"""['"]([\w./-]+\.cc)['"]""", scons)) - traces
-    inputs = re.findall(r"[\w./-]+\.cc\b", engine)
+    inputs: list[str] = re.findall(r"[\w./-]+\.cc\b", engine)
     fast = {p.removeprefix("simulator/npu/src/") for p in inputs if p.startswith("simulator/npu/src/")}
     if not model or model != gem5 or model != fast:
         raise SystemExit(
             f"NPU sources differ from CMake: SConscript {sorted(model ^ gem5)}, "
-            f"build-model.sh {sorted(model ^ fast)}"
+            + f"build-model.sh {sorted(model ^ fast)}"
         )
     if "workloads/llama/ffgemmini.cc" not in inputs:
         raise SystemExit("build-model.sh: missing ffgemmini.cc")

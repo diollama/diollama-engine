@@ -1,7 +1,25 @@
 Import('*')
 
 # Built into gem5 when DioLlama/simulator is passed as EXTRAS.
-env.Append(CPPPATH=[Dir('include').srcnode(), Dir('#ext/softfloat').srcnode()])
+softfloat_dir = Dir('#ext/softfloat').srcnode()
+env.Append(CPPPATH=[Dir('include').srcnode(), softfloat_dir])
+
+# gem5 links ext/softfloat itself. Check the required subset without
+# registering a second copy of its objects or its floating-point state.
+softfloat_sources = """
+    f16_mulAdd.c f32_mulAdd.c f16_to_f32.c f32_to_f16.c f32_lt_quiet.c
+    i32_to_f32.c f32_mul.c f32_to_i32.c s_normRoundPackToF32.c s_roundToI32.c
+    s_mulAddF16.c s_mulAddF32.c s_roundPackToF16.c s_roundPackToF32.c
+    s_normSubnormalF16Sig.c s_normSubnormalF32Sig.c
+    s_propagateNaNF16UI.c s_propagateNaNF32UI.c
+    s_countLeadingZeros8.c s_countLeadingZeros16.c
+    s_countLeadingZeros32.c s_countLeadingZeros64.c
+    s_shiftRightJam32.c s_shiftRightJam64.c s_shortShiftRightJam64.c
+    softfloat_raiseFlags.c softfloat_state.c
+""".split()
+for name in softfloat_sources:
+    if not softfloat_dir.File(name).exists():
+        raise FileNotFoundError(f"Missing gem5 SoftFloat source: {name}")
 
 for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
             'MemoryPort.cc', 'TogsimTrace.cc',

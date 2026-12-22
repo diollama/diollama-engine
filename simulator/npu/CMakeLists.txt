@@ -6,6 +6,7 @@ project(diollama_npu LANGUAGES C CXX)
 set(softfloat_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../gem5/ext/softfloat")
 set(softfloat_sources
     f16_mulAdd.c f32_mulAdd.c f16_to_f32.c f32_to_f16.c f32_lt_quiet.c
+    i32_to_f32.c f32_mul.c f32_to_i32.c s_normRoundPackToF32.c s_roundToI32.c
     s_mulAddF16.c s_mulAddF32.c s_roundPackToF16.c s_roundPackToF32.c
     s_normSubnormalF16Sig.c s_normSubnormalF32Sig.c
     s_propagateNaNF16UI.c s_propagateNaNF32UI.c
@@ -78,7 +79,7 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
 
     # Self-contained tests: one executable per file, run by ctest.
     foreach(test_name memory_port_smoke npu_config_smoke npu_decoder_smoke
-                     npu_time_smoke npu_local_memory_smoke npu_float_smoke
+                     npu_time_smoke npu_local_memory_smoke npu_float_smoke npu_float_helpers
                      npu_gemmini_smoke npu_refactor_guards npu_generated_profile)
         add_executable(${test_name} tests/${test_name}.cc)
         target_link_libraries(${test_name} PRIVATE diollama_npu)
