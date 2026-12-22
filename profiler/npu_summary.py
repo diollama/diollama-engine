@@ -7,7 +7,7 @@ from heapq import merge
 from pathlib import Path
 from typing import TypedDict
 
-from analyze import HART_TID_BASE, LOOP_NAMES, UNIT_TRACKS, CommandRecords
+from analyze import HART_TID_BASE, LOOP_NAMES, UNIT_TRACKS, CommandRecords, Tracks
 from npu_stream import Columns, Window, compact, compact_times, read_view, union_sorted, write_array, write_channels
 
 FILENAME = "npu-view.json"
@@ -16,6 +16,7 @@ DMA_OPS = ("DMA_READ", "DMA_WRITE")
 
 
 class NpuView(TypedDict):
+    generated: dict
     busy: list[list[float]] | Columns
     LOAD: dict
     EXECUTE: dict
@@ -74,18 +75,23 @@ def reduce_trace(path: Path, window: tuple[float, float]) -> None:
     """Keep work issued in the measured tick window, trimming tails at its end."""
     lo, hi = window
     hi_us = hi / 1e6
-    tracks, pending = {}, {}
+    pending = {}
     starts = {name: [] for name in UNIT_TRACKS}
     busy = {name: [] for name in UNITS}
     dma = {name: [] for name in DMA_OPS}
     waits = defaultdict(list)
     waits_by_hart = defaultdict(list)
     records = CommandRecords()
+    tracks = records.tracks
     for e in _events(path):
         phase = e["ph"]
         if phase == "M":
             if e["name"] == "thread_name":
-                tracks[e["tid"]] = e["args"]["name"]
+                tracks.register(e["tid"], e["args"])
+                unit = tracks[e["tid"]]
+                if unit in tracks.extra:
+                    starts[unit] = []
+                    busy[unit] = []
             else:
                 records.metadata(e)
             continue
@@ -106,12 +112,13 @@ def reduce_trace(path: Path, window: tuple[float, float]) -> None:
         elif phase == "X":
             dur = e["dur"]
             end = (hi_us, 0) if (ts + dur) * 1e6 > hi + 0.01 else (ts, dur)
-            if e["tid"] < HART_TID_BASE:
-                records.slice(e, tracks.get(e["tid"]), end[0] + end[1])
-            if e["tid"] >= HART_TID_BASE:
+            if tracks.hart(e["tid"]):
                 waits[e["name"]].append((ts, *end))
                 waits_by_hart[str(e["tid"] - HART_TID_BASE)].append((ts, *end))
-            elif e["name"] not in LOOP_NAMES and (unit := tracks.get(e["tid"])) in starts:
+                continue
+            unit = tracks.get(e["tid"])
+            records.slice(e, unit, end[0] + end[1])
+            if unit in starts and (unit in tracks.extra or e["name"] not in LOOP_NAMES):
                 starts[unit].append(ts)
                 if unit in busy:
                     busy[unit].append((ts, *end))
@@ -121,6 +128,8 @@ def reduce_trace(path: Path, window: tuple[float, float]) -> None:
             "waits": {k: _local_union(v) for k, v in waits.items()},
             "waits_by_hart": {k: _local_union(v) for k, v in waits_by_hart.items()},
             **records.result(hi_us), "window": [lo / 1e6, hi_us]}
+    if tracks.extra:
+        data["npu_tracks"] = tracks.extra
     path.with_name(FILENAME).write_text(json.dumps(data, separators=(",", ":")))
     path.unlink()
 
@@ -144,9 +153,13 @@ def merge_summaries(out: Path, shards, missing=()) -> None:
     trace_missing = [list(row) for row in counts_missing]
     all_counts = True
     donors = {}
+    tracks = Tracks()
     for path, shift_ticks, *model in shards:
         if path not in donors:
             donors[path] = read_view(path, donor=True)
+            for name, spec in donors[path].get("npu_tracks", {}).items():
+                if tracks.extra.get(name) != spec:
+                    tracks.register(spec["tid"], dict(spec, name=name))
             for key in RECORD_LISTS:
                 donors[path].get(key, []).sort(key=_timestamp)
         data = donors[path]
@@ -170,6 +183,8 @@ def merge_summaries(out: Path, shards, missing=()) -> None:
     with pending.open("w") as stream:
         stream.write("{")
         write_channels(stream, merged)
+        if tracks.extra:
+            stream.write('"npu_tracks":' + json.dumps(tracks.extra, separators=(",", ":")) + ",")
         stream.write('"counts_recorded":' + json.dumps(all_counts and not counts_missing))
         for key, rows in (("counts_missing", counts_missing), ("trace_missing", trace_missing)):
             stream.write(f',"{key}":')
@@ -184,7 +199,8 @@ def merge_summaries(out: Path, shards, missing=()) -> None:
 def load_view(path: Path) -> NpuView:
     data = read_view(path)
     busy, starts, dma = (data[k] for k in ("busy", "starts", "dma"))
-    lanes = {name: {"busy": busy[name], "starts": starts[name]} for name in UNITS}
+    tracks = data.get("npu_tracks", {})
+    lanes = {name: {"busy": busy[name], "starts": starts[name]} for name in (*UNITS, *tracks)}
     for name in DMA_OPS:
         spans = dma[name]
         lanes[name] = {"busy": compact("dd", union_sorted((a, b) for a, b, *_ in spans)),
@@ -197,8 +213,10 @@ def load_view(path: Path) -> NpuView:
         "STORE": lanes["STORE"],
         "DMA_READ": lanes["DMA_READ"],
         "DMA_WRITE": lanes["DMA_WRITE"],
+        "generated": {name: {**lanes[name], "track": spec} for name, spec in tracks.items()},
         "busy": compact("dd", union_sorted(ordered)),
-        "commands": compact_times(merge(*starts.values())),
+        "commands": compact_times(merge(*(rows for name, rows in starts.items()
+                                         if name not in tracks or tracks[name]["kind"] == "command"))),
         "waits": data["waits"],
         "waits_by_hart": data.get("waits_by_hart", {}),
         "kernels": data.get("kernels", []),

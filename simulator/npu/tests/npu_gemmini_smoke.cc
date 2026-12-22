@@ -2978,12 +2978,20 @@ static void mesh_writeback()
         std::vector<Tick> original;
         for (int latency : {-1, 0, 1}) {
             auto profile = std::make_shared<GeneratedProfile>();
-            if (latency >= 0)
+            if (latency >= 0) {
+                profile->units.insert("shift");
+                profile->edges[{"mesh.resp", "acc.write"}] = "shift";
                 profile->mesh_to_acc = MeshStage{uint32_t(latency), [](const MeshRow &) {}};
+            }
             const auto t = timing(16);
             Rig r(gemmini_d16(), t, 1 << 16, 100, latency < 0 ? nullptr : profile);
             Recorder rec;
-            r.device.set_trace(&rec);
+            std::ostringstream json;
+            ChromeTraceWriter writer(json, t.clock.period);
+            TraceFanout sinks;
+            sinks.add(&rec);
+            sinks.add(&writer);
+            r.device.set_trace(&sinks);
             store(r.host, 0x1000, 16, {{3}}, 1);
             r.config_ld(0, 16);
             r.mvin(0x1000, spad(0), 1, 1);
@@ -3019,6 +3027,15 @@ static void mesh_writeback()
                 CHECK(mem.accesses().acc_writes == (os ? 2u : 1u));
             }
             r.run_clean();
+            writer.finish();
+            if (latency < 0)
+                CHECK(!has(json.str(), "\"name\":\"shift\""));
+            else {
+                CHECK(count(json.str(), "\"tid\":6,\"name\":\"shift\"") == 1);
+                CHECK(has(json.str(), "\"name\":\"shift\",\"ts\":" +
+                          std::to_string(double(baseline) / t.clock.period) +
+                          ",\"dur\":" + std::to_string(double(latency))));
+            }
             const Tick tick = event_tick(rec, pre, Stage::Retired);
             if (latency < 0)
                 baseline = tick;

@@ -137,12 +137,23 @@ public:
     virtual std::vector<UnfinishedCommand> unfinished_commands() const { return {}; }
 
     /* Report events to @sink from now on; nullptr turns tracing off. */
-    void set_trace(TraceSink *sink) noexcept { trace_ = sink; }
+    void set_trace(TraceSink *sink)
+    {
+        if (sink && sink != trace_)
+            declare_tracks(*sink);
+        trace_ = sink;
+    }
 
 protected:
     Device(DeviceHost &host, Clock clock, std::size_t memory_capacity);
 
     /* ---- hooks a model implements; all run at now() -------------------- */
+    virtual void declare_tracks(TraceSink &) const {}
+    void trace(const UnitSpan &span) const
+    {
+        if (trace_)
+            trace_->span(span);
+    }
 
     /* Take @command or return Stall. Must not block. */
     virtual Accept accept(const RawCommand &command) = 0;

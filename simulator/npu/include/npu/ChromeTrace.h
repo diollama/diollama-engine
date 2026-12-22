@@ -48,6 +48,8 @@ public:
     ChromeTraceWriter &operator=(const ChromeTraceWriter &) = delete;
 
     void command(const CommandEvent &event) override;
+    void track(const UnitTrack &unit) override;
+    void span(const UnitSpan &event) override;
     void memory(const MemoryEvent &event) override;
 
     /* A host thread @hart waited on the device from @start to @end. */
@@ -97,6 +99,7 @@ private:
     std::unordered_map<uint64_t, UnfinishedCommand> live_;
     std::unordered_map<uint64_t, Tick> issued_;
     std::unordered_map<uint32_t, bool> hart_named_;
+    std::unordered_map<std::string, UnitTrack> tracks_;
 
     /* Summary mode: per command, one span per direction (0 read, 1 write). */
     std::unordered_map<uint64_t, std::array<DmaSpan, 2>> dma_;

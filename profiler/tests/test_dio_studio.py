@@ -120,6 +120,29 @@ class DioStudioTest(unittest.TestCase):
         self.assertEqual(timeline["dma_write"], [])
         self.assertEqual(timeline["lane_commands"], {"LOAD": [1], "EXECUTE": [1], "STORE": []})
 
+    def test_generated_tracks_in_published_report_and_timeline(self):
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            for path in FIXTURE.iterdir():
+                copyfile(path, home / path.name)
+            trace = home / "trace.json"
+            events = json.loads(trace.read_text())
+            events.extend([{"ph": "M", "name": "thread_name", "tid": i,
+                            "args": {"name": name, "unit_id": i, "kind": kind}}
+                           for i, name, kind in [(6, "shift", "stage"), (7, "requant", "command")]])
+            events.append({"ph": "X", "name": "shift", "tid": 6, "ts": 1013773, "dur": 2})
+            trace.write_text(json.dumps(events))
+            dio_studio.write_reports(home, "")
+            report = json.loads((home / "report.json").read_text())
+            timeline = read_timeline(home)["timeline"]
+            detail = read_timeline(home, "from=1754&to=1758")["timeline"]
+            self.assertEqual(report["npu_tracks"]["shift"]["count"], 1)
+            self.assertEqual(report["npu_tracks"]["requant"]["count"], 0)
+            self.assertEqual(timeline["npu_tracks"]["shift"]["kind"], "stage")
+            for data in (timeline, detail):
+                self.assertEqual(data["lanes"]["shift"], [[1755.45, 1757.45]])
+                self.assertEqual(data["lanes"]["requant"], [])
+
     def test_op_tables_and_nested_quantization_with_tied_endpoints(self) -> None:
         rows = [
             dio_events.Row(tick * 10**6, hart, kind, name, value, i)

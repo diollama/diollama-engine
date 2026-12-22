@@ -379,6 +379,7 @@ class Machine:
             raise SystemExit(f"Gemmini config: {err.value.decode()}")
         self.lib = lib
         self.rocc = 0
+        self.command_counts = [0] * 128 if os.environ.get("DIOLLAMA_FFG_COUNTS") == "1" else None
         self.checkpoints = 0
         self.counter = 0
 
@@ -1061,6 +1062,8 @@ class Machine:
                 rd = ctypes.c_uint64(0)
                 answered = self.lib.ffg_issue(self.gemmini, word, rs1, rs2, hart, ctypes.byref(rd))
                 self.rocc += 1
+                if self.command_counts is not None:
+                    self.command_counts[(word >> 25) & 127] += 1
                 if word & 0x4000 and (word >> 7) & 31:
                     if not answered:
                         raise Stop(f"rocc {word:#010x} expected an answer")
@@ -1156,6 +1159,11 @@ def main(argv):
     faults = m.lib.ffg_faults(m.gemmini)
     if a.fault_log:
         Path(a.fault_log).write_text(json.dumps(m.fault_log(), indent=1) + "\n")
+    if m.command_counts is not None:
+        counts = {i: n for i, n in enumerate(m.command_counts) if n}
+        path = Path(a.out or ".") / "ff_commands.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(counts, separators=(",", ":")) + "\n")
     print(f"DIOLLAMA fastforward {'done' if ok and not faults else 'failed'}: {stop.get('why')}; "
           f"{m.checkpoints} checkpoints, {m.rocc} RoCC commands, {sum(m.events.values())} events, {faults} Gemmini faults, "
           f"{m.lib.ffg_last_fault(m.gemmini).decode()}", flush=True)

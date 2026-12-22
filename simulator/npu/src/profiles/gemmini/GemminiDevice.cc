@@ -102,6 +102,20 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
 
 /* ---- Device hooks -------------------------------------------------------- */
 
+void GemminiDevice::declare_tracks(TraceSink &sink) const
+{
+    if (!additions_)
+        return;
+    uint32_t id = 0;
+    for (const auto &name : additions_->units) {
+        // Sorted profile names give stable IDs. Skip the whole 32-bit hart range.
+        const uint64_t tid = id < 10 ? 6 + id : (uint64_t{1} << 33) + id;
+        const bool stage = std::any_of(additions_->edges.begin(), additions_->edges.end(),
+                                       [&](const auto &edge) { return edge.second == name; });
+        sink.track({id++, tid, name, stage});
+    }
+}
+
 /*
  * A command enters the RS queue of its unit, or Stalls when that queue is
  * full. FLUSH (no TLB is modeled) and the LOOP_WS_CONFIG_* commands only
@@ -969,8 +983,13 @@ bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out,
         out.os_delayed = execute_.os_delayed();
         if (out.results.empty())
             out.completion = unit.seq;
-        else
+        else {
             last_commit_ = edge_after_cycles(additions_->mesh_to_acc->latency);
+            const auto edge = additions_->edges.find({"mesh.resp", "acc.write"});
+            if (edge != additions_->edges.end())
+                trace(UnitSpan{edge->second, now(), last_commit_, unit.q.command.command_id,
+                               unit.q.parent});
+        }
         // An output-free pass must not overtake an older PRELOAD tag.
         if (last_commit_ > now()) {
             credit(unit.q, &*rs_.find(unit.seq), work_now() - before);

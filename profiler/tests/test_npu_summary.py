@@ -69,6 +69,36 @@ def dma(ts, phase, ident=1, name="DMA_READ"):
 class NpuSummaryTest(unittest.TestCase):
     maxDiff = None
 
+    def test_stage_overlaps_parent_and_unused_unit_survives_merge(self):
+        tracks = [{"ph": "M", "name": "thread_name", "tid": tid,
+                   "args": {"name": name, "unit_id": tid, "kind": kind}}
+                  for tid, name, kind in [(6, "shift", "stage"), (7, "requant", "command")]]
+        events = [CONFIG, EXECUTE, COUNTS, *tracks, loop(10, 8, 1),
+                  command(10, 4, 2, "COMPUTE", parent=1),
+                  command(12, 3, 2, "shift", tid=6, parent=1),
+                  command(13, 3, 2, "shift", tid=6, parent=1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            raw = run / "trace.json"
+            raw.write_text(json.dumps(events))
+            view = merged(run, events, (0, 20e6))
+            self.assertEqual(view, npu_view(raw))
+            self.assertEqual(view["kernels"][0][8], [[10, 16]])
+            totals = npu_in(view, 0, 20)
+            self.assertEqual((totals["npu_busy_us"], totals["gemmini_commands"], totals["macs"]), (6, 1, 1000))
+            self.assertEqual(totals["npu_tracks"]["shift"], {
+                "tid": 6, "unit_id": 6, "kind": "stage", "count": 2, "busy_us": 4})
+            self.assertEqual(totals["npu_tracks"]["requant"]["count"], 0)
+            self.assertEqual(hardware_lanes(view, 0, [])["lane_commands"]["shift"], [2])
+            bad = reduced(run, "bad", [{**tracks[0], "tid": 8}], (0, 20e6))
+            with self.assertRaisesRegex(ValueError, "duplicate.*shift"):
+                merge_summaries(run / FILENAME, [(run / "s0" / FILENAME, 0), (bad, 20_000_000)])
+
+    def test_dma_track_cannot_be_reassigned(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "tid 5 reserved for DMA"):
+            reduced(Path(tmp), "bad", [{"ph": "M", "name": "thread_name", "tid": 5,
+                                         "args": {"name": "shift", "unit_id": 1, "kind": "stage"}}], (0, 10))
+
     def test_touching_intervals_are_unioned_only_after_shift(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)

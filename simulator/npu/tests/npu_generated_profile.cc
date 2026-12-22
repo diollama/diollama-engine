@@ -1,8 +1,10 @@
 #include "npu/StandaloneHost.h"
+#include "npu/ChromeTrace.h"
 #include "npu/profiles/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/GeneratedProfile.h"
 
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 using namespace diollama::npu;
@@ -65,6 +67,14 @@ int main()
     };
     auto generated = make("gemmini@example");
     auto original = make("gemmini");
+    std::ostringstream json;
+    ChromeTraceWriter writer(json, 1);
+    generated->set_trace(&writer);
+    rejects("tid 5 reserved for DMA", [&] { writer.track({1, 5, "bad", false}); });
+    rejects("duplicate NPU track", [&] { writer.track({1, 6, "duplicate", false}); });
+    writer.finish();
+    if (json.str().find("\"name\":\"shift\",\"unit_id\":0,\"kind\":\"stage\"") == std::string::npos)
+        throw std::runtime_error("unused generated track missing from trace");
     const auto *data = dynamic_cast<GemminiDevice &>(*generated).extensions();
     if (!data || data->descriptors.size() != 1 || data->descriptors.at(64).name != "SHIFT" ||
         !data->units.count("shift") || data->edges.at({"mesh.resp", "acc.write"}) != "shift")

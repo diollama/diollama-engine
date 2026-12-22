@@ -1,6 +1,8 @@
 #include "bridge/gem5/npu_bridge.hh"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 #include "base/logging.hh"
 #include "base/output.hh"
@@ -132,6 +134,24 @@ NpuBridge::init()
     }
     if (!traceSinks.empty())
         device->set_trace(&traceSinks);
+    if (const char *flag = std::getenv("DIOLLAMA_NPU_COUNTS");
+        flag && std::string_view(flag) == "1") {
+        commandCounts.emplace();
+        registerExitCallback([this] {
+            std::ofstream out(simout.resolve("npu_commands.json"));
+            out << '{';
+            const char *separator = "";
+            for (size_t i = 0; i < commandCounts->size(); ++i) {
+                if (const auto count = (*commandCounts)[i]) {
+                    out << separator << '"' << i << "\":" << count;
+                    separator = ",";
+                }
+            }
+            out << "}\n";
+            out.close();
+            fatal_if(!out, "%s: cannot write npu_commands.json", name());
+        });
+    }
 }
 
 void
@@ -179,6 +199,9 @@ NpuBridge::submit(const npu::RawCommand &command, const AddressSpacePtr &space)
 {
     spaces[command.hart_id] = space;
     const auto accept = device->try_accept(command, curTick());
+    // A stalled post is retried here; commands expanded by loops never pass here.
+    if (commandCounts && accept == npu::Accept::Accepted)
+        ++(*commandCounts)[command.funct7()];
     syncCounters();
     return accept;
 }

@@ -13,6 +13,7 @@
 #include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -118,6 +119,42 @@ void ChromeTraceWriter::emit(const char *json)
         return;
     out_ << (first_ ? "\n" : ",\n") << json;
     first_ = false;
+}
+
+void ChromeTraceWriter::track(const UnitTrack &unit)
+{
+    if (unit.tid == DMA_TID)
+        throw std::invalid_argument("NPU track tid 5 reserved for DMA");
+    if (unit.tid < 6 || (unit.tid >= HART_TID && unit.tid < (uint64_t{1} << 33)))
+        throw std::invalid_argument("reserved NPU track tid " + std::to_string(unit.tid));
+    if (unit.name.empty() || unit.name.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos)
+        throw std::invalid_argument("invalid NPU track name: " + unit.name);
+    for (const auto *name : {"CONFIG", "LOAD", "EXECUTE", "STORE", "DMA", "DMA_READ", "DMA_WRITE",
+                             "cpu", "cores", "harts", "npu", "waits"})
+        if (unit.name == name)
+            throw std::invalid_argument("reserved NPU track name: " + unit.name);
+    for (const auto &[name, track] : tracks_)
+        if (unit.tid == track.tid || unit.unit_id == track.unit_id || unit.name == name)
+            throw std::invalid_argument("duplicate NPU track: " + unit.name);
+    tracks_.emplace(unit.name, unit);
+    std::string line;
+    append(line, "{\"ph\":\"M\",\"pid\":1,\"tid\":%" PRIu64 ",\"name\":\"thread_name\","
+                 "\"args\":{\"name\":\"%s\",\"unit_id\":%" PRIu32 ",\"kind\":\"%s\"}}",
+           unit.tid, unit.name.c_str(), unit.unit_id, unit.stage ? "stage" : "command");
+    emit(line.c_str());
+}
+
+void ChromeTraceWriter::span(const UnitSpan &event)
+{
+    const auto &track = tracks_.at(event.unit);
+    std::string line;
+    append(line, "{\"ph\":\"X\",\"pid\":1,\"tid\":%" PRIu64 ",\"name\":\"%s\","
+                 "\"ts\":%.6f,\"dur\":%.6f,\"args\":{\"command_id\":%" PRIu64
+                 ",\"parent_id\":%" PRIu64 "}}",
+           track.tid, event.unit.c_str(), us(event.begin), us(event.end - event.begin),
+           event.command_id, event.parent_id);
+    emit(line.c_str());
 }
 
 /* Remember Accepted and Issued ticks; write one slice at Retired. */

@@ -168,6 +168,7 @@ public:
 
 private:
     /* ---- Device hooks ------------------------------------------------- */
+    void declare_tracks(TraceSink &sink) const override;
     Accept              accept(const RawCommand &command) override;
     std::optional<Tick> next_event() const override;
     void                process_event() override;

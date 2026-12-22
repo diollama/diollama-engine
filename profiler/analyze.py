@@ -35,6 +35,34 @@ UNIT_TRACKS = ("LOAD", "EXECUTE", "STORE", "CONFIG")
 LOOP_NAMES = ("LOOP_WS",)  # spans its generated commands; not unit work
 
 
+class Tracks(dict):
+    """Chrome thread names plus generated units, including unused ones."""
+
+    def __init__(self):
+        super().__init__()
+        self.extra = {}
+
+    def register(self, tid, args):
+        name = args["name"]
+        if "unit_id" in args:
+            if tid == 5:
+                raise ValueError("NPU track tid 5 reserved for DMA")
+            if tid in self or tid < 6 or 16 <= tid < 2**33:
+                raise ValueError(f"duplicate or reserved NPU track tid {tid}")
+            if not name or name in self.extra or name in (*UNIT_TRACKS, "DMA", "DMA_READ", "DMA_WRITE",
+                                                        "cpu", "cores", "harts", "npu", "waits"):
+                raise ValueError(f"duplicate or reserved NPU track name {name!r}")
+            if any(t["unit_id"] == args["unit_id"] for t in self.extra.values()):
+                raise ValueError(f"duplicate NPU unit id {args['unit_id']}")
+            self.extra[name] = {"tid": tid, "unit_id": args["unit_id"], "kind": args["kind"]}
+        elif self.get(tid) in self.extra:
+            raise ValueError(f"duplicate NPU track tid {tid}")
+        self[tid] = name
+
+    def hart(self, tid):
+        return tid >= HART_TID_BASE and self.get(tid) not in self.extra
+
+
 def union(intervals):
     """Merge [start, end) intervals into a sorted, disjoint list."""
     merged = []
@@ -90,6 +118,7 @@ class CommandRecords:
     """
 
     def __init__(self):
+        self.tracks = Tracks()
         self.counts = False
         self.end = 0.0
         self.conv, self.work, self.posts = [], [], []
@@ -116,9 +145,14 @@ class CommandRecords:
         args, name, ts = event.get("args", {}), event["name"], event["ts"]
         cid, parent = args.get("command_id"), args.get("parent_id", 0)
         self.end = max(self.end, end)
+        if unit in self.tracks.extra and self.tracks.extra[unit]["kind"] == "stage":
+            # A stage observes the parent's work, never another post or MAC.
+            if parent:
+                self._exec[parent].append([ts, end])
+            return
         if parent:
             self._parent[cid] = parent
-            if unit in BUSY_UNITS:
+            if unit in BUSY_UNITS or unit in self.tracks.extra:
                 self._exec[parent].append([ts, end])
             return
         hart, posted = args.get("hart", 0), args.get("posted")
@@ -187,26 +221,27 @@ class CommandRecords:
 def load_trace(path, records=None):
     """Unit slices, loops, waits and DMA spans; fills a CommandRecords when one is given."""
     events = json.loads(Path(path).read_text())
-    track = {}
+    track = records.tracks if records is not None else Tracks()
     for e in events:
         if e.get("ph") == "M" and e.get("name") == "thread_name":
-            track[e["tid"]] = e["args"]["name"]
+            track.register(e["tid"], e["args"])
         elif records is not None and e.get("ph") == "M":
             records.metadata(e)
         elif records is not None and e.get("ph") == "i" and e.get("name") == "diollama_unfinished":
             records.unfinished(e)
 
-    units = {name: [] for name in UNIT_TRACKS}
+    units = {name: [] for name in (*UNIT_TRACKS, *track.extra)}
     loops, waits, dma_open, dma = [], [], {}, []
     for e in events:
         ph = e.get("ph")
         if ph == "X":
             span = (e["ts"], e["ts"] + e["dur"])
-            if e["tid"] < HART_TID_BASE and records is not None:
-                records.slice(e, track.get(e["tid"]), span[1])
-            if e["tid"] >= HART_TID_BASE:
+            if track.hart(e["tid"]):
                 waits.append((e["tid"] - HART_TID_BASE, e["name"], span))
-            elif e["name"] in LOOP_NAMES:
+                continue
+            if records is not None:
+                records.slice(e, track.get(e["tid"]), span[1])
+            if e["name"] in LOOP_NAMES and track.get(e["tid"]) not in track.extra:
                 loops.append(span)
             elif track.get(e["tid"]) in units:
                 units[track[e["tid"]]].append((span, {**e.get("args", {}), "name": e["name"]}))
@@ -251,12 +286,18 @@ def load_stats(path):
     return blocks
 
 
-def stat(stats, suffix):
+def stat(stats, suffix, default=0.0):
     """Value of the stat named @suffix under any root (system., board.)."""
     for key, value in stats.items():
         if key == suffix or key.endswith("." + suffix):
             return value
-    return 0.0
+    if suffix.startswith("gemmini."):
+        metric = suffix.split(".", 1)[1]
+        for key, value in stats.items():
+            device, _, field = key.rpartition(".")
+            if field == metric and device.split(".")[-1].startswith("gemmini@"):
+                return value
+    return default
 
 
 def busiest_core(stats):
@@ -419,7 +460,7 @@ def markdown(r):
 
 
 def main(argv):
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     p.add_argument("outdir", type=Path)
     p.add_argument("--trace", default="trace.json")
     p.add_argument("--stats", default="stats.txt")

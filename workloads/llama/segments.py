@@ -54,6 +54,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "profiler"))
 import dio_events
 import npu_summary
+from analyze import stat
 
 REQUEST = "/tmp/diollama-llama-request"
 TRACE_ARGS = {"--trace": 1, "--function-trace": 0, "--function-trace-scope": 1, "--trace-dma-requests": 0}
@@ -516,10 +517,6 @@ def stats_blocks(path):
     return blocks
 
 
-def stat(block, suffix):
-    return next((v for k, v in block.items() if k == suffix or k.endswith("." + suffix)), 0.0)
-
-
 def edges(work):
     """(a, b): the tick a segment switched to the timed CPU and the tick it exited, each None if not said."""
     said = (work / "simout.txt").read_text(errors="replace")
@@ -622,8 +619,8 @@ def shard_energy(work, shard, at, begin, end, first, last):
     the first shard carries its RoiBegin snapshot as the baseline. A value its files do not hold is None."""
     blocks = [b for b in stats_blocks(work / "stats.txt") if stat(b, "finalTick") > at] \
         if (work / "stats.txt").is_file() else []
-    counted = [b for b in blocks if any(k.endswith("gemmini.macs") for k in b)]
-    macs = sum(stat(b, "gemmini.macs") for b in counted) if counted else None
+    counted = [v for b in blocks if (v := stat(b, "gemmini.macs", None)) is not None]
+    macs = sum(counted) if counted else None
     energies = [rank_energy(b) for b in blocks]
     dram = sum(sum(e.values()) for e in energies) if any(energies) else None
     path = dio_events.event_path(work)

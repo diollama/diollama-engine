@@ -2,6 +2,7 @@
 #ifndef __BRIDGE_GEM5_NPU_BRIDGE_HH__
 #define __BRIDGE_GEM5_NPU_BRIDGE_HH__
 
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -108,6 +109,7 @@ class NpuBridge : public ClockedObject, public diollama::npu::DeviceHost
     std::unique_ptr<diollama::npu::Device> device;
     bool stopOnFault;
     diollama::npu::WorkTotals synced;
+    std::optional<std::array<uint64_t, 128>> commandCounts;
 
     std::ofstream traceFile;
     std::ofstream togsimFile;

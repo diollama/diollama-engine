@@ -127,7 +127,8 @@ def npu_view(trace_path: Path) -> NpuView:
     # A raw trace has no window: an unfinished command leaves the rest of the trace unknown.
     found = records.result(float("inf"))
     lanes = {}
-    for unit in UNITS:
+    tracks = records.tracks.extra
+    for unit in (*UNITS, *tracks):
         slices = units.get(unit, [])
         lanes[unit] = {"busy": union([span for span, _ in slices]),
                       "starts": sorted(span[0] for span, _ in slices)}
@@ -145,11 +146,13 @@ def npu_view(trace_path: Path) -> NpuView:
         "STORE": lanes["STORE"],
         "DMA_READ": lanes["DMA_READ"],
         "DMA_WRITE": lanes["DMA_WRITE"],
+        "generated": {name: {**lanes[name], "track": spec} for name, spec in tracks.items()},
         "busy": union([span for name, sl in units.items() if name != "CONFIG" for span, _ in sl]
                       + [(s, e) for _, s, e, *_ in dma]),
         "waits": {k: union(v) for k, v in by_reason.items()},
         "waits_by_hart": {k: union(v) for k, v in by_hart.items()},
-        "commands": sorted(span[0] for name, sl in units.items() if name in UNIT_TRACKS for span, _ in sl),
+        "commands": sorted(span[0] for name, sl in units.items()
+                           if name in UNIT_TRACKS or tracks[name]["kind"] == "command" for span, _ in sl),
         **{key: found[key] for key in RECORD_LISTS},
         "counts_recorded": found["counts"] and not found["missing"],
         "counts_missing": found["missing"],
@@ -180,6 +183,12 @@ def npu_in(view, lo, hi):
         for unit in UNITS:
             out[unit] = {"us": busy(view[unit]["busy"]),
                          "commands": count_in(view[unit]["starts"], lo, hi)}
+        if view.get("generated"):
+            out["npu_tracks"] = {
+                name: {**lane["track"], "busy_us": busy(lane["busy"]),
+                       "count": count_in(lane["starts"], lo, hi)}
+                for name, lane in view["generated"].items()
+            }
         for op in DMA_OPS:
             d = view[op]
             first, last = bisect_left(d["starts"], lo), bisect_left(d["starts"], hi)
@@ -253,7 +262,10 @@ def breakdown(records_path, stats_path, trace_path=None):
             "record_vs_block": cycles / gem5_cycles - 1 if gem5_cycles else 0.0,
             "nodes": rows,
         })
-    return {"meta": meta, "steps": out_steps, "has_trace": bool(npu)}
+    result = {"meta": meta, "steps": out_steps, "has_trace": bool(npu)}
+    if npu and npu["generated"]:
+        result["npu_tracks"] = npu_in(npu, 0, float("inf")).get("npu_tracks", {})
+    return result
 
 
 def aggregate(steps, key):
@@ -347,8 +359,9 @@ def hardware_perfetto(timeline, origin_us, pid=9100):
 
     lanes = timeline.get("lanes", {})
     yield {"ph": "M", "name": "process_name", "pid": pid, "args": {"name": "Gemmini"}}
-    for tid, (key, label) in enumerate(HARDWARE_TRACKS, start=1):
-        if not lanes.get(key):
+    extra = timeline.get("npu_tracks", {})
+    for tid, (key, label) in enumerate((*HARDWARE_TRACKS, *((name, name) for name in extra)), start=1):
+        if not lanes.get(key) and key not in extra:
             continue
         yield {"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": label}}
         for a, b in joined_rows(lanes[key], 1.0):
@@ -465,6 +478,9 @@ def hardware_lanes(view, origin, cpu):
     lanes["npu"] = rel(view["busy"])
     for name in UNITS + DMA_OPS:
         lanes[name] = rel(view[name]["busy"])
+    generated = view.get("generated", {})
+    for name, lane in generated.items():
+        lanes[name] = rel(lane["busy"])
     lanes["waits"] = rel(union_sorted(merge(*view["waits"].values(), key=lambda row: row[0])))
     dma, written = defaultdict(float), defaultdict(float)
     for op in DMA_OPS:
@@ -478,7 +494,9 @@ def hardware_lanes(view, origin, cpu):
                     way[i] += size * (part / (e - s) if e > s else 1.0)
     return {
         "lanes": lanes, "dma_bin_us": DMA_BIN_US, "dma": bins(dma), "dma_write": bins(written),
-        "lane_commands": {name: commands(view[name]) for name in UNITS},
+        "lane_commands": {**{name: commands(view[name]) for name in UNITS},
+                          **{name: commands(lane) for name, lane in generated.items()}},
+        **({"npu_tracks": {name: lane["track"] for name, lane in generated.items()}} if generated else {}),
     }
 
 

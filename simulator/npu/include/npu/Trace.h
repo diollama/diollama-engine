@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "npu/MemoryPort.h"
@@ -106,9 +107,28 @@ struct MemoryEvent
     bool     done       = false;        /* false: issued, true: handled */
 };
 
+/* Generated units have their own namespace, independent of command queues.
+ * A span observes work; it must not create another command lifecycle. */
+struct UnitTrack
+{
+    uint32_t    unit_id;
+    uint64_t    tid;
+    std::string name;
+    bool        stage;
+};
+
+struct UnitSpan
+{
+    const std::string &unit;
+    Tick               begin, end;
+    uint64_t           command_id, parent_id;
+};
+
 class TraceSink
 {
 public:
+    virtual void track(const UnitTrack &) {}
+    virtual void span(const UnitSpan &) {}
     virtual void command(const CommandEvent &event) = 0;
     virtual void memory(const MemoryEvent &event)   = 0;
 
@@ -123,6 +143,16 @@ public:
     void add(TraceSink *sink) { sinks_.push_back(sink); }
     bool empty() const noexcept { return sinks_.empty(); }
 
+    void track(const UnitTrack &unit) override
+    {
+        for (TraceSink *sink : sinks_)
+            sink->track(unit);
+    }
+    void span(const UnitSpan &event) override
+    {
+        for (TraceSink *sink : sinks_)
+            sink->span(event);
+    }
     void command(const CommandEvent &event) override
     {
         for (TraceSink *sink : sinks_)

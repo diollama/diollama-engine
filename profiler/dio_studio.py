@@ -1273,6 +1273,8 @@ def build(rows: list[dio_events.Row], simout: str, prefix: str, trace: Path | No
         "tpot_estimated": provenance.estimated(list(pairwise(marks))) if len(marks) > 1 else None,
     }
     common = {"format": FORMAT, "schema_version": 1, "has_trace": view is not None, "metrics": result["metrics"]}
+    if view and view["generated"]:
+        result["npu_tracks"] = npu_in(view, origin * scale, stop * scale).get("npu_tracks", {})
     report = {
         **result, **common, "schema_version": SCHEMA_VERSION, "meta": {}, "steps": steps, "tables": tables,
         "table_basis": "op_spans" if has_ops else "top_level_spans",

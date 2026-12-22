@@ -86,6 +86,17 @@ def sidecar(path):
         return list(csv.DictReader(f, delimiter="\t"))
 
 
+def test_generated_profile_stats(tmp_path):
+    first_shard(tmp_path / "seg/s0")
+    last_shard(tmp_path / "seg/s1")
+    path = tmp_path / "seg/s0/stats.txt"
+    path.write_text(path.read_text().replace("system.gemmini.", "board.gemmini@abc."))
+    segments.merge(tmp_path, [0, 1], [-1, 256], [256, -1], None, None)
+    assert sidecar(tmp_path / segments.SEG_ENERGY)[0]["macs"] == "4000"
+    assert segments.stat({"board.gemmini@abc.commands": 3}, "gemmini.commands") == 3
+    assert segments.stat({"board.gemmini@abc.modelFaults": 1}, "gemmini.modelFaults") == 1
+
+
 def test_sidecar_keeps_timed_blocks_and_tiles_the_merged_run(tmp_path):
     first_shard(tmp_path / "seg/s0")
     last_shard(tmp_path / "seg/s1")
