@@ -37,6 +37,7 @@ and --dio-exit-at ends simulation at a coordinator step or layer marker.
 
 import argparse
 import importlib.util
+import os
 import re
 import sys
 from pathlib import Path
@@ -84,7 +85,9 @@ def dio_units(text: str) -> tuple[int, list[int]]:
 def dio_preflight(binary: str, instrumentation: bool,
                   gemmini: GemminiRocc) -> int:
     """Check the ELF against actual SimObject parameters before launch."""
-    path = Path(__file__).resolve().parents[2] / "sdk/tools/dio_preflight.py"
+    sdk = os.environ.get("DIOLLAMA_SDK")
+    root = Path(sdk) if sdk else Path(__file__).resolve().parents[2] / "sdk"
+    path = root / "tools/dio_preflight.py"
     spec = importlib.util.spec_from_file_location("dio_preflight", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load DioLlama preflight from {path}")

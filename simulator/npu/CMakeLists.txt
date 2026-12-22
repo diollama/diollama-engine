@@ -103,10 +103,9 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
             "DYLD_INSERT_LIBRARIES=${resource_dir}/lib/darwin/libclang_rt.asan_osx_dynamic.dylib")
     endif()
 
-    # Real command streams from the llama.cpp submodule. Skipped (not failed)
-    # when the submodule is absent, so the library never depends on llama.cpp.
+    # Replay the captured command streams without a llama.cpp checkout.
     set(DIOLLAMA_GEMMINI_GOLDEN_DIR
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../llama.cpp/ggml/src/ggml-gemmini/tests/golden"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
         CACHE PATH "llama.cpp Gemmini golden command streams")
     file(GLOB gemmini_golden_files "${DIOLLAMA_GEMMINI_GOLDEN_DIR}/*.golden")
 
@@ -121,17 +120,16 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
              COMMAND npu_trace_replay --order --check
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay/baseline-order.sha256"
                      ${gemmini_golden_files})
+    # The CLI permits builtin-only runs, but the suite requires full coverage.
+    set_tests_properties(npu_trace_replay npu_trace_replay_order PROPERTIES
+                         FAIL_REGULAR_EXPRESSION "SKIPPED [1-9][0-9]*")
 
     add_executable(npu_decoder_golden_smoke tests/npu_decoder_golden_smoke.cc)
     target_link_libraries(npu_decoder_golden_smoke PRIVATE diollama_npu)
-    if(gemmini_golden_files)
-        add_test(NAME npu_decoder_golden_smoke
-                 COMMAND npu_decoder_golden_smoke ${gemmini_golden_files})
-    else()
-        message(STATUS "Gemmini golden streams not found; golden decoder test skipped")
-    endif()
+    add_test(NAME npu_decoder_golden_smoke
+             COMMAND npu_decoder_golden_smoke ${gemmini_golden_files})
 
-    # Like the golden streams, the guest needs a separate llama.cpp checkout.
+    # Only the optional FP guest needs a separate llama.cpp checkout.
     set(DIOLLAMA_FP_GUEST_SRC "" CACHE PATH "llama.cpp source for the FP guest test inside diollama-engine")
     if(DIOLLAMA_FP_GUEST_SRC)
         add_test(NAME gemmini_fp_direct_output

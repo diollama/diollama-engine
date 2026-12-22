@@ -26,7 +26,7 @@ def main() -> None:
     npu = root / "simulator/npu"
     cmake = section(npu / "CMakeLists.txt", "add_library(diollama_npu STATIC", ")")
     scons = section(npu / "SConscript", "for src in [", "]")
-    engine = section(root / "docker/engine.Dockerfile", "&& g++ ", " -o ")
+    engine = section(root / "tools/build-model.sh", "g++ ", " -o ")
 
     # Only standalone builds use StandaloneHost; both simulator builds
     # include the trace writers that the fast-forward library omits.
@@ -38,10 +38,10 @@ def main() -> None:
     if not model or model != gem5 or model != fast:
         raise SystemExit(
             f"NPU sources differ from CMake: SConscript {sorted(model ^ gem5)}, "
-            f"engine.Dockerfile {sorted(model ^ fast)}"
+            f"build-model.sh {sorted(model ^ fast)}"
         )
     if "workloads/llama/ffgemmini.cc" not in inputs:
-        raise SystemExit("engine.Dockerfile: missing ffgemmini.cc")
+        raise SystemExit("build-model.sh: missing ffgemmini.cc")
     print(*inputs)
 
 
