@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run inside diollama-gem5-dev with the pinned gem5 checkout.
 set -euo pipefail
-if (($#)); then
+if (($#)) && [[ $* != --ff-only ]]; then
     exec python3 "$(dirname "$0")/model_builder.py" "$@"
 fi
 cd "$(dirname "$0")/.."
 root=$PWD
-(
+build_gem5() (
     cd gem5
     variant=RISCV
     flags=()
@@ -20,6 +20,10 @@ root=$PWD
     fi
     scons "build/$variant/gem5.fast" EXTRAS="$root/simulator" -j8 --linker=gold "${flags[@]}"
 )
+# The runtime image already contains gem5.fast, not the gem5 build tree.
+if [[ ${1:-} != --ff-only ]]; then
+    build_gem5
+fi
 
 # Both paths use exactly the same fast-forward sources. SCons keeps content
 # signatures in the builder, including for header changes in local workspaces.

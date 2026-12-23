@@ -28,6 +28,14 @@ def main() -> None:
     scons = section(npu / "SConscript", "for src in [", "]")
     engine = section(root / "tools/build-model.sh", "fast_sources=(", ")")
 
+    # Standalone engine checkouts have no Studio runtime. In the superproject,
+    # require the shared recipe and reject any second, inline source list.
+    dockerfile = root.parent / "docker/engine.Dockerfile"
+    if dockerfile.is_file():
+        recipe = re.sub(r"#[^\n]*", "", dockerfile.read_text(encoding="utf-8"))
+        if "bash tools/build-model.sh --ff-only" not in recipe or re.search(r"\bsimulator/npu/src/|\b\w+\.c\b", recipe):
+            raise SystemExit(f"{dockerfile}: use build-model.sh --ff-only, not a separate source list")
+
     # gem5 links its own SoftFloat library; compare only the NPU subset.
     required = set(section(npu / "CMakeLists.txt", "set(softfloat_sources", ")").split())
     simulator = set(section(npu / "SConscript", 'softfloat_sources = """', '"""').split())

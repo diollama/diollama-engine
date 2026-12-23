@@ -9,6 +9,7 @@ from pathlib import Path
 cache = Path(os.environ["FFG_CACHE"])
 SConsignFile(str(cache / "signatures"))
 env = Environment(CCFLAGS=["-O3", "-fPIC"], CXXFLAGS=["-std=c++20"],
+                  SHLINKFLAGS=["-shared", "-Wl,-z,defs"],
                   CPPPATH=["simulator/npu/include", "gem5/ext/softfloat"],
                   CPPDEFINES=["SOFTFLOAT_FAST_INT64"])
 Decider("MD5")
