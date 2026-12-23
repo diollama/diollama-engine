@@ -58,6 +58,8 @@ fast_sources=(
 if [[ -n ${DIOLLAMA_PROFILE_CC:-} ]]; then
     fast_sources+=("$DIOLLAMA_PROFILE_CC")
     cache=$root/.model/ff
+    # The replay gate and the quick checks run these same objects under StandaloneHost.
+    export FFG_RUNNER="simulator/npu/src/StandaloneHost.cc simulator/npu/tests/npu_trace_replay.cc"
 else
     cache=$(mktemp -d)
     trap 'rm -rf "$cache"' EXIT

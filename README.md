@@ -29,12 +29,21 @@ image, not in the runtime engine.
 
 Run the builder by immutable image ID, offline. Pass that same ID as
 `BUILDER_IMAGE_ID`; the image cannot embed its own content hash. Its entry
-point is `tools/build-model.sh --profile-dir /generated --out /out`.
-Mount a trusted compiler's single `profile.cc` read-only at `/generated/profile.cc`
-or mount an empty directory for the comparison base. Use a fresh writable
-directory for `/out`. Never pass source files supplied by a Studio user.
+point is `tools/build-model.sh --profile-dir /generated --out /out
+--profile-name gemmini@<digest>`. Mount a trusted compiler's single
+`profile.cc` read-only at `/generated/profile.cc` and name the profile it
+registers, or mount an empty directory (no name) for the comparison base.
+Use a fresh writable directory for `/out`. Never pass source files supplied
+by a Studio user. The image's `org.diollama.abi` label names its compiler.
 
 Only publish results after exit 0: `gem5.fast`, `libffgemmini.so`,
-`manifest.json` and `build.log`. A compile error leaves the manifest and
-log for diagnosis. Compare against the empty profile built with the same
-image and variant, not the production PGO binary.
+`npu_trace_replay`, `manifest.json` and `build.log`. A compile error leaves
+the manifest and log for diagnosis. The manifest's `gates` replay the
+vendored streams on the named profile against both baselines; a unit on
+the datapath fails them on purpose, so they do not decide the build.
+`npu_trace_replay --profile <name> --dump fixture/<file>/<case>@timed
+<file>.fixture` runs a command-level quick check on `StandaloneHost`.
+To build the replay with a profile on the host, pass
+`-DDIOLLAMA_PROFILE_CC=<profile.cc>` to CMake. Compare against the empty
+profile built with the same image and variant, not the production PGO
+binary.

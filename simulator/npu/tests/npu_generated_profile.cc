@@ -82,6 +82,18 @@ int main()
     if (dynamic_cast<GemminiDevice &>(*original).extensions())
         throw std::runtime_error("extensions leaked into the default profile");
 
+    GeneratedProfile sized;
+    sized.check = [](const NpuConfig &geometry) {
+        if (geometry.dim != 32)
+            throw std::invalid_argument("compiled for DIM 32");
+    };
+    register_generated(factory, "sized", sized);
+    rejects("compiled for DIM 32", [&] { make("gemmini@sized"); });
+    c.dim = 32;
+    if (!make("gemmini@sized"))
+        throw std::runtime_error("matching geometry refused");
+    c.dim = 16;
+
     auto restricted = factory.profile("gemmini@example");
     restricted.capabilities.precisions = {Precision::Fp32};
     factory.add("fp32-only", restricted);

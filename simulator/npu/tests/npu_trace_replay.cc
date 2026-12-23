@@ -5,7 +5,8 @@
  * Purpose: a refactor of the model must not change simulated behaviour at
  * all. Each case runs a command stream on GemminiDevice under StandaloneHost
  * and prints a canonical text record of every trace event (command stages
- * with ticks and work counters, memory requests), every host callback
+ * with ticks and work counters, memory requests, the tracks and spans of
+ * generated units), every host callback
  * (accepts, unstalls, responses, faults), the final tick, quiescence and the
  * bytes of every DRAM range the device wrote. The SHA-256 of that record is
  * the case's fingerprint.
@@ -17,6 +18,13 @@
  *   builtin hand-written programs covering MVIN/MVIN2/MVIN3, PRELOAD,
  *           COMPUTE (both flips, WS and OS), MVOUT from SPAD and ACC,
  *           accumulation and LOOP_CONV_WS
+ *   fixture <name>.fixture, the golden format plus DATAFLOW=both|ws|os on
+ *           its GEOMETRY line, WRITE <operand> <hex> (DRAM bytes after the
+ *           fill) and an optional at=<tick> after a CMD's operands (that
+ *           command and the ones after it are offered no earlier): the
+ *           command-level quick checks of a design build, read with
+ *           --dump fixture/<name>/<case>@timed. A token a fixture adds is
+ *           an error when it is not understood, never ignored.
  * Every stream runs timed, serial (reference order) and functional.
  *
  * Usage:
@@ -32,13 +40,16 @@
 #include "npu/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/GeneratedProfile.h"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -176,6 +187,18 @@ public:
         if (e.op == MemoryOp::Write && e.done)
             written_ranges.emplace_back(e.address, e.size);
     }
+
+    /* Only generated units have tracks, so the default profiles record none. */
+    void track(const UnitTrack &u) override
+    {
+        event() << "T " << u.unit_id << ' ' << u.tid << ' ' << u.name << ' ' << u.stage << '\n';
+    }
+
+    void span(const UnitSpan &s) override
+    {
+        event() << "S " << s.unit << ' ' << s.begin << ' ' << s.end << ' ' << s.command_id << ' '
+                << s.parent_id << '\n';
+    }
 };
 
 /* ---- programs ------------------------------------------------------------- */
@@ -185,6 +208,7 @@ struct Command
     uint32_t funct;
     uint64_t rs1, rs2;
     uint32_t rd = 0;
+    std::optional<Tick> at{};             /* fixtures: offered no earlier, as are later commands */
 };
 
 struct Program
@@ -192,6 +216,7 @@ struct Program
     std::string          name;
     NpuConfig            config;
     std::vector<Command> commands;
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> writes{}; /* fixtures */
 };
 
 constexpr uint64_t MEMORY_BYTES  = 64ull << 20;
@@ -267,6 +292,7 @@ static std::vector<Program> golden_programs(const std::string &path)
 
     const auto slash = path.find_last_of('/');
     std::string stem = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    const bool fixture = stem.size() > 8 && stem.compare(stem.size() - 8, 8, ".fixture") == 0;
     stem = stem.substr(0, stem.find('.'));
 
     std::vector<Program> programs;
@@ -287,17 +313,47 @@ static std::vector<Program> golden_programs(const std::string &path)
             config = int8_config(field(line, "DIM="), field(line, "BANK_NUM="),
                                  field(line, "BANK_ROWS="), field(line, "ACC_ROWS="),
                                  field(line, "MAX_BYTES="));
+            for (std::string word; fixture && words >> word;) {
+                if (word.rfind("DATAFLOW=", 0) != 0)
+                    continue;
+                if (word == "DATAFLOW=ws")
+                    config.dataflow = Dataflow::WeightStationary;
+                else if (word == "DATAFLOW=os")
+                    config.dataflow = Dataflow::OutputStationary;
+                else if (word != "DATAFLOW=both")
+                    throw std::runtime_error(path + ": unknown " + word);
+            }
         } else if (head == "CASE") {
             std::string name;
             words >> name;
-            programs.push_back({"golden/" + stem + "/" + name, config, {}});
+            programs.push_back({(fixture ? "fixture/" : "golden/") + stem + "/" + name, config, {}});
         } else if (head == "CMD") {
             if (programs.empty())
                 throw std::runtime_error(path + ": CMD before CASE");
-            std::string f, a, b;
-            words >> f >> a >> b;
+            std::string f, a, b, at;
+            words >> f >> a >> b >> at;
             programs.back().commands.push_back(
                 {uint32_t(std::stoul(f.substr(2))), operand(a.substr(4)), operand(b.substr(4))});
+            if (fixture && !at.empty()) {
+                std::size_t used = 0;
+                const Tick tick = at.rfind("at=", 0) == 0 && std::isdigit(static_cast<unsigned char>(at[3]))
+                                      ? std::stoull(at.substr(3), &used) : 0;
+                if (used == 0 || used + 3 != at.size())
+                    throw std::runtime_error(path + ": expected at=<tick> in: " + line);
+                programs.back().commands.back().at = tick;
+            }
+        } else if (fixture && head == "WRITE") {
+            if (programs.empty())
+                throw std::runtime_error(path + ": WRITE before CASE");
+            std::string address, hex;
+            words >> address >> hex;
+            if (hex.empty() || hex.size() % 2 ||
+                !std::all_of(hex.begin(), hex.end(), [](unsigned char c) { return std::isxdigit(c); }))
+                throw std::runtime_error(path + ": expected whole hex bytes in: " + line);
+            std::vector<uint8_t> bytes(hex.size() / 2);
+            for (std::size_t i = 0; i < bytes.size(); ++i)
+                bytes[i] = uint8_t(std::stoul(hex.substr(2 * i, 2), nullptr, 16));
+            programs.back().writes.emplace_back(operand(address), std::move(bytes));
         }
     }
     return programs;
@@ -445,9 +501,12 @@ static std::string run(const Program &program, const char *mode, bool order,
         host.write_bytes(0x100000, data);
         host.write_bytes(0x200000, data);
     }
+    for (const auto &[address, bytes] : program.writes)
+        host.write_bytes(address, bytes);
 
     const bool sparse = std::strcmp(mode, "sparse") == 0;
     uint64_t id = 1;
+    Tick     at = 0;
     for (const Command &c : program.commands) {
         RawCommand raw;
         raw.command_id  = id++;
@@ -456,7 +515,9 @@ static std::string run(const Program &program, const char *mode, bool order,
             raw.instruction |= 1u << 14 | c.rd << 7;
         raw.rs1         = c.rs1;
         raw.rs2         = c.rs2;
-        host.issue(raw, sparse ? 1000 * (raw.command_id - 1) + 137 : 0);
+        if (c.at)
+            at = *c.at;   /* the host refuses a tick before the previous command's */
+        host.issue(raw, sparse ? 1000 * (raw.command_id - 1) + 137 : at);
     }
     host.run();
 

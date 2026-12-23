@@ -1,4 +1,8 @@
-"""Keep the fast-forward objects outside the (possibly read-only) source tree."""
+"""Keep the fast-forward objects outside the (possibly read-only) source tree.
+
+With FFG_RUNNER, the same objects (without the fast-forward shim) also link
+npu_trace_replay, so a design's replay gate and quick checks run the model the
+library carries."""
 import os
 from pathlib import Path
 
@@ -8,8 +12,14 @@ env = Environment(CCFLAGS=["-O3", "-fPIC"], CXXFLAGS=["-std=c++20"],
                   CPPPATH=["simulator/npu/include", "gem5/ext/softfloat"],
                   CPPDEFINES=["SOFTFLOAT_FAST_INT64"])
 Decider("MD5")
+sources = os.environ["FFG_SOURCES"].split()
 objects = [
     env.SharedObject(str(cache / f"{index}-{Path(src).stem}"), src)
-    for index, src in enumerate(os.environ["FFG_SOURCES"].split())
+    for index, src in enumerate(sources)
 ]
 Default(env.SharedLibrary(str(cache / "ffgemmini"), objects))
+if runner := os.environ.get("FFG_RUNNER", "").split():
+    model = [obj for obj, src in zip(objects, sources) if Path(src).name != "ffgemmini.cc"]
+    mains = [env.SharedObject(str(cache / f"runner-{index}-{Path(src).stem}"), src)
+             for index, src in enumerate(runner)]
+    Default(env.Program(str(cache / "npu_trace_replay"), model + mains))

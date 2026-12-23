@@ -97,6 +97,8 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
 
     auto data = std::make_shared<const GeneratedProfile>(std::move(additions));
     profile.construct = [data](DeviceHost &host, const NpuConfig &config, const ProfileTiming &timing) {
+        if (data->check)
+            data->check(config);
         return std::make_unique<GemminiDevice>(host, config, gemmini_timing(timing), data);
     };
     factory.add("gemmini@" + digest, std::move(profile));

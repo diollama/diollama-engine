@@ -52,6 +52,10 @@ def main() -> None:
         )
     if "workloads/llama/ffgemmini.cc" not in inputs:
         raise SystemExit("build-model.sh: missing ffgemmini.cc")
+    # A design's generated profile is the same one extra translation unit in every build.
+    for path in (npu / "CMakeLists.txt", root / "simulator/bridge/gem5/SConscript", root / "tools/build-model.sh"):
+        if "DIOLLAMA_PROFILE_CC" not in path.read_text(encoding="utf-8"):
+            raise SystemExit(f"{path}: no DIOLLAMA_PROFILE_CC hook for a generated profile")
     print(*inputs)
 
 

@@ -121,8 +121,12 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
         CACHE PATH "llama.cpp Gemmini golden command streams")
     file(GLOB gemmini_golden_files "${DIOLLAMA_GEMMINI_GOLDEN_DIR}/*.golden")
 
+    # A design build's generated profile.cc (one translation unit registering
+    # gemmini@<digest>), added as the gem5 bridge SConscript and tools/build-model.sh add it.
+    set(DIOLLAMA_PROFILE_CC "" CACHE FILEPATH "Generated Gemmini profile linked into npu_trace_replay")
+
     # Behaviour fingerprints: every model change must reproduce these exactly.
-    add_executable(npu_trace_replay tests/npu_trace_replay.cc)
+    add_executable(npu_trace_replay tests/npu_trace_replay.cc ${DIOLLAMA_PROFILE_CC})
     target_link_libraries(npu_trace_replay PRIVATE diollama_npu)
     add_test(NAME npu_trace_replay
              COMMAND npu_trace_replay --check

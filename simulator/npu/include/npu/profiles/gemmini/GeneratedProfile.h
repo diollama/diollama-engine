@@ -45,6 +45,8 @@ struct GeneratedProfile
     std::set<std::string> units;
     std::map<ProfileEdge, std::string> edges;  // insertion edge -> unit
     std::optional<MeshStage> mesh_to_acc;
+    /* Throws std::invalid_argument for a geometry the units were not compiled for. */
+    void (*check)(const NpuConfig &) = nullptr;
 };
 
 void register_generated(DeviceFactory &factory, const std::string &digest,
