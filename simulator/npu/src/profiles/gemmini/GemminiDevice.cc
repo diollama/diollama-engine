@@ -976,29 +976,44 @@ void GemminiDevice::apply_command(Slot &unit, ExecuteController::Writeback *out)
 
 bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out, const Work &before)
 {
+    const auto &stage = *additions_->mesh_to_acc;
     if (!out.pending) {
         out.completion.reset();
         apply_command(unit, &out);
         // Capture pass state before another in-flight pass changes the PE banks.
         out.os_delayed = execute_.os_delayed();
+        Tick commit = last_commit_;
         if (out.results.empty())
             out.completion = unit.seq;
         else {
-            last_commit_ = edge_after_cycles(additions_->mesh_to_acc->latency);
+            commit = edge_after_cycles(stage.latency);
+            const auto rows = stage.mode == MeshStage::WsRows ? out.results.front().rows : 1u;
+            // A short pass following a full pass cannot reuse its last row slot.
+            if (stage.mode == MeshStage::WsRows && commit <= last_commit_)
+                commit = last_commit_ + timing_.clock.period;
+            last_commit_ = commit + (rows - 1) * timing_.clock.period;
             const auto edge = additions_->edges.find({"mesh.resp", "acc.write"});
             if (edge != additions_->edges.end())
-                trace(UnitSpan{edge->second, now(), last_commit_, unit.q.command.command_id,
-                               unit.q.parent});
+                for (uint32_t i = 0; i < rows; ++i) {
+                    const Tick delta = i * timing_.clock.period;
+                    trace(UnitSpan{edge->second, commit + delta - stage.latency * timing_.clock.period, commit + delta,
+                                   unit.q.command.command_id, unit.q.parent});
+                }
         }
         // An output-free pass must not overtake an older PRELOAD tag.
-        if (last_commit_ > now()) {
+        if (commit > now()) {
             credit(unit.q, &*rs_.find(unit.seq), work_now() - before);
             out.pending = true;
-            unit.event = last_commit_;
+            unit.event = commit;
             return false;
         }
     }
-    execute_.commit(out, [&](const char *reason) { fault(unit, reason); });
+    if (!execute_.commit(out, [&](const char *reason) { fault(unit, reason); })) {
+        credit(unit.q, &*rs_.find(unit.seq), work_now() - before);
+        out.pending = true;
+        unit.event = edge_after_cycles(1);
+        return false;
+    }
     return true;
 }
 

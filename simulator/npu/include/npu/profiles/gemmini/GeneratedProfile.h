@@ -24,6 +24,7 @@ struct MeshStage
 {
     uint32_t latency = 0;
     void (*apply)(const MeshRow &) = nullptr;
+    enum Mode { Tile, WsRows } mode = Tile;
 };
 
 inline std::set<ProfileEdge> insertion_edges()

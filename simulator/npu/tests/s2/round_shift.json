@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "designId": "wv-des-d7d6fba96cfcd25d-659d5ba29f47187a19cbb3f8",
+  "name": "RoundShift",
+  "base": {"profile": "gemmini", "revision": "GemminiAisaV1", "parameters": {"dataflow": "both"}},
+  "isaRevision": {"base": "GemminiAisaV1", "class": "A", "compatibleWith": [], "revision": "GemminiAisaV1"},
+  "revision": {"layout": 0, "structural": 0},
+  "units": [{
+    "id": "wv-inst-d7d6fba96cfcd25d-6f357485da4d969caeaf0bc3",
+    "name": "RoundShift",
+    "ownership": "visual",
+    "ports": ["wv-port-d7d6fba96cfcd25d-51e2b2e673e8c86d5532c1c6", "wv-port-d7d6fba96cfcd25d-a71f5804ac79a4f9b13300b2"],
+    "behavior": "return saturate(input.round_shift_right(1), i32)",
+    "timing": {"latency": 3, "ii": 1, "source": "user"},
+    "when": "WS",
+    "state": [],
+    "uses": []
+  }],
+  "ports": [
+    {
+      "id": "wv-port-d7d6fba96cfcd25d-51e2b2e673e8c86d5532c1c6",
+      "unitId": "wv-inst-d7d6fba96cfcd25d-6f357485da4d969caeaf0bc3",
+      "name": "input", "direction": "input", "kind": "stream", "type": "auto", "role": "data"
+    },
+    {
+      "id": "wv-port-d7d6fba96cfcd25d-a71f5804ac79a4f9b13300b2",
+      "unitId": "wv-inst-d7d6fba96cfcd25d-6f357485da4d969caeaf0bc3",
+      "name": "output", "direction": "output", "kind": "stream", "type": "auto", "role": "data"
+    }
+  ],
+  "insertions": [{
+    "id": "wv-net-d7d6fba96cfcd25d-17a5e90961a8dd51e2f46674",
+    "edge": "mesh.resp",
+    "unitId": "wv-inst-d7d6fba96cfcd25d-6f357485da4d969caeaf0bc3",
+    "when": "always"
+  }],
+  "layout": {"nodes": [], "viewport": {"x": 0, "y": 0, "zoom": 1}},
+  "calibration": {},
+  "edges": [],
+  "emitters": [],
+  "commands": []
+}

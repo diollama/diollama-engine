@@ -210,18 +210,22 @@ static uint64_t output_row(const MatrixOperand &c, bool ws, uint32_t rows, uint3
     return c.address.row + (ws ? offset : rows - 1 - offset);
 }
 
+static bool repeated_acc(const MatrixOperand &c, uint32_t rows, uint16_t stride, uint32_t capacity)
+{
+    return c.address.is_acc && c.address.accumulate && c.rows > 1 && rows > 1 && stride % capacity == 0;
+}
+
 void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, const Tile &tile,
-                                   uint32_t rows, uint32_t shift)
+                                   uint32_t rows, uint32_t shift, uint32_t first)
 {
     if (c.address.garbage || !c.cols || !c.rows)
         return;
     if (tile.empty())
         return fault("mesh output depends on undefined PE contents");
-    if (c.address.is_acc && c.address.accumulate && c.rows > 1 && rows > 1 &&
-        exec_.c_stride % mem_.acc_rows() == 0)
+    if (repeated_acc(c, rows, exec_.c_stride, mem_.acc_rows()))
         return fault("consecutive mesh rows accumulate to the same ACC address");
     std::vector<int64_t> row(c.cols);
-    for (uint32_t counter = 0; counter < rows; ++counter) {
+    for (uint32_t counter = first; counter < rows; ++counter) {
         const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
         if (i >= c.rows)
             continue;
@@ -255,7 +259,9 @@ void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, c
 void ExecuteController::produce(const Slot &unit, const Fault &fault, Writeback *out,
                                 const MatrixOperand &c, Tile &&tile, uint32_t rows, uint32_t shift)
 {
-    if (!stage_ || !c.address.is_acc || c.address.garbage || !c.rows || !c.cols || tile.empty())
+    if (!stage_ || (stage_->mode == MeshStage::WsRows && !exec_.weight_stationary) ||
+        !c.address.is_acc || c.address.garbage || !c.rows || !c.cols || tile.empty() ||
+        (stage_->mode == MeshStage::WsRows && repeated_acc(c, rows, exec_.c_stride, mem_.acc_rows())))
         return write_tile(fault, c, tile, rows, shift);
 
     for (uint32_t counter = 0; counter < rows; ++counter) {
@@ -277,12 +283,23 @@ void ExecuteController::produce(const Slot &unit, const Fault &fault, Writeback 
         write_tile(fault, c, tile, rows, shift);
 }
 
-void ExecuteController::commit(Writeback &out, const Fault &fault)
+bool ExecuteController::commit(Writeback &out, const Fault &fault)
 {
-    for (const auto &r : out.results)
-        write_tile(fault, r.destination, r.tile, r.rows, r.shift);
+    if (stage_->mode == MeshStage::WsRows && !out.results.empty()) {
+        // WS produces one result per pass. Masked rows still carry the last tag.
+        const auto &r = out.results.front();
+        const uint32_t first = out.next_row++;
+        write_tile(fault, r.destination, r.tile, first + 1, r.shift, first);
+        if (out.next_row < r.rows)
+            return false;
+        out.next_row = 0;
+    } else {
+        for (const auto &r : out.results)
+            write_tile(fault, r.destination, r.tile, r.rows, r.shift);
+    }
     out.results.clear();
     out.pending = false;
+    return true;
 }
 
 void ExecuteController::do_preload(const Slot &unit, const Fault &fault, Writeback *out)
