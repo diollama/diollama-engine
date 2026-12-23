@@ -1,5 +1,19 @@
 # DioLlama engine
 
+This repository is the `engine/` gitlink in SoCmulator. It owns the C++
+model, gem5 bridge and pinned `gem5/`, SoC configs, fast-forward and
+segmentation tools, profiler and model build recipe. The parent owns
+Studio, runtime packaging and the separate `llama.cpp/diollama-sdk/`.
+Paths below are relative to this repository unless stated otherwise.
+
+Studio can use the builder's bundled sources or a local engine workspace.
+The design compiler emits a C++ profile, not HDL. It registers
+`gemmini@<designDigest>` alongside `gemmini`; selecting no design uses the
+original profile. Keep the profile name, `gem5.fast` and `libffgemmini.so`
+from one build together. Use its SDK header for guest extensions. Check
+`accelerator.json` for the selected build and ISA decision, not the stock
+report schema. Functional fast-forward is not a timing reference.
+
 Check out the pinned `gem5` submodule before building. Run these commands
 from the repository root to test the standalone model with CMake and Python 3:
 
