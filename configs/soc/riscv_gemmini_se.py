@@ -37,6 +37,7 @@ and --dio-exit-at ends simulation at a coordinator step or layer marker.
 
 import argparse
 import importlib.util
+import json
 import os
 import re
 import sys
@@ -104,7 +105,28 @@ def dio_preflight(binary: str, instrumentation: bool,
                            for key in config.CONFIG_FIELDS
                            if key not in fields})
             effective_npu = config.build_config(overrides=fields)
-        preflight.check(binary, instrumentation, effective_npu)
+        profile = str(gemmini.npu_profile)
+        if profile.startswith("gemmini@"):
+            # Use the build's gate-qualified record, not the ELF's revision
+            # or the structural digest in the profile name.
+            path = os.environ.get("DIOLLAMA_ACCELERATOR_BUILD")
+            if not path:
+                raise ValueError(f"{profile} requires DIOLLAMA_ACCELERATOR_BUILD (build.json)")
+            build = json.loads(Path(path).read_text())
+            if (not isinstance(build, dict) or build.get("status") != "built"
+                    or build.get("profile") != profile):
+                raise ValueError(f"accelerator build does not match {profile}")
+            record = build.get("preflight")
+            if not isinstance(record, dict) or not isinstance(record.get("isa"), dict):
+                raise ValueError("accelerator build is missing preflight.isa")
+            isa = preflight.npu_config.isa_record(record["isa"])
+            execution = preflight.check(binary, instrumentation, effective_npu, isa,
+                                        os.environ.get("DIOLLAMA_LEGACY_SHA256"))
+            # Studio owns the shared run snapshot. Concurrent gem5 workers
+            # each record the SDK decision in their own output directory.
+            preflight.record_execution(str(Path(m5.options.outdir) / "accelerator.json"), execution)
+        else:
+            preflight.check(binary, instrumentation, effective_npu)
         info = preflight.read_build_info(binary) if instrumentation else None
         return info["sdk_version"] if info else 0
     except (preflight.PreflightError, ValueError, OSError, StructError,
