@@ -38,7 +38,56 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
             if (mesh[i].sent > mesh[j].sent ||
                 (j < i && bank[i] >= 0 && bank[i] == bank[j] && mesh[i].sent == mesh[j].sent))
                 fire[i] = false;
+    if (shared_) {
+        reads_.expire(now);
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto &s = mesh[i];
+            const auto row = i == 2 ? reads.dim - 1 - s.sent : s.sent;
+            if (!fire[i] || row >= s.tile.rows || s.tile.address.garbage)
+                continue;
+            const auto addr = s.tile.address.row + row * (i ? 1 : reads.a_stride);
+            if (s.tile.address.is_acc) {
+                const auto port = acc(addr / acc_bank_rows_);
+                fire[i] = memory_.probe({now, port, PortAccess::Read, addr});
+                if (fire[i])
+                    reads_.reserve({now, port, PortAccess::Read, addr});
+            } else
+                reads_.reserve({now, spad(bank[i]), PortAccess::Read, addr});
+        }
+    }
     return fire;
+}
+
+void LocalPorts::store_granted(Tick now, const StoreRead &read)
+{
+    if (read.acc_bank < 0 && read.sp_bank < 0)
+        return;
+    reads_.expire(now);
+    const auto port = read.acc_bank >= 0 ? acc(read.acc_bank) : spad(read.sp_bank);
+    reads_.reserve({now, port, PortAccess::Read, read.row});
+}
+
+bool LocalPorts::read_acc(Tick now, uint32_t row)
+{
+    const auto port = acc(row / acc_bank_rows_);
+    const runtime::Reservation request{now, port, PortAccess::Read, row};
+    acc_writes_.expire(now, 2 * period_);
+    reads_.expire(now);
+    memory_.expire(now);
+    return reads_.probe(request) && !acc_writes_.last_write(port, row, now, 2 * period_) &&
+           acc_writes_.probe(request) && memory_.grant(request);
+}
+
+bool LocalPorts::write_spad(Tick now, uint32_t row)
+{
+    const runtime::Reservation request{now, spad(row / spad_bank_rows_), PortAccess::Write, row};
+    sp_writes_.expire(now);
+    reads_.expire(now);
+    memory_.expire(now);
+    if (!reads_.probe(request) || !sp_writes_.grant(request))
+        return false;
+    memory_.reserve(request);
+    return true;
 }
 
 bool LocalPorts::store_read_blocked(Tick now, const StoreRead &read, const StoreOccupancy &held) const
@@ -49,12 +98,16 @@ bool LocalPorts::store_read_blocked(Tick now, const StoreRead &read, const Store
     if (held.norm_entries >= held.sp_read_delay + 2 ||
         held.acc_held || held.sp_held >= held.sp_read_delay + 1)
         return true;
+    if (shared_ && read.sp_bank >= 0 &&
+        !memory_.probe({now, spad(read.sp_bank), PortAccess::Read, read.row}))
+        return true;
     if (read.acc_bank < 0)
         return false;
     // AccumulatorMem.scala:294-310,326-335: RMW owns the read port,
     // and neither pending write register forwards to the same row.
     const auto port = acc(read.acc_bank);
-    return !acc_writes_.probe({now, port, PortAccess::Read, read.row}) ||
+    return (shared_ && !memory_.probe({now, port, PortAccess::Read, read.row})) ||
+           !acc_writes_.probe({now, port, PortAccess::Read, read.row}) ||
            acc_writes_.last_write(port, read.row, now, 2 * period_);
 }
 

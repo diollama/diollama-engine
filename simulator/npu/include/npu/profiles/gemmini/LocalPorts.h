@@ -25,6 +25,10 @@ public:
     Tick reserve_dma_writes(Tick now, const Request &request);
     std::array<bool, 3> mesh_grants(Tick now, const MeshReadSet &reads);
     bool store_read_blocked(Tick now, const StoreRead &read, const StoreOccupancy &held) const;
+    void enable_memory_unit() { shared_ = true; }
+    void store_granted(Tick now, const StoreRead &read);
+    bool read_acc(Tick now, uint32_t row);
+    bool write_spad(Tick now, uint32_t row);
 
 private:
     Tick period_;
@@ -32,6 +36,8 @@ private:
     uint32_t spad_bank_rows_, acc_bank_rows_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     runtime::Reservations acc_writes_, sp_writes_;
+    bool shared_ = false;
+    runtime::Reservations reads_, memory_;
 };
 
 } /* namespace diollama::npu::gemmini */

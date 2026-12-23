@@ -33,6 +33,13 @@ inline std::set<ProfileEdge> insertion_edges()
             {"spad.read", "mesh.b"}, {"spad.read", "mesh.d"}};
 }
 
+struct MemoryStage
+{
+    uint8_t funct;
+    uint32_t dim, latency, entries, slots;
+    bool (*apply)(const int64_t *, const int64_t *, bool, int64_t *);
+};
+
 /* Additions only. The base command table and built-in units remain shared. */
 struct GeneratedProfile
 {
@@ -46,6 +53,7 @@ struct GeneratedProfile
     std::set<std::string> units;
     std::map<ProfileEdge, std::string> edges;  // insertion edge -> unit
     std::optional<MeshStage> mesh_to_acc;
+    std::optional<MemoryStage> memory;
     /* Throws std::invalid_argument for a geometry the units were not compiled for. */
     void (*check)(const NpuConfig &) = nullptr;
 };

@@ -100,6 +100,7 @@ struct Entry
     runtime::RowRange opa;             /* dst if opa_is_dst, else src  */
     runtime::RowRange opb;             /* second source                */
     bool     opa_is_dst = false;
+    runtime::RowRange opc{};           /* command-wide source row      */
     bool     issued     = false;
     bool     faulted    = false;
     Tick     earliest   = 0;           /* uncontended controller arrival */

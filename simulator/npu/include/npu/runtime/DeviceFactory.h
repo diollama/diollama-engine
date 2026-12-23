@@ -25,6 +25,13 @@ struct ProfileCapabilities
     std::set<ProfileEdge> edges{};
     std::set<Precision> precisions{};
     bool command_extensions = false;
+    // A command-only addition leaves every legacy event unchanged; its
+    // idle trace still declares a track. The base gate compares both.
+    struct AdditiveTrack {
+        uint32_t dim;
+        std::string name;
+    };
+    std::optional<AdditiveTrack> additive_track{};
 };
 
 /* The binary ABI supplies typed fields. Text options, when present, are

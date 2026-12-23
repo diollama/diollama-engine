@@ -95,6 +95,13 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
             throw std::invalid_argument("unknown edge unit: " + unit);
     }
 
+    if (additions.memory) {
+        const auto &m = *additions.memory;
+        if (!additions.descriptors.count(m.funct) || !m.apply || !m.entries || !m.slots || !m.latency)
+            throw std::invalid_argument("invalid generated memory stage");
+        if (additions.units.size() == 1 && !additions.mesh_to_acc && additions.edges.empty())
+            profile.capabilities.additive_track = {m.dim, additions.descriptors.at(m.funct).unit};
+    }
     auto data = std::make_shared<const GeneratedProfile>(std::move(additions));
     profile.construct = [data](DeviceHost &host, const NpuConfig &config, const ProfileTiming &timing) {
         if (data->check)

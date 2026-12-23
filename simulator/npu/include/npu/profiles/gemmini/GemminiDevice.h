@@ -61,6 +61,7 @@
 #include "npu/profiles/gemmini/LocalPorts.h"
 #include "npu/profiles/gemmini/LoopWsEmitter.h"
 #include "npu/profiles/gemmini/StoreController.h"
+#include "npu/runtime/Stream.h"
 
 namespace diollama::npu::gemmini
 {
@@ -208,6 +209,17 @@ private:
     void  retire_loop_child(uint64_t parent);
 
     void start_unit(Slot &unit);
+    struct MemoryPipe {
+        struct Pending {
+            runtime::Transaction row;
+            Tick start, ready;
+        };
+        std::vector<int64_t> scales;
+        std::deque<Pending> pending;
+        uint32_t sent = 0;
+    };
+    bool memory_step(Slot &unit, MemoryPipe &pipe);
+    std::vector<MemoryPipe> pipes_;
     bool start_dma(Slot &unit);
     void apply_command(Slot &unit, ExecuteController::Writeback *out = nullptr);
     void advance_mesh(Slot &unit);
@@ -257,7 +269,7 @@ private:
     enum class Priority { Feed, DReturn, Store, Unit };
     mutable Priority        selected_ = Priority::Feed;
     mutable size_t          selected_unit_ = 0;
-    Tick                    port_free_[3] = {0, 0, 0}; /* EX mesh issue    */
+    Tick                    port_free_[4] = {};
     DmaFabric dma_;
     struct StreamCounters {
         uint32_t bytes = 0, latency = 0;   /* external counters wrap at 32 bits */

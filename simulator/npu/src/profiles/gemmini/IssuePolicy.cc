@@ -20,10 +20,20 @@ bool IssuePolicy::conflicts(const Entry &newer, const Entry &older) const
 {
     if (serial_)
         return true;
+    // Memory commands have no implicit EX ordering. A destination can
+    // conflict with either source or the destination, in either direction.
+    if (newer.queue == Queue::Memory || older.queue == Queue::Memory) {
+        auto writes = [](const Entry &a, const Entry &b) {
+            return a.opa_is_dst && (a.opa.overlaps(b.opa) || a.opa.overlaps(b.opb) ||
+                                    a.opa.overlaps(b.opc));
+        };
+        return writes(newer, older) || writes(older, newer);
+    }
     if (newer.queue == older.queue)
         return false;
 
     switch (newer.queue) {
+    case Queue::Memory: break; // handled above
     case Queue::Load:
         return older.queue == Queue::Execute
                    ? newer.opa.overlaps(older.opa) || newer.opa.overlaps(older.opb)
@@ -61,15 +71,17 @@ static bool issuing(const std::vector<Slot> &units, Queue queue)
  * not completion (ReservationStation.scala:312,319,334,417-431).
  */
 void IssuePolicy::try_issue(Station &rs, std::vector<Slot> &units, Tick edge,
-                            const Tick (&port_free)[3], bool draining_store,
+                            const Tick (&port_free)[4], bool draining_store,
                             const ExecuteController &execute) const
 {
     if (serial_ && draining_store)
         return;
-    for (Queue queue : {Queue::Load, Queue::Execute, Queue::Store}) {
+    for (Queue queue : {Queue::Load, Queue::Execute, Queue::Store, Queue::Memory}) {
+        if (queue == Queue::Memory && !memory_)
+            break;
         for (auto it = rs.oldest_unissued(queue, rs.begin()); it != rs.end();
              it = rs.oldest_unissued(queue, std::next(it))) {
-            if (queue != Queue::Execute && issuing(units, queue))
+            if ((queue == Queue::Load || queue == Queue::Store) && issuing(units, queue))
                 break;
             const auto kind = command_spec(it->q.funct).kind;
             if (queue == Queue::Execute &&

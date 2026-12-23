@@ -60,10 +60,11 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       layout_(isa::LocalAddressLayout::from(config)),
       mem_(config, AccumulatePolicy::Wrap),
       store_(timing.clock, timing.sp_read_delay, timing.acc_scale_latency),
-      rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store}),
+      rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
+           additions_ && additions_->memory ? additions_->memory->entries : 0}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial,
                additions_ && additions_->mesh_to_acc ? &*additions_->mesh_to_acc : nullptr),
-      issue_(timing.serial, timing.ex_in_flight),
+      issue_(timing.serial, timing.ex_in_flight, additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
       local_ports_(timing.clock, config_)
 {
@@ -86,6 +87,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         // (COMPUTE and its PRELOAD) making up a mul_pre pass.
         {Queue::Execute, 2 * timing.ex_in_flight},
         {Queue::Store,   timing.store_commands_in_flight ? timing.store_commands_in_flight : dma_commands},
+        {Queue::Memory,  additions_ && additions_->memory ? additions_->memory->slots : 0},
     };
     for (const auto &[queue, count] : slots)
         for (uint32_t n = 0; n < count; ++n) {
@@ -97,6 +99,13 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         if (!additions_->mesh_to_acc->apply)
             throw std::invalid_argument("mesh output stage requires a row operation");
         writebacks_.resize(units_.size());
+    }
+    if (additions_ && additions_->memory) {
+        const auto &stage = *additions_->memory;
+        if (fp || stage.dim != config_.dim)
+            throw std::invalid_argument("ACC to SPAD unit requires its compiled DIM and int8");
+        local_ports_.enable_memory_unit();
+        pipes_.resize(stage.slots);
     }
 }
 
@@ -128,7 +137,11 @@ Accept GemminiDevice::accept(const RawCommand &command)
     if (functional_active_)
         return Accept::Stall;
     track_activity();
-    const auto decoded = gemmini::decode(command);
+    auto decoded = gemmini::decode(command);
+    if (decoded.status == DecodeStatus::UnknownFunct && additions_ && additions_->memory &&
+        command.funct7() == additions_->memory->funct)
+        decoded.status = isa::valid_registers(command) && !command.xd()
+                             ? DecodeStatus::Ok : DecodeStatus::BadFraming;
     if (decoded.status != DecodeStatus::Ok) {
         raise_fault(command.command_id, decode_reason(decoded.status));
         return Accept::Accepted;           /* dropped: no hardware reaction modeled */
@@ -447,7 +460,11 @@ void GemminiDevice::run_functional(std::optional<Queued> first)
             submit_functional_dma(unit);
             return;
         }
-        apply_command(unit);
+        if (additions_ && additions_->memory && q.command.funct7() == additions_->memory->funct) {
+            MemoryPipe pipe;
+            while (!memory_step(unit, pipe)) {}
+        } else
+            apply_command(unit);
         retire_functional(unit, work_now() - before);
     }
     functional_active_ = false;
@@ -717,6 +734,12 @@ void GemminiDevice::finish_write_packet(const Queued &q, const Chunk &c, uint64_
 
 Entry GemminiDevice::make_entry(const Queued &q) const
 {
+    if (additions_ && additions_->memory && q.command.funct7() == additions_->memory->funct) {
+        const MemoryOperands m(q.command);
+        return {0, q, Queue::Memory, {true, false, m.dst, m.dst + m.rows},
+                {true, true, m.src, m.src + m.rows}, true,
+                {true, true, m.scale, m.scale + 1}};
+    }
     const auto fp = evaluate_footprint(command_spec(q.funct), q.command, allocation_,
                                        footprint_context());
     return {0, q, fp.queue, fp.opa, fp.opb, fp.opa_is_dst};
@@ -855,6 +878,10 @@ void GemminiDevice::start_unit(Slot &unit)
     unit.cur = Current{};
     const Queued &q = unit.q;
     trace_command(q, Stage::Issued);
+    if (unit.queue == Queue::Memory) {
+        schedule_finish(unit, 0);
+        return;
+    }
     const Work before = work_now();
     if (start_dma(unit)) {
         credit(q, &*rs_.find(unit.seq), work_now() - before);   /* MVOUT reads its rows now */
@@ -905,6 +932,8 @@ void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted,
     const CommandSpec &id = command_spec(q.funct);
     CommandEvent e{0, q.command.command_id, q.command.hart_id, id.name,
                    id.unit, stage, faulted, q.parent, q.command.post_tick};
+    if (additions_ && additions_->memory && q.command.funct7() == additions_->memory->funct)
+        e.name = additions_->descriptors.at(q.command.funct7()).name.c_str();
     e.macs        = work.macs;
     e.spad_reads  = work.spad_reads;
     e.spad_writes = work.spad_writes;
@@ -1017,13 +1046,90 @@ bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out,
     return true;
 }
 
+/* One scale fetch, then one row per available edge. Backpressure freezes
+ * the pipeline, including the last row's retirement tag. Functional mode
+ * uses exactly the same reads, arithmetic, faults and writes without waits. */
+bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
+{
+    const auto &stage = *additions_->memory;
+    const auto &cmd = unit.q.command;
+    const MemoryOperands m(cmd);
+    const bool timed = !functional_active_;
+    if (timed)
+        unit.event = edge_after_cycles(1);
+    if (pipe.scales.empty()) {
+        if (!m.rows || m.src + m.rows > mem_.acc_rows() || m.scale >= mem_.acc_rows() ||
+            m.dst + m.rows > mem_.spad_rows() || (cmd.rs2 >> 49)) {
+            fault(unit, "REQUANT invalid operands");
+            return true;
+        }
+        if (timed && !local_ports_.read_acc(now(), m.scale))
+            return false;
+        pipe.scales.resize(stage.dim);
+        mem_.read_acc(m.scale, pipe.scales.data());
+        for (auto &bits : pipe.scales) {
+            bits = uint32_t(bits);
+            if ((bits & 0x7f800000) == 0x7f800000) {
+                fault(unit, "REQUANT non-finite scale");
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!pipe.pending.empty() && pipe.pending.front().ready <= now()) {
+        const auto &head = pipe.pending.front();
+        const auto &row = head.row;
+        if (timed && !local_ports_.write_spad(now(), row.destination))
+            return false;
+        mem_.write_spad(row.destination, row.payload.data(), stage.dim);
+        if (timed)
+            trace(UnitSpan{additions_->descriptors.at(stage.funct).unit, head.start, now(),
+                           cmd.command_id, row.parent_id});
+        const auto completion = row.completion_tag;
+        pipe.pending.pop_front();
+        if (completion)
+            return true;
+    }
+    if (pipe.sent == m.rows) {
+        if (timed)
+            unit.event = std::max(unit.event, pipe.pending.front().ready);
+        return false;
+    }
+    const auto src = m.src + pipe.sent;
+    if (timed && !local_ports_.read_acc(now(), src))
+        return false;
+    runtime::Transaction row;
+    row.payload.resize(stage.dim);
+    row.lane_mask.assign(stage.dim, true);
+    row.destination = m.dst + pipe.sent;
+    row.sequence = unit.seq;
+    row.parent_id = unit.q.parent;
+    row.last = ++pipe.sent == m.rows;
+    if (row.last)
+        row.completion_tag = unit.seq;
+    mem_.read_acc(src, row.payload.data());
+    if (stage.apply(row.payload.data(), pipe.scales.data(), m.relu, row.payload.data())) {
+        fault(unit, "REQUANT non-finite operand");
+        return true;
+    }
+    pipe.pending.push_back({std::move(row), now(), timed ? edge_after_cycles(stage.latency) : now()});
+    return false;
+}
+
 void GemminiDevice::finish_unit(Slot &unit)
 {
     const Queued   q   = unit.q;
     const uint64_t seq = unit.seq;
     const Work before = work_now();
     auto *out = unit.queue == Queue::Execute && !writebacks_.empty() ? &writebacks_[selected_unit_] : nullptr;
-    if (!out)
+    if (unit.queue == Queue::Memory) {
+        auto &pipe = pipes_[selected_unit_ - (units_.size() - pipes_.size())];
+        if (!memory_step(unit, pipe)) {
+            credit(q, &*rs_.find(seq), work_now() - before);
+            return;
+        }
+        pipe = MemoryPipe{};
+    } else if (!out)
         apply_command(unit);
     else if (!finish_staged(unit, *out, before))
         return;
@@ -1176,6 +1282,8 @@ void GemminiDevice::dma_edge(Slot &unit)
         } else if (read ? (!reader.owner || x.zero_fill) : store_ready) {
             const bool last_block = ++x.requests_sent % x.requests_per_row == 0;
             if (!read) {
+                if (!pipes_.empty())
+                    local_ports_.store_granted(now(), request);
                 store_.enqueue(unit, now(), acc_bank, sp_bank, last_block);
             } else if (last_block && !x.zero_fill) {
                 dma_.begin_read(unit);

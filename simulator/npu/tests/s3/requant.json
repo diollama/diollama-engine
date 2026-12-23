@@ -1,0 +1,211 @@
+{
+  "base": {
+    "parameters": {},
+    "profile": "gemmini",
+    "revision": "GemminiAisaV1"
+  },
+  "calibration": {
+    "REQUANT": "modified-unverified"
+  },
+  "commands": [
+    {
+      "class": "C",
+      "fields": [
+        {
+          "low": 0,
+          "name": "src",
+          "reg": "rs1",
+          "width": 32
+        },
+        {
+          "low": 32,
+          "name": "scale",
+          "reg": "rs1",
+          "width": 32
+        },
+        {
+          "low": 0,
+          "name": "dst",
+          "reg": "rs2",
+          "width": 32
+        },
+        {
+          "low": 32,
+          "name": "rows",
+          "reg": "rs2",
+          "width": 16
+        },
+        {
+          "low": 48,
+          "name": "relu",
+          "reg": "rs2",
+          "width": 1
+        }
+      ],
+      "footprint": {
+        "reads": [
+          {
+            "memory": "acc",
+            "row": "src",
+            "rows": "rows"
+          },
+          {
+            "memory": "acc",
+            "row": "scale",
+            "rows": 1
+          }
+        ],
+        "writes": [
+          {
+            "memory": "spad",
+            "row": "dst",
+            "rows": "rows"
+          }
+        ]
+      },
+      "funct7": 31,
+      "id": "wv-mdef-31e7910d6038905c-14727c64a5b32fea85b3a9d4",
+      "name": "REQUANT",
+      "program": {
+        "count": "rows",
+        "kind": "stream",
+        "stages": [
+          {
+            "endpoint": "acc.read",
+            "row": "src"
+          },
+          {
+            "unit": "wv-inst-31e7910d6038905c-e6ab718736f5e745f1b38698"
+          },
+          {
+            "endpoint": "spad.write",
+            "row": "dst"
+          }
+        ]
+      },
+      "rejects": [
+        {
+          "kind": "outside",
+          "memory": "acc",
+          "row": "src",
+          "rows": "rows"
+        },
+        {
+          "kind": "outside",
+          "memory": "acc",
+          "row": "scale",
+          "rows": 1
+        },
+        {
+          "kind": "outside",
+          "memory": "spad",
+          "row": "dst",
+          "rows": "rows"
+        }
+      ]
+    }
+  ],
+  "designId": "wv-des-31e7910d6038905c-734ee05c9e51744873e527e0",
+  "edges": [
+    {
+      "channel": {
+        "depth": 0,
+        "kind": "comb"
+      },
+      "from": "acc.read",
+      "id": "wv-conn-31e7910d6038905c-6505d2b448669dd93b788f77",
+      "to": "wv-port-31e7910d6038905c-e37cf9ff106f982324c67dca"
+    },
+    {
+      "channel": {
+        "depth": 0,
+        "kind": "comb"
+      },
+      "from": "wv-port-31e7910d6038905c-cf842e6f819c47321c11fc69",
+      "id": "wv-conn-31e7910d6038905c-e1bf97e138b27bcf5ba516c2",
+      "to": "spad.write"
+    }
+  ],
+  "emitters": [],
+  "insertions": [],
+  "isaRevision": {
+    "base": "GemminiAisaV1",
+    "revision": "GemminiAisaV1@2ddfa6342078e37d9a2e52ac5c698c6e1e15e42e8c340330bd999183264b8589",
+    "class": "C",
+    "compatibleWith": []
+  },
+  "layout": {
+    "nodes": [],
+    "viewport": {
+      "x": 0,
+      "y": 0,
+      "zoom": 1
+    }
+  },
+  "name": "Requant",
+  "ports": [
+    {
+      "direction": "input",
+      "id": "wv-port-31e7910d6038905c-e37cf9ff106f982324c67dca",
+      "kind": "memory",
+      "name": "x",
+      "role": "data",
+      "type": "auto",
+      "unitId": "wv-inst-31e7910d6038905c-e6ab718736f5e745f1b38698"
+    },
+    {
+      "direction": "output",
+      "id": "wv-port-31e7910d6038905c-cf842e6f819c47321c11fc69",
+      "kind": "memory",
+      "name": "output",
+      "role": "data",
+      "type": "i8",
+      "unitId": "wv-inst-31e7910d6038905c-e6ab718736f5e745f1b38698"
+    },
+    {
+      "direction": "input",
+      "id": "wv-port-31e7910d6038905c-505e4816c94667cabc2c5d17",
+      "kind": "config",
+      "name": "scale",
+      "role": "acc.read",
+      "type": "fp32",
+      "unitId": "wv-inst-31e7910d6038905c-e6ab718736f5e745f1b38698"
+    },
+    {
+      "direction": "input",
+      "id": "wv-port-31e7910d6038905c-1c12692c8278a3baa97efe64",
+      "kind": "config",
+      "name": "relu",
+      "role": "data",
+      "type": "bool",
+      "unitId": "wv-inst-31e7910d6038905c-e6ab718736f5e745f1b38698"
+    }
+  ],
+  "revision": {
+    "layout": 0,
+    "structural": 0
+  },
+  "schemaVersion": 1,
+  "units": [
+    {
+      "behavior": "y = saturate(convert(x, fp32) * scale, i8)\nreturn max(y, 0) if self.cfg.relu else y",
+      "id": "wv-inst-31e7910d6038905c-e6ab718736f5e745f1b38698",
+      "name": "Requant",
+      "ownership": "visual",
+      "ports": [
+        "wv-port-31e7910d6038905c-e37cf9ff106f982324c67dca",
+        "wv-port-31e7910d6038905c-cf842e6f819c47321c11fc69",
+        "wv-port-31e7910d6038905c-505e4816c94667cabc2c5d17",
+        "wv-port-31e7910d6038905c-1c12692c8278a3baa97efe64"
+      ],
+      "state": [],
+      "timing": {
+        "ii": 1,
+        "latency": 3,
+        "source": "user"
+      },
+      "uses": [],
+      "when": "auto"
+    }
+  ]
+}

@@ -35,7 +35,7 @@ def gates(profile: str, log: BinaryIO) -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     for name, order in (("replay", ()), ("replay-order", ("--order",))):
         baseline = TESTS / "replay" / f"baseline{'-order' if order else ''}.sha256"
-        argv = [str(CACHE / "ff/npu_trace_replay"), "--profile", profile, *order, "--check", str(baseline),
+        argv = [str(CACHE / "ff/npu_trace_replay"), "--profile", profile, *order, "--check-base", str(baseline),
                 *streams]
         done = subprocess.run(argv, capture_output=True, text=True)
         said = (done.stdout + done.stderr).strip()

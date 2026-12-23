@@ -580,6 +580,13 @@ int main(int argc, char **argv)
             for (auto &p : golden_programs(argv[i]))
                 programs.push_back(std::move(p));
 
+        // --check remains the full raw fingerprint (including T and S).
+        // --check-base additionally verifies a command-only design against
+        // the base on every supported geometry. Out-of-domain FP and other
+        // DIM cases still run against the original base digests.
+        const auto &track = DeviceFactory::instance().profile(profile).capabilities.additive_track;
+        const bool additive = action == "--check-base" && track.has_value();
+        size_t compared = 0;
         std::map<std::string, std::string> digests;
         std::vector<const char *> modes{"timed", "serial", "functional"};
         if (order)
@@ -594,7 +601,14 @@ int main(int argc, char **argv)
                     }
                     continue;
                 }
-                digests[name] = sha256(run(p, mode, order, profile));
+                const auto base = run(p, mode, order, additive ? "gemmini" : profile);
+                if (additive && !p.config.is_float() && p.config.dim == track->dim) {
+                    const auto expected = "T 0 6 " + track->name + " 0\n" + base;
+                    if (run(p, mode, order, profile) != expected)
+                        throw std::runtime_error("additive profile differs: " + name);
+                    ++compared;
+                }
+                digests[name] = sha256(base);
             }
         if (action == "--dump") {
             std::cerr << "no case " << target << "\n";
@@ -608,7 +622,12 @@ int main(int argc, char **argv)
             std::cout << "REPLAY_WRITTEN " << digests.size() << "\n";
             return 0;
         }
-        if (action != "--check")
+        if (additive) {
+            if (!compared)
+                throw std::runtime_error("no replay cases for this command geometry");
+            std::cout << "ADDITIVE_MATCH " << compared << " DIM " << track->dim << " int8\n";
+        }
+        if (action != "--check" && action != "--check-base")
             throw std::runtime_error("unknown action " + action);
 
         std::ifstream in(target);
