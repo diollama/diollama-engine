@@ -93,6 +93,11 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
     add_executable(npu_requant tests/s3/standalone.cc tests/s3/profile.cc)
     target_link_libraries(npu_requant PRIVATE diollama_npu)
     add_test(NAME npu_requant COMMAND npu_requant)
+    add_executable(npu_time_skipping tests/npu_time_skipping.cc tests/s3/profile.cc)
+    # Inspect in-flight rows and calendars without adding runtime debug hooks.
+    target_compile_options(npu_time_skipping PRIVATE -fno-access-control)
+    target_link_libraries(npu_time_skipping PRIVATE diollama_npu)
+    add_test(NAME npu_time_skipping COMMAND npu_time_skipping)
 
     add_executable(npu_device_profile tests/npu_device_profile.cc tests/test_profile.cc)
     target_link_libraries(npu_device_profile PRIVATE diollama_npu)
