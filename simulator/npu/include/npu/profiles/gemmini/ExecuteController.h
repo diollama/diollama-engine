@@ -30,9 +30,10 @@ public:
     };
 
     ExecuteController(const NpuConfig &config, LocalMemory &mem, const isa::LocalAddressLayout &layout,
-                      const Station &rs, uint32_t min_rows, bool serial, const MeshStage *stage = nullptr)
+                      const Station &rs, uint32_t min_rows, bool serial, const GeneratedProfile *profile)
         : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial),
-          stage_(stage) {}
+          stage_(profile && profile->mesh_to_acc ? &*profile->mesh_to_acc : nullptr),
+          inputs_(profile ? &profile->spad_to_mesh : nullptr) {}
 
     bool weight_stationary() const noexcept { return exec_.weight_stationary; }
     uint64_t macs_total() const noexcept { return macs_; }
@@ -46,6 +47,7 @@ public:
     void start_compute(Slot &unit);
     /* Advance one nonempty mesh pass by one edge; true on the last input. */
     bool mesh_edge(Current &x, Tick now, LocalPorts &ports) const;
+    const InputStage *input_stage(unsigned port, const isa::MatrixOperand &tile) const;
 
     /* Report each fault synchronously, including a drain that continues to update state. */
     using Fault = std::function<void(const char *)>;
@@ -112,7 +114,8 @@ private:
         uint16_t c_stride          = 0;
     };
 
-    bool read_tile(const Fault &fault, isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile);
+    bool read_tile(const Fault &fault, isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile,
+                   const Slot &unit, unsigned port, bool inserted = false);
     Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
     const Entry *overlapping_preload(const Slot &unit, const isa::MatrixOperand &tag) const;
     void produce(const Slot &unit, const Fault &fault, Writeback *out, const isa::MatrixOperand &c,
@@ -127,6 +130,7 @@ private:
     uint32_t min_rows_;
     bool serial_;
     const MeshStage *stage_;
+    const InputStages *inputs_;
 
     ExecState                exec_;
     std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */

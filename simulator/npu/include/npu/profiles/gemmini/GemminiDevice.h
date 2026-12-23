@@ -266,6 +266,9 @@ private:
     std::vector<Slot>       units_;
     std::vector<ExecuteController::Writeback> writebacks_;  /* staged profiles only, by slot */
     Tick                    last_commit_ = 0;
+    Tick                    next_input_ = 0; // next free skew edge, after input pipelines
+    const std::string       *input_tracks_[3] = {};
+    bool                    staged_inputs_ = false;
     enum class Priority { Feed, DReturn, Store, Unit };
     mutable Priority        selected_ = Priority::Feed;
     mutable size_t          selected_unit_ = 0;

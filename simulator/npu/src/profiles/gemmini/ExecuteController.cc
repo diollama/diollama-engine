@@ -152,9 +152,21 @@ void ExecuteController::configure(const RawCommand &cmd, const Fault &fault)
 
 /* ---- PRELOAD / COMPUTE ----------------------------------------------------- */
 
+const InputStage *ExecuteController::input_stage(unsigned port, const MatrixOperand &tile) const
+{
+    if (!inputs_ || tile.address.is_acc || tile.address.garbage || !tile.rows || !tile.cols)
+        return nullptr;
+    const auto &stage = (*inputs_)[port];
+    if (!stage || (stage->guard == InputStage::WS && !exec_.weight_stationary) ||
+                  (stage->guard == InputStage::OS && exec_.weight_stationary))
+        return nullptr;
+    return &*stage;
+}
+
 /* Command dimensions are logical. EX swaps the physical read dimensions
  * before zero-padding; the OS array consumes A down columns by default. */
-bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool transpose, uint16_t stride, Tile &tile)
+bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool transpose, uint16_t stride, Tile &tile,
+                                  const Slot &unit, unsigned port, bool inserted)
 {
     const uint32_t dim = config_.dim;
     tile.assign(std::size_t(dim) * dim, 0);
@@ -166,8 +178,12 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
         fault("mesh input larger than DIM");
         return false;
     }
+    const auto *stage = inserted ? nullptr : input_stage(port, m);
     std::vector<int64_t> row(dim);
-    for (uint32_t i = 0; i < m.rows; ++i) {
+    for (uint32_t index = 0; index < m.rows; ++index) {
+        // D feeds bottom first. Transform physical SPAD rows after deciding
+        // the transpose, before scattering into the zero-padded PE tile.
+        const uint32_t i = stage && port == 2 ? m.rows - 1 - index : index;
         const uint64_t address = m.address.row + uint64_t(i) * stride;
         if (m.address.is_acc) {
             /* EX always requests the small result, even with read_full set.
@@ -183,6 +199,11 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
             }
         } else {
             mem_.read_spad(address % mem_.spad_rows(), row.data());
+            if (stage) {
+                const bool last = index + 1 == m.rows;
+                stage->apply({row.data(), m.cols, m.address, unit.seq, unit.q.parent,
+                              last, last ? std::optional{unit.seq} : std::nullopt});
+            }
         }
         for (uint32_t j = 0; j < m.cols; ++j)
             tile[transpose ? j * dim + i : i * dim + j] = row[j];
@@ -314,7 +335,7 @@ void ExecuteController::do_preload(const Slot &unit, const Fault &fault, Writeba
     if (!c.address.garbage && (c.rows > config_.dim || c.cols > config_.dim))
         return fault("mesh output larger than DIM");
     Tile next;
-    if (!read_tile(fault, d, ws && exec_.b_transpose, 1, next))
+    if (!read_tile(fault, d, ws && exec_.b_transpose, 1, next, unit, 2))
         return;
 
     /* Back-to-back PRELOADs are two single-preload passes, not a queue
@@ -324,7 +345,7 @@ void ExecuteController::do_preload(const Slot &unit, const Fault &fault, Writeba
         if (exec_.a_transpose) {
             /* The transposer prefetched this command's rs1 as the A operand. */
             Tile a;
-            if (!read_tile(fault, d, true, exec_.a_stride, a))
+            if (!read_tile(fault, d, true, exec_.a_stride, a, unit, 0))
                 return;
             /* rows(A) x cols(A) x cols(B): A is rs1 read transposed. */
             if (!d.address.garbage && !held_.empty())
@@ -422,23 +443,23 @@ void ExecuteController::do_compute(const Slot &unit, bool flip, const Fault &fau
     preload_.reset();
 
     Tile av, bv;
-    if (!read_tile(fault, a, exec_.a_transpose, exec_.a_stride, av) ||
-        !read_tile(fault, b, !ws && exec_.b_transpose, 1, bv))
+    const bool zero_a = !tag && (ws ? exec_.a_transpose : !exec_.a_transpose);
+    const bool zero_b = !tag && !ws && exec_.b_transpose;
+    if (!read_tile(fault, a, exec_.a_transpose, exec_.a_stride, av, unit, 0, zero_a) ||
+        !read_tile(fault, b, !ws && exec_.b_transpose, 1, bv, unit, 1, zero_b))
         return;
     /* A single multiply cannot feed an operand through the transposer
      * in the same pass. Without a preload the previous single multiply
      * fed zeros to that input (ExecuteController.scala:895-898). */
-    if (!tag && (ws ? exec_.a_transpose : !exec_.a_transpose))
+    if (zero_a)
         std::fill(av.begin(), av.end(), 0);
     else if (a.address.garbage && a.rows && a.cols)
         av.clear();  /* dataA has no accumulate_zeros mux (EX:832-838) */
-    const bool zero_b = !tag && !ws && exec_.b_transpose;
     if (zero_b)
         std::fill(bv.begin(), bv.end(), 0);
     /* Useful MACs: rows(A) x K x N, K = cols(A), N = the B operand's
      * columns (WS: the weight tile its PRELOAD loaded; OS: rs2). None
      * when an input is garbage or zero-filled; padding never counts. */
-    const bool zero_a = !tag && (ws ? exec_.a_transpose : !exec_.a_transpose);
 
     if (flip) {
         held_.swap(incoming_);

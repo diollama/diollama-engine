@@ -709,7 +709,7 @@ static void counters_respond_and_snapshot()
 }
 
 /* Records every trace event; replays them into another sink. */
-struct Recorder final : TraceSink
+struct Recorder : TraceSink
 {
     std::vector<CommandEvent> commands;
     std::vector<MemoryEvent>  memory_events;
@@ -2968,6 +2968,101 @@ static void mesh_compute_retirement()
     }
 }
 
+static void mesh_inputs()
+{
+    struct InputTrace final : Recorder {
+        std::vector<Tick> starts;
+        void span(const UnitSpan &s) override
+        {
+            CHECK(s.unit == "Input" && s.end - s.begin == 3000);
+            starts.push_back(s.begin);
+        }
+    };
+    static Matrix seen;
+    static bool negate;
+    static unsigned tags;
+    const char *ports[] = {"mesh.a", "mesh.b", "mesh.d"};
+    for (unsigned port = 0; port < 3; ++port)
+    for (bool ws : {false, true})
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool ta = ws ? mode == 1 : mode != 0;
+        const bool tb = mode == 2;
+        const Matrix a = {{0, 0, 0}, {2, -3, 4}};
+        const Matrix b = {{0, 0, 0, 0}, {3, -2, 1, 4}, {5, 6, -7, 8}};
+        const Matrix d = {{0, 0, 0, 0}, {1, 2, 3, 4}};
+        const Matrix ap = ta ? transpose(a) : a, bp = tb ? transpose(b) : b;
+        Matrix expected = port == 0 ? ap : (port == 2) == ws ? bp : d;
+        if (port == 2)
+            std::reverse(expected.begin(), expected.end());
+        Tick base = 0;
+        for (int op : {0, 1, 2}) {
+            seen.clear();
+            tags = 0;
+            negate = op == 2;
+            auto profile = std::make_shared<GeneratedProfile>();
+            profile->units.insert("Input");
+            profile->edges[{"spad.read", ports[port]}] = "Input";
+            profile->spad_to_mesh[port] = InputStage{3, [](const MeshRow &row) {
+                CHECK(!row.destination.garbage && !row.destination.is_acc);
+                CHECK(row.last == row.completion.has_value());
+                if (row.last) {
+                    CHECK(*row.completion == row.sequence);
+                    ++tags;
+                }
+                seen.emplace_back(row.payload, row.payload + row.lanes);
+                if (negate)
+                    for (unsigned i = 0; i < row.lanes; ++i)
+                        row.payload[i] = -row.payload[i];
+            }};
+            Rig r(gemmini_d16(), timing(16), 65536, 100, op ? profile : nullptr);
+            InputTrace trace;
+            r.device.set_trace(&trace);
+            r.config_ld(0, 16);
+            for (const auto &[addr, tile] : std::map<unsigned, Matrix>{{0, ap}, {4096, bp}, {8192, d}}) {
+                store(r.host, addr + 1024, 16, tile, 1);
+                r.mvin(addr + 1024, spad(addr), tile.front().size(), tile.size());
+            }
+            r.cmd(0, FP32_ONE << 32 | 1u << 16 | unsigned(tb) << 9 | unsigned(ta) << 8 |
+                     unsigned(ws) << 2, 1ull << 48);
+            const auto pre = r.next_id;
+            r.preload(ws ? 4096 : 8192, 4, ws ? 3 : 2, acc(0), 4, 2);
+            r.compute(true, 0, 3, 2, ws ? 8192 : 4096, 4, ws ? 2 : 3);
+            r.run_clean();
+            Matrix product = gemm(a, b);
+            const bool bias = port == (ws ? 1u : 2u);
+            for (unsigned i = 0; i < 2; ++i) {
+                int64_t result[16];
+                r.device.local_memory().read_acc(i, result, false);
+                for (unsigned j = 0; j < 4; ++j)
+                    CHECK(result[j] == (negate && !bias ? -1 : 1) * product[i][j] +
+                                       (negate && bias ? -1 : 1) * d[i][j]);
+            }
+            const Tick tick = event_tick(trace, pre + 1, Stage::Retired);
+            CHECK(event_tick(trace, pre, Stage::Retired) == tick);
+            if (!op) {
+                base = tick;
+                continue;
+            }
+            CHECK(seen == expected && tags == 1);
+            CHECK(trace.starts.size() == expected.size());
+            for (unsigned i = 0; i < trace.starts.size(); ++i)
+                CHECK(trace.starts[i] == trace.starts.front() + i * 1000);
+            CHECK(tick == base + 3000);
+
+            // Nonzero dimensions do not turn a garbage address into data.
+            Rig empty(gemmini_d16(), timing(16), 4096, 100, profile);
+            InputTrace bypass;
+            empty.device.set_trace(&bypass);
+            seen.clear();
+            empty.config_ex();
+            empty.preload(GARBAGE, 4, 3, GARBAGE, 4, 2);
+            empty.compute(true, GARBAGE, 3, 2, GARBAGE, 4, 2);
+            empty.run_clean();
+            CHECK(seen.empty() && bypass.starts.empty());
+        }
+    }
+}
+
 static void mesh_writeback()
 {
     enum class Path { Compute, ConsecutivePreload, DelayedOS };
@@ -3276,6 +3371,10 @@ static void run_case(const char *name, void (*body)())
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "--mesh-inputs") {
+        run_case("mesh_inputs", mesh_inputs);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mesh-writeback") {
         run_case("mesh_writeback", mesh_writeback);
         return 0;

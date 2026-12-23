@@ -62,8 +62,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       store_(timing.clock, timing.sp_read_delay, timing.acc_scale_latency),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
-      execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial,
-               additions_ && additions_->mesh_to_acc ? &*additions_->mesh_to_acc : nullptr),
+      execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
       issue_(timing.serial, timing.ex_in_flight, additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
       local_ports_(timing.clock, config_)
@@ -95,6 +94,19 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
             u.queue = queue;
             units_.push_back(u);
         }
+    if (additions_) {
+        const char *ports[] = {"mesh.a", "mesh.b", "mesh.d"};
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto &stage = additions_->spad_to_mesh[i];
+            if (!stage)
+                continue;
+            const auto edge = additions_->edges.find({"spad.read", ports[i]});
+            if (!stage->apply || edge == additions_->edges.end())
+                throw std::invalid_argument("mesh input requires a row operation and track");
+            input_tracks_[i] = &edge->second;
+            staged_inputs_ = true;
+        }
+    }
     if (additions_ && additions_->mesh_to_acc) {
         if (!additions_->mesh_to_acc->apply)
             throw std::invalid_argument("mesh output stage requires a row operation");
@@ -912,15 +924,42 @@ void GemminiDevice::start_unit(Slot &unit)
 void GemminiDevice::advance_mesh(Slot &unit)
 {
     auto &x = unit.cur;
+    const auto tail = uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_);
     if (!x.mesh_rows) { // PRELOAD consumed on preceding mul_pre
-        schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_));
+        schedule_finish(unit, tail);
+        if (staged_inputs_)
+            unit.event = std::max(unit.event, next_input_ + tail * timing_.clock.period);
         return;
     }
+    const uint32_t before[] = {x.mesh[0].sent, x.mesh[1].sent, x.mesh[2].sent};
     const bool done = execute_.mesh_edge(x, now(), local_ports_);
     port_free_[int(Queue::Execute)] = edge_after_cycles(1);
-    if (done)
-        schedule_finish(unit, uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_ + 1));
-    else {
+    if (staged_inputs_) {
+        // SRAM arbitration stays upstream. Parallel streams join at skew;
+        // bypass rows cannot overtake an older row, even across passes.
+        Tick ready = now();
+        bool advanced = false;
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto &input = x.mesh[i];
+            if (input.sent == before[i])
+                continue;
+            advanced = true;
+            const auto *stage = execute_.input_stage(i, input.tile);
+            const auto row = i == 2 ? config_.dim - 1 - before[i] : before[i];
+            if (!stage || row >= input.tile.rows)
+                continue;
+            const Tick end = edge_after_cycles(stage->latency);
+            ready = std::max(ready, end);
+            trace(UnitSpan{*input_tracks_[i], now(), end, unit.q.command.command_id, unit.q.parent});
+        }
+        if (advanced)
+            next_input_ = std::max(ready, next_input_) + timing_.clock.period;
+    }
+    if (done) {
+        schedule_finish(unit, tail + 1);
+        if (staged_inputs_)
+            unit.event = next_input_ + tail * timing_.clock.period;
+    } else {
         unit.phase = Phase::Mesh;
         unit.event = edge_after_cycles(1);
     }

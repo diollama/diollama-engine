@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <optional>
 
 #include "npu/profiles/gemmini/Isa.h"
@@ -8,7 +9,7 @@
 namespace diollama::npu::gemmini
 {
 
-/* Non-stallable mesh output. Active lanes are the prefix [0, lanes).
+/* Non-stallable mesh stream. Active lanes are the prefix [0, lanes).
  * The payload is borrowed only for the duration of the stage call. */
 struct MeshRow
 {
@@ -26,6 +27,15 @@ struct MeshStage
     void (*apply)(const MeshRow &) = nullptr;
     enum Mode { Tile, WsRows } mode = Tile;
 };
+
+struct InputStage
+{
+    uint32_t latency;
+    void (*apply)(const MeshRow &);
+    enum Guard { Always, WS, OS } guard = Always;
+};
+
+using InputStages = std::array<std::optional<InputStage>, 3>; // A, B, D
 
 inline std::set<ProfileEdge> insertion_edges()
 {
@@ -53,6 +63,7 @@ struct GeneratedProfile
     std::set<std::string> units;
     std::map<ProfileEdge, std::string> edges;  // insertion edge -> unit
     std::optional<MeshStage> mesh_to_acc;
+    InputStages spad_to_mesh{};
     std::optional<MemoryStage> memory;
     /* Throws std::invalid_argument for a geometry the units were not compiled for. */
     void (*check)(const NpuConfig &) = nullptr;
