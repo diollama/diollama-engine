@@ -95,6 +95,8 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
             throw std::invalid_argument("unknown edge unit: " + unit);
     }
 
+    if (additions.pe && (!additions.pe->apply || !additions.units.count(additions.pe->unit)))
+        throw std::invalid_argument("invalid PE operation: " + additions.pe->unit);
     additions.for_each_row_stage([&](const RowStage &stage) {
         if (!stage.apply || !additions.units.count(stage.unit))
             throw std::invalid_argument("invalid row stage: " + stage.unit);

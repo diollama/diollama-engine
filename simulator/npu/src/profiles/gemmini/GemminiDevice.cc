@@ -81,6 +81,11 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
     if (timing_.mesh_output_delay == UINT32_MAX)
         timing_.mesh_output_delay = fp ? 0 : 1;
     mesh_extra_cycles_ = timing_.mesh_extra_cycles(config_.dim, fp);
+    if (additions_ && additions_->pe) {
+        if (fp)
+            throw std::invalid_argument(additions_->pe->unit + ": a PE operation requires an int8 base");
+        mesh_extra_cycles_ += (2 * int64_t(config_.dim) - 1) * additions_->pe->hop_latency;
+    }
 
     const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;
     const std::pair<Queue, uint32_t> slots[] = {
@@ -982,6 +987,8 @@ void GemminiDevice::advance_mesh(Slot &unit)
         schedule_finish(unit, tail + 1);
         if (staged_inputs_)
             unit.event = next_input_ + tail * timing_.clock.period;
+        if (execute_.pe_setting())
+            trace(UnitSpan{additions_->pe->unit, now(), unit.event, unit.q.command.command_id, unit.q.parent});
     } else {
         unit.phase = Phase::Mesh;
         unit.event = edge_after_cycles(1);

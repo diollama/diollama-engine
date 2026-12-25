@@ -144,6 +144,7 @@ void ExecuteController::configure(const RawCommand &cmd, const Fault &fault)
         exec_.shift = f.in_shift & ((1u << log2_up(config_.accumulator_bits)) - 1);
         exec_.activation = f.activation;
         exec_.scale_bits = f.acc_scale_bits;
+        exec_.pe_setting = pe_ ? uint32_t(cmd.rs1 >> 10) & 0x3f : 0;   /* unused by the base command */
         if (exec_.weight_stationary)
             flush_flip_ = false;
     }
@@ -403,6 +404,20 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
     const uint32_t dim = config_.dim;
     if (d.empty())
         return {};   /* adding to an uninitialized PE does not initialize it */
+    if (exec_.pe_setting) {
+        if (a.empty() || b.empty())
+            return {};    /* what a user's operation does with garbage is unknown */
+        Tile result(d.begin(), d.begin() + std::size_t(output_rows) * dim);
+        for (uint32_t i = 0; i < output_rows; ++i) {
+            int64_t *partial = result.data() + i * dim;
+            for (uint32_t k = 0; k < dim; ++k) {
+                pe_->apply({a[i * dim + k], b.data() + k * dim, partial, dim, exec_.pe_setting});
+                for (uint32_t j = 0; j < dim; ++j)
+                    partial[j] = wrap_signed(partial[j], config_.array_output_bits);
+            }
+        }
+        return result;
+    }
     if (a.empty() || b.empty()) {
         const auto &other = a.empty() ? b : a;
         if (other.empty() || std::any_of(other.begin(), other.end(), [](int64_t x) { return x != 0; }))

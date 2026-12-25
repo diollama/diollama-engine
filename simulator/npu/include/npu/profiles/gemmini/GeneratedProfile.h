@@ -73,6 +73,28 @@ struct RowStage
     const char *(*apply)(const StageRow &) = nullptr;
 };
 
+/* One step of a pass: @a meets a row of the other operand in one row of PEs. */
+struct PeRow
+{
+    int64_t        a;
+    const int64_t *b;
+    int64_t       *partial;   /* in: from the PE above; out: to the PE below */
+    uint32_t       lanes;     /* always DIM: padding is zeros, and is computed */
+    uint32_t       setting;   /* never 0 in a call */
+};
+
+/* The operation of every PE, instead of partial + a * b, and whatever sits
+ * on the partial sum between two PEs. The device wraps each step to the
+ * array's output width, as the register behind a PE does. Setting:
+ * CONFIG_EX rs1[15:10]; 0 is the base operation. The added registers are
+ * on the path of every pass, whatever the setting. */
+struct PeStage
+{
+    std::string unit;
+    uint32_t hop_latency = 0;  /* cycles added between neighbouring PEs */
+    void (*apply)(const PeRow &) = nullptr;
+};
+
 /* Cycles a row of @dim elements occupies something that takes @rate a cycle. */
 inline uint32_t row_cycles(uint32_t dim, uint32_t rate)
 {
@@ -94,6 +116,7 @@ struct GeneratedProfile
     std::optional<MeshStage> mesh_to_acc;
     InputStages spad_to_mesh{};
     std::optional<MemoryStage> memory;
+    std::optional<PeStage> pe;
     /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
     std::optional<RowStage> dma_to_local;
     /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[17:12]. */

@@ -1,22 +1,9 @@
+#include "stage_rig.h"
 #include "npu/FloatFormat.h"
-#include "npu/StandaloneHost.h"
-#include "npu/profiles/gemmini/GemminiDevice.h"
-#include "npu/profiles/gemmini/GeneratedProfile.h"
 
-#include <algorithm>
-#include <cstring>
-#include <iostream>
 #include <random>
-#include <stdexcept>
 #include <tuple>
 
-using namespace diollama::npu;
-using namespace diollama::npu::gemmini;
-
-#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x " line " + std::to_string(__LINE__)); } while (0)
-
-constexpr uint32_t ACC = 0x80000000, FULL = 0x20000000;
-constexpr uint64_t ONE = 0x3f800000ull << 32;
 constexpr unsigned DIM = 16, ROWS = 16, OUTPUT = 32768;
 
 /* Full rows leave as fp32(value) * scale; narrow rows are negated. */
@@ -95,65 +82,16 @@ static std::vector<int32_t> values()
     return v;
 }
 
-static ProfileConfig geometry()
-{
-    ProfileConfig config;
-    auto &c = config.geometry;
-    c.input_bits = 8;
-    c.array_output_bits = 20;
-    c.accumulator_bits = 32;
-    c.dim = DIM;
-    c.spad_banks = 4;
-    c.spad_bank_rows = 4096;
-    c.acc_banks = 2;
-    c.acc_rows = 1024;
-    c.dma_max_bytes = 64;
-    c.dma_bus_bits = 128;
-    return config;
-}
-
-static GemminiTiming timing(uint32_t scalers, bool functional)
-{
-    GemminiTiming t;
-    t.clock = Clock{1};
-    t.rs_entries_load = t.rs_entries_execute = t.rs_entries_store = 8;
-    t.dma_requests_in_flight = 32;
-    t.ex_in_flight = 5;
-    t.ex_min_rows = 4;
-    t.ex_latency_cycles = 10;
-    t.acc_scale_units = scalers;
-    t.functional = functional;
-    return t;
-}
-
-struct Issuer
-{
-    StandaloneHost &host;
-    unsigned id = 0;
-    void operator()(uint32_t funct, uint64_t rs1, uint64_t rs2)
-    {
-        RawCommand cmd{};
-        cmd.command_id = ++id;
-        cmd.instruction = funct << 25 | 0xb5307b;
-        cmd.rs1 = rs1;
-        cmd.rs2 = rs2;
-        host.issue(cmd, 0);
-    }
-};
-
 static Result run(const Setup &s)
 {
     const auto config = geometry();
     const auto t = timing(s.units, s.functional);
-    static unsigned serial = 0;
     std::string name = "gemmini";
     if (s.stage) {
-        const auto digest = "store" + std::to_string(serial++);
         GeneratedProfile design;
         design.units = {"Convert"};
         design.acc_to_store = RowStage{"Convert", s.latency, s.rate, convert};
-        register_generated(DeviceFactory::instance(), digest, design);
-        name += "@" + digest;
+        name = registered(design);
     }
     StandaloneHost host(65536, 5);
     auto device = DeviceFactory::instance().create(name, HostInterface::RoCC, host, config, t);
@@ -225,15 +163,12 @@ struct Out
 /* An MVIN of input-width rows and an MVOUT of them, plain or 2x2 pooled. */
 static Result run(const Out &o)
 {
-    static unsigned serial = 0;
     std::string name = "gemmini";
     if (o.stage) {
-        const auto digest = "out" + std::to_string(serial++);
         GeneratedProfile design;
         design.units = {"Add"};
         design.store_to_dma = RowStage{"Add", o.latency, o.rate, add};
-        register_generated(DeviceFactory::instance(), digest, design);
-        name += "@" + digest;
+        name = registered(design);
     }
     StandaloneHost host(65536, 5);
     auto device = DeviceFactory::instance().create(name, HostInterface::RoCC, host, geometry(),
@@ -328,15 +263,12 @@ struct Load
 /* One MVIN into ACC (wide) or SPAD, then an MVOUT that needs all of it. */
 static Result run(const Load &l)
 {
-    static unsigned serial = 0;
     std::string name = "gemmini";
     if (l.stage) {
-        const auto digest = "load" + std::to_string(serial++);
         GeneratedProfile design;
         design.units = {"Offset"};
         design.dma_to_local = RowStage{"Offset", l.latency, l.rate, offset};
-        register_generated(DeviceFactory::instance(), digest, design);
-        name += "@" + digest;
+        name = registered(design);
     }
     StandaloneHost host(65536, 5);
     auto device = DeviceFactory::instance().create(name, HostInterface::RoCC, host, geometry(),

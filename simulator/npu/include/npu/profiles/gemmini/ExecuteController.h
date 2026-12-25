@@ -33,9 +33,11 @@ public:
                       const Station &rs, uint32_t min_rows, bool serial, const GeneratedProfile *profile)
         : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial),
           stage_(profile && profile->mesh_to_acc ? &*profile->mesh_to_acc : nullptr),
-          inputs_(profile ? &profile->spad_to_mesh : nullptr) {}
+          inputs_(profile ? &profile->spad_to_mesh : nullptr),
+          pe_(profile && profile->pe ? &*profile->pe : nullptr) {}
 
     bool weight_stationary() const noexcept { return exec_.weight_stationary; }
+    uint32_t pe_setting() const noexcept { return exec_.pe_setting; }
     uint64_t macs_total() const noexcept { return macs_; }
     uint64_t ignored_dataflow_requests() const noexcept { return ignored_dataflow_requests_; }
     bool awaiting_compute(uint64_t seq) const
@@ -110,6 +112,7 @@ private:
         uint8_t  activation        = 0;
         uint32_t shift             = 0;
         uint32_t scale_bits        = 0;
+        uint32_t pe_setting = 0;           /* PeStage's, 0 without one */
         uint16_t a_stride          = 0;
         uint16_t c_stride          = 0;
     };
@@ -131,6 +134,7 @@ private:
     bool serial_;
     const MeshStage *stage_;
     const InputStages *inputs_;
+    const PeStage *pe_;
 
     ExecState                exec_;
     std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */
