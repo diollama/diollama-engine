@@ -43,7 +43,9 @@ inline std::set<ProfileEdge> insertion_edges()
             {"spad.read", "mesh.b"}, {"spad.read", "mesh.d"},
             /* dma_to_local, by width; acc_to_store on full rows; store_to_dma on the rest. */
             {"dma.read", "spad.write"}, {"dma.read_full", "acc.write"},
-            {"acc.read", "dma.write_full"}, {"store.out", "dma.write"}};
+            {"acc.read", "dma.write_full"}, {"store.out", "dma.write"},
+            /* pe: from the partial sum of the PE above to the one below. */
+            {"pe.partial", "pe.sum"}};
 }
 
 struct MemoryStage

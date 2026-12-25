@@ -14,7 +14,9 @@
     {"id": "dma.read_full", "direction": "out", "element": "accumulator", "bits": "accumulator_bits", "lanes": "dim"},
     {"id": "store.out", "direction": "out", "element": "input", "bits": "input_bits", "lanes": "dim"},
     {"id": "dma.write", "direction": "in", "element": "input", "bits": "input_bits", "lanes": "dim"},
-    {"id": "dma.write_full", "direction": "in", "element": "accumulator", "bits": "accumulator_bits", "lanes": "dim"}
+    {"id": "dma.write_full", "direction": "in", "element": "accumulator", "bits": "accumulator_bits", "lanes": "dim"},
+    {"id": "pe.partial", "direction": "out", "element": "partial", "bits": "array_output_bits", "lanes": "dim"},
+    {"id": "pe.sum", "direction": "in", "element": "partial", "bits": "array_output_bits", "lanes": "dim"}
   ],
   "memoryEndpoints": [
     {"id": "spad", "mode": "ReadyValid", "banks": "spad_banks", "rowsPerBank": "spad_bank_rows", "totalRows": "spad_banks * spad_bank_rows"},
@@ -33,6 +35,7 @@
     {"from": "dma.read", "to": "spad.write", "mode": "ReadyValid"},
     {"from": "dma.read_full", "to": "acc.write", "mode": "ReadyValid"},
     {"from": "mesh.resp", "to": "acc.write", "mode": "NonStallable"},
+    {"from": "pe.partial", "to": "pe.sum", "mode": "ReadyValid"},
     {"from": "spad.read", "to": "mesh.a", "mode": "ReadyValid"},
     {"from": "spad.read", "to": "mesh.b", "mode": "ReadyValid"},
     {"from": "spad.read", "to": "mesh.d", "mode": "ReadyValid"},

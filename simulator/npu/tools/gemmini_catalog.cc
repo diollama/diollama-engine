@@ -38,6 +38,8 @@ constexpr Port ports[] = {
     {"store.out",      "out", "input",       "input_bits"},
     {"dma.write",      "in",  "input",       "input_bits"},
     {"dma.write_full", "in",  "accumulator", "accumulator_bits"},
+    {"pe.partial",     "out", "partial",     "array_output_bits"},
+    {"pe.sum",         "in",  "partial",     "array_output_bits"},
 };
 
 const char *unit_name(Unit unit)
