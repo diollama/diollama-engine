@@ -59,6 +59,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),
       mem_(config, AccumulatePolicy::Wrap),
+      load_(config_.dim, additions_ && additions_->dma_to_local ? &*additions_->dma_to_local : nullptr),
       store_(timing.clock, config_.dim, timing.sp_read_delay, timing.acc_scale_latency, timing.acc_scale_units,
              additions_ && additions_->acc_to_store ? &*additions_->acc_to_store : nullptr),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
@@ -120,8 +121,10 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         local_ports_.enable_memory_unit();
         pipes_.resize(stage.slots);
     }
-    if (additions_ && additions_->acc_to_store && fp)
-        throw std::invalid_argument("a stage on ACC reads requires an int8 base");
+    if (additions_ && fp)
+        additions_->for_each_row_stage([](const RowStage &stage) {
+            throw std::invalid_argument(stage.unit + ": a row stage requires an int8 base");
+        });
 }
 
 /* ---- Device hooks -------------------------------------------------------- */
@@ -134,9 +137,9 @@ void GemminiDevice::declare_tracks(TraceSink &sink) const
     for (const auto &name : additions_->units) {
         // Sorted profile names give stable IDs. Skip the whole 32-bit hart range.
         const uint64_t tid = id < 10 ? 6 + id : (uint64_t{1} << 33) + id;
-        const bool stage = std::any_of(additions_->edges.begin(), additions_->edges.end(),
-                                       [&](const auto &edge) { return edge.second == name; }) ||
-                           (additions_->acc_to_store && additions_->acc_to_store->unit == name);
+        bool stage = std::any_of(additions_->edges.begin(), additions_->edges.end(),
+                                 [&](const auto &edge) { return edge.second == name; });
+        additions_->for_each_row_stage([&](const RowStage &s) { stage |= s.unit == name; });
         sink.track({id++, tid, name, stage});
     }
 }
@@ -716,8 +719,21 @@ void GemminiDevice::memory_responded()
         x.in_flight.erase(it);
         const Tick last = dma_.queue_read(now(), unit, chunk);
         load_.scale_return(unit, chunk, last, timing_.clock, config_, dma_,
-            [this, &x](Tick first, uint32_t blocks, uint32_t row, uint32_t first_block) {
-                x.local_done = local_ports_.reserve_dma_writes(now(), {x, first, blocks, row, first_block});
+            [&](Tick first, uint32_t blocks, uint32_t row, uint32_t first_block) {
+                const auto reserve = [&](Tick at, uint32_t count, uint32_t block) {
+                    return x.local_done = local_ports_.reserve_dma_writes(now(), {x, at, count, row, block});
+                };
+                if (!x.staged) {
+                    reserve(first, blocks, first_block);
+                    return;
+                }
+                for (uint32_t b = 0; b < blocks; ++b) {
+                    const Tick arrival = first + b * timing_.clock.period;
+                    const auto [in, out] = load_.pass_stage(arrival, timing_.clock.period,
+                        [&](Tick at) { return reserve(at, 1, first_block + b); });
+                    dma_.hold_d_until(last + (in - arrival));   /* a waiting row fills the BeatMerger */
+                    trace(UnitSpan{additions_->dma_to_local->unit, in, out, unit.q.command.command_id, unit.q.parent});
+                }
             });
         finish_read_packet(unit, chunk, *response);
         finish_dma_if_ready(unit);
@@ -1034,7 +1050,10 @@ void GemminiDevice::apply_command(Slot &unit, ExecuteController::Writeback *out)
     const auto &spec = command_spec(q.funct);
     auto report = [&](const char *reason) { fault(unit, reason); };
     switch (spec.kind) {
-    case CommandKind::Load:    load_.apply_mvin(unit, config_, mem_); break;
+    case CommandKind::Load:
+        if (const char *reason = load_.apply_mvin(unit, config_, mem_))
+            fault(unit, reason);
+        break;
     case CommandKind::Config:  do_config(unit); break;
     case CommandKind::Preload: execute_.do_preload(unit, report, out); break;
     case CommandKind::Compute:

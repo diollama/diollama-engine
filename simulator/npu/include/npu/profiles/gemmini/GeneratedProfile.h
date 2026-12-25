@@ -73,6 +73,12 @@ struct RowStage
     const char *(*apply)(const StageRow &) = nullptr;
 };
 
+/* Cycles a row of @dim elements occupies something that takes @rate a cycle. */
+inline uint32_t row_cycles(uint32_t dim, uint32_t rate)
+{
+    return rate ? (dim + rate - 1) / rate : 1;
+}
+
 /* Additions only. The base command table and built-in units remain shared. */
 struct GeneratedProfile
 {
@@ -88,8 +94,18 @@ struct GeneratedProfile
     std::optional<MeshStage> mesh_to_acc;
     InputStages spad_to_mesh{};
     std::optional<MemoryStage> memory;
+    /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
+    std::optional<RowStage> dma_to_local;
     /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[23:12]. */
     std::optional<RowStage> acc_to_store;
+
+    template<class F>
+    void for_each_row_stage(F f) const
+    {
+        for (const auto *stage : {&dma_to_local, &acc_to_store})
+            if (*stage)
+                f(**stage);
+    }
     /* Throws std::invalid_argument for a geometry the units were not compiled for. */
     void (*check)(const NpuConfig &) = nullptr;
 };

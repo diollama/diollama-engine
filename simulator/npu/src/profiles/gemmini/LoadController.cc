@@ -12,7 +12,7 @@ const char *LoadController::configure(const RawCommand &cmd, const FootprintCont
         return "CONFIG_LD state id 3 does not exist";
     load_[f.state_id] = {true, f.shrink, ctx.narrow_local_stride(f.block_stride),
                          f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats),
-                         f.scale_bits};
+                         f.scale_bits, stage_ ? uint32_t(cmd.rs1 >> 5) & 7 : 0};
     return nullptr;
 }
 
@@ -57,6 +57,13 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
     if (pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * pixel_repeats > ctx.config.dim))
         return "MVIN pixel packing outside SPAD row";
 
+    const bool staged = ld.setting && cmd.rs1 != 0;   /* the zero writer passes the stage by */
+    if (staged && pixel_repeats > 1)
+        return "MVIN pixel packing with a stage on the load path";
+
+    unit.cur.staged           = staged;
+    unit.cur.stage_setting    = ld.setting;
+    unit.cur.stage_scale_bits = ld.scale_bits;
     unit.cur.dst           = dst;
     unit.cur.elem_bits     = elem_bits;
     unit.cur.wide_mvin     = to_acc && (ctx.config.is_float() ? !ld.shrink : elem_bits == ctx.config.accumulator_bits);
@@ -72,14 +79,15 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
     return nullptr;
 }
 
-/* Write the staged MVIN rows into SPAD/ACC, block by block. */
-void LoadController::apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem) const
+/* Write the staged MVIN rows into SPAD/ACC, block by block. A row the user's
+ * stage refuses faults the command before anything is written. */
+const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem) const
 {
     const auto &dst = unit.cur.dst;
     const uint32_t dim = config.dim;
     std::vector<int64_t> elems(dst.cols);
 
-    for (uint32_t r = 0; r < dst.rows; ++r) {
+    const auto load_row = [&](uint32_t r) -> const char * {
         unpack_elements(unit.cur.rows[unit.cur.broadcast ? 0 : r].data(), elems.data(), dst.cols,
                         unit.cur.elem_bits, !config.is_float());
         if (unit.cur.mvin_scale_bits && config.is_float()) {
@@ -94,7 +102,22 @@ void LoadController::apply_mvin(const Slot &unit, const NpuConfig &config, Local
             }
         } else if (unit.cur.mvin_scale_bits)
             scale_row(elems, *unit.cur.mvin_scale_bits, 8);
+        if (!unit.cur.staged)
+            return nullptr;
+        for (uint32_t at = 0; at < dst.cols; at += dim)
+            if (const char *reason = stage_->apply({elems.data() + at, std::min(dim, dst.cols - at),
+                    unit.cur.elem_bits == config.accumulator_bits, unit.cur.stage_scale_bits,
+                    unit.cur.stage_setting}))
+                return reason;
+        return nullptr;
+    };
+    if (unit.cur.staged)
+        for (uint32_t r = 0; r < dst.rows; ++r)
+            if (const char *reason = load_row(r))
+                return reason;
 
+    for (uint32_t r = 0; r < dst.rows; ++r) {
+        load_row(r);
         for (uint32_t b = 0; b * dim < dst.cols; ++b) {
             const uint32_t count = std::min(dim, uint32_t(dst.cols) - b * dim);
             const uint64_t row   = dst.address.row + uint64_t(b) * unit.cur.block_stride + r;
@@ -117,6 +140,7 @@ void LoadController::apply_mvin(const Slot &unit, const NpuConfig &config, Local
             }
         }
     }
+    return nullptr;
 }
 
 } /* namespace diollama::npu::gemmini */

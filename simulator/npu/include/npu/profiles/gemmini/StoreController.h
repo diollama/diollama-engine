@@ -66,7 +66,6 @@ public:
     }
 
 private:
-    static uint32_t row_cycles(uint32_t dim, uint32_t rate) { return rate ? (dim + rate - 1) / rate : 1; }
     std::optional<StageSpan> advance_pipeline(Tick now);
 
     Clock clock_;

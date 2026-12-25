@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "npu/profiles/gemmini/DmaFabric.h"
+#include "npu/profiles/gemmini/GeneratedProfile.h"
 
 namespace diollama::npu::gemmini
 {
@@ -20,13 +21,30 @@ public:
         uint64_t stride       = 0;         /* DRAM bytes between rows      */
         uint8_t  pixel_repeats = 1;
         uint32_t scale_bits    = 0;
+        uint32_t setting       = 0;        /* RowStage's, 0 without one    */
     };
+
+    LoadController(uint32_t dim, const RowStage *stage)
+        : stage_(stage), stage_cycles_(stage ? row_cycles(dim, stage->rate) : 0) {}
 
     const LoadState &state(unsigned id) const { return load_[id]; }
     /* Return a fault reason or nullptr; only the device reports faults. */
     const char *configure(const RawCommand &cmd, const FootprintContext &ctx);
     const char *start_mvin(Slot &unit, const LoadState &ld, const FootprintContext &ctx) const;
-    void apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem) const;
+    const char *apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem) const;
+
+    /* Take a row that reaches the stage at @arrival through it. @reserve books
+     * the local write and returns when it is done; a late write holds the stage.
+     * Returns the edges at which the row enters and leaves. */
+    template<class Reserve>
+    std::pair<Tick, Tick> pass_stage(Tick arrival, Tick period, Reserve reserve)
+    {
+        const Tick in = std::max(arrival, stage_free_);
+        const Tick out = in + (stage_cycles_ - 1 + stage_->latency) * period;
+        const Tick done = reserve(out);
+        stage_free_ = std::max(in + stage_cycles_ * period, done - stage_->latency * period);
+        return {in, out};
+    }
 
     /* Each reservation updates local_done before the next scaler tag is issued. */
     template<class Reserve>
@@ -90,6 +108,9 @@ public:
 
 private:
     LoadState load_[3];
+    const RowStage *stage_;
+    uint32_t stage_cycles_;
+    Tick stage_free_ = 0;
     // Independent input-width and full ACC pipelines, including write backpressure.
     struct FpScaler {
         Tick input_free = 0;

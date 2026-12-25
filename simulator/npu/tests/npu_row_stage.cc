@@ -36,6 +36,19 @@ static const char *convert(const StageRow &row)
     return nullptr;
 }
 
+/* The other place: loaded rows gain three times the setting. */
+static const char *offset(const StageRow &row)
+{
+    CHECK(row.setting && row.setting < 8);
+    for (uint32_t i = 0; i < row.lanes; ++i) {
+        if (row.wide && row.payload[i] == INT32_MAX && row.setting == 7)
+            return "refused value";
+        const int64_t v = row.payload[i] + 3 * row.setting;
+        row.payload[i] = row.wide ? int32_t(uint32_t(v)) : std::min<int64_t>(v, 127);
+    }
+    return nullptr;
+}
+
 struct Trace final : TraceSink
 {
     std::vector<Tick> puts;
@@ -50,7 +63,7 @@ struct Trace final : TraceSink
     }
     void span(const UnitSpan &s) override
     {
-        CHECK(s.unit == "Convert");
+        CHECK(s.unit == "Convert" || s.unit == "Offset");
         spans.emplace_back(s.begin, s.end);
     }
 };
@@ -82,7 +95,7 @@ static std::vector<int32_t> values()
     return v;
 }
 
-static Result run(const Setup &s)
+static ProfileConfig geometry()
 {
     ProfileConfig config;
     auto &c = config.geometry;
@@ -96,6 +109,11 @@ static Result run(const Setup &s)
     c.acc_rows = 1024;
     c.dma_max_bytes = 64;
     c.dma_bus_bits = 128;
+    return config;
+}
+
+static GemminiTiming timing(uint32_t scalers, bool functional)
+{
     GemminiTiming t;
     t.clock = Clock{1};
     t.rs_entries_load = t.rs_entries_execute = t.rs_entries_store = 8;
@@ -103,9 +121,30 @@ static Result run(const Setup &s)
     t.ex_in_flight = 5;
     t.ex_min_rows = 4;
     t.ex_latency_cycles = 10;
-    t.acc_scale_units = s.units;
-    t.functional = s.functional;
+    t.acc_scale_units = scalers;
+    t.functional = functional;
+    return t;
+}
 
+struct Issuer
+{
+    StandaloneHost &host;
+    unsigned id = 0;
+    void operator()(uint32_t funct, uint64_t rs1, uint64_t rs2)
+    {
+        RawCommand cmd{};
+        cmd.command_id = ++id;
+        cmd.instruction = funct << 25 | 0xb5307b;
+        cmd.rs1 = rs1;
+        cmd.rs2 = rs2;
+        host.issue(cmd, 0);
+    }
+};
+
+static Result run(const Setup &s)
+{
+    const auto config = geometry();
+    const auto t = timing(s.units, s.functional);
     static unsigned serial = 0;
     std::string name = "gemmini";
     if (s.stage) {
@@ -125,21 +164,13 @@ static Result run(const Setup &s)
     const auto *raw = reinterpret_cast<const uint8_t *>(input.data());
     host.write_bytes(4096, {raw, raw + input.size() * 4});
     host.write_bytes(OUTPUT, std::vector<uint8_t>(ROWS * DIM * 4, 0xa5));
-    unsigned id = 0;
-    auto issue = [&](uint32_t funct, uint64_t rs1, uint64_t rs2) {
-        RawCommand cmd{};
-        cmd.command_id = ++id;
-        cmd.instruction = funct << 25 | 0xb5307b;
-        cmd.rs1 = rs1;
-        cmd.rs2 = rs2;
-        host.issue(cmd, 0);
-    };
+    Issuer issue{host};
     issue(0, ONE | 16 << 16 | 1 << 8 | 1, DIM * 4);
     issue(2, 4096, uint64_t(ROWS) << 48 | uint64_t(DIM) << 32 | ACC);
     issue(0, uint64_t(s.setting) << 12 | 2, uint64_t(s.scale) << 32 | DIM * 4);
     issue(3, OUTPUT, uint64_t(ROWS) << 48 | uint64_t(s.cols) << 32 | ACC | (s.wide ? FULL : 0));
     host.run();
-    CHECK(device->quiescent() && host.accepts.size() == id);
+    CHECK(device->quiescent() && host.accepts.size() == issue.id);
     out.bytes = host.read_bytes(OUTPUT, ROWS * DIM * 4);
     out.faults = host.faults;
     return out;
@@ -176,8 +207,155 @@ static void check_spacing(const Setup &s, Tick expected)
         CHECK(puts[i] - puts[i - 1] == expected);
 }
 
+struct Load
+{
+    bool stage = true, wide = true, functional = false, zero = false;
+    uint32_t setting = 2, latency = 0, rate = 0, repeats = 1;
+    unsigned cols = DIM;
+    float scale = 1;
+};
+
+/* One MVIN into ACC (wide) or SPAD, then an MVOUT that needs all of it. */
+static Result run(const Load &l)
+{
+    static unsigned serial = 0;
+    std::string name = "gemmini";
+    if (l.stage) {
+        const auto digest = "load" + std::to_string(serial++);
+        GeneratedProfile design;
+        design.units = {"Offset"};
+        design.dma_to_local = RowStage{"Offset", l.latency, l.rate, offset};
+        register_generated(DeviceFactory::instance(), digest, design);
+        name += "@" + digest;
+    }
+    StandaloneHost host(65536, 5);
+    auto device = DeviceFactory::instance().create(name, HostInterface::RoCC, host, geometry(),
+                                                   timing(0, l.functional));
+    host.attach(*device);
+    Result out;
+    device->set_trace(&out.trace);
+    const auto input = values();
+    const auto *raw = reinterpret_cast<const uint8_t *>(input.data());
+    host.write_bytes(4096, {raw, raw + input.size() * 4});
+    host.write_bytes(OUTPUT, std::vector<uint8_t>(ROWS * DIM * 4, 0xa5));
+    uint32_t scale;
+    std::memcpy(&scale, &l.scale, 4);
+    const uint64_t shape = uint64_t(ROWS) << 48 | uint64_t(l.cols) << 32;
+    Issuer issue{host};
+    issue(0, uint64_t(scale) << 32 | 16 << 16 | l.repeats << 8 | l.setting << 5 | 1, DIM * 4);
+    issue(2, l.zero ? 0 : 4096, shape | (l.wide ? ACC : 0));
+    issue(0, 2, ONE | DIM * 4);
+    issue(3, OUTPUT, shape | (l.wide ? ACC | FULL : 0));
+    host.run();
+    CHECK(device->quiescent() && host.accepts.size() == issue.id);
+    out.bytes = host.read_bytes(OUTPUT, ROWS * DIM * 4);
+    out.faults = host.faults;
+    return out;
+}
+
+static Tick stage_tick(const Result &r, uint64_t command, Stage stage)
+{
+    for (const auto &[tick, id, what] : r.trace.events)
+        if (id == command && what == int(stage))
+            return tick;
+    throw std::runtime_error("command did not reach the stage");
+}
+
+static void check_load()
+{
+    for (bool wide : {true, false}) {
+        Load base, idle;
+        base.wide = idle.wide = wide;
+        base.stage = false;
+        base.setting = idle.setting = 0;
+        idle.latency = 9;
+        idle.rate = 1;
+        const auto a = run(base), b = run(idle);
+        CHECK(a.bytes == b.bytes && a.trace.events == b.trace.events && b.trace.spans.empty());
+
+        for (bool functional : {false, true})
+            for (unsigned cols : {16u, 5u, 40u})
+                for (float scale : {1.0f, 0.5f}) {
+                    if (wide && cols > DIM)
+                        continue;   /* one ACC block per DMA packet */
+                    Load l;
+                    l.wide = wide;
+                    l.functional = functional;
+                    l.cols = cols;
+                    l.scale = scale;
+                    const auto r = run(l);
+                    CHECK(r.faults.empty());
+                    const auto input = values();
+                    const auto *narrow = reinterpret_cast<const int8_t *>(input.data());
+                    for (unsigned row = 0; row < ROWS; ++row)
+                        for (unsigned j = 0; j < cols; ++j) {
+                            const uint8_t *at = r.bytes.data() + row * DIM * 4;
+                            if (wide) {   /* the base scales input-width rows only */
+                                const auto want = int32_t(uint32_t(input[row * DIM + j]) + 6);
+                                CHECK(!std::memcmp(at + j * 4, &want, 4));
+                            } else {
+                                const int v = int(std::nearbyint(narrow[row * DIM * 4 + j] * scale)) + 6;
+                                CHECK(int8_t(at[j]) == std::min(v, 127));
+                            }
+                        }
+                }
+
+        /* The command, and what waits for its rows, moves by the latency. */
+        const auto stock = run(base);
+        for (uint32_t latency : {0u, 1u, 7u, 20u}) {
+            Load l;
+            l.wide = wide;
+            l.latency = latency;
+            const auto r = run(l);
+            CHECK(r.trace.spans.size() == ROWS);
+            for (const auto &[begin, end] : r.trace.spans)
+                CHECK(end - begin == latency);
+            CHECK(stage_tick(r, 2, Stage::Retired) == stage_tick(stock, 2, Stage::Retired) + latency);
+            CHECK(stage_tick(r, 4, Stage::Issued) >= stage_tick(r, 2, Stage::Retired));
+        }
+    }
+
+    /* Rows of 64 bytes arrive every four cycles; four narrow blocks share a packet. */
+    for (uint32_t rate : {1u, 2u, 3u, 4u, 16u}) {
+        Load l;
+        l.rate = rate;
+        l.latency = 3;
+        auto spans = run(l).trace.spans;
+        CHECK(spans.size() == ROWS);
+        for (unsigned i = 8; i < ROWS; ++i)
+            CHECK(spans[i].first - spans[i - 1].first == std::max(4u, row_cycles(DIM, rate)));
+        l.wide = false;
+        l.cols = 64;
+        spans = run(l).trace.spans;
+        CHECK(spans.size() == 4 * ROWS);
+        for (unsigned i = 32; i < 4 * ROWS; ++i)
+            CHECK(spans[i].first - spans[i - 1].first == row_cycles(DIM, rate));
+    }
+
+    for (bool functional : {false, true}) {
+        Load l;
+        l.functional = functional;
+        l.zero = true;
+        auto r = run(l);
+        CHECK(r.faults.empty() && r.trace.spans.empty());
+        CHECK(std::count(r.bytes.begin(), r.bytes.end(), 0) == std::ptrdiff_t(r.bytes.size()));
+        l.zero = false;
+        l.setting = 7;
+        r = run(l);
+        CHECK(r.faults.size() == 1 && r.faults[0].reason == "refused value");
+        l = Load{};
+        l.functional = functional;
+        l.wide = false;
+        l.cols = 4;
+        l.repeats = 2;
+        r = run(l);
+        CHECK(r.faults.size() == 1 && r.faults[0].reason == "MVIN pixel packing with a stage on the load path");
+    }
+}
+
 int main()
 {
+    check_load();
     Setup plain;
     plain.stage = false;
     plain.setting = 0;
@@ -252,5 +430,5 @@ int main()
         register_generated(DeviceFactory::instance(), "unnamed", unnamed);
         CHECK(false && "accepted a stage of no unit");
     } catch (const std::invalid_argument &) {}
-    std::cout << "store stage: values, latency, rate, scalers, faults\n";
+    std::cout << "row stages on loads and stores: values, latency, rate, faults\n";
 }
