@@ -96,13 +96,15 @@ struct GeneratedProfile
     std::optional<MemoryStage> memory;
     /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
     std::optional<RowStage> dma_to_local;
-    /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[23:12]. */
+    /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[17:12]. */
     std::optional<RowStage> acc_to_store;
+    /* MVOUT rows from either memory, behind pooling and before the DMA. Setting: CONFIG_ST rs1[23:18]. */
+    std::optional<RowStage> store_to_dma;
 
     template<class F>
     void for_each_row_stage(F f) const
     {
-        for (const auto *stage : {&dma_to_local, &acc_to_store})
+        for (const auto *stage : {&dma_to_local, &acc_to_store, &store_to_dma})
             if (*stage)
                 f(**stage);
     }

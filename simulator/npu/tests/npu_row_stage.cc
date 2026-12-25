@@ -63,7 +63,7 @@ struct Trace final : TraceSink
     }
     void span(const UnitSpan &s) override
     {
-        CHECK(s.unit == "Convert" || s.unit == "Offset");
+        CHECK(s.unit == "Convert" || s.unit == "Offset" || s.unit == "Add");
         spans.emplace_back(s.begin, s.end);
     }
 };
@@ -205,6 +205,116 @@ static void check_spacing(const Setup &s, Tick expected)
     CHECK(puts.size() == ROWS);
     for (unsigned i = 8; i < ROWS; ++i)
         CHECK(puts[i] - puts[i - 1] == expected);
+}
+
+/* The last place: rows of either memory, behind pooling, gain the setting. */
+static const char *add(const StageRow &row)
+{
+    CHECK(row.setting == 9 && !row.wide);
+    for (uint32_t i = 0; i < row.lanes; ++i)
+        row.payload[i] = std::min<int64_t>(row.payload[i] + 9, 127);
+    return nullptr;
+}
+
+struct Out
+{
+    bool stage = true, acc = false, pool = false, functional = false;
+    uint32_t setting = 9, latency = 0, rate = 0;
+};
+
+/* An MVIN of input-width rows and an MVOUT of them, plain or 2x2 pooled. */
+static Result run(const Out &o)
+{
+    static unsigned serial = 0;
+    std::string name = "gemmini";
+    if (o.stage) {
+        const auto digest = "out" + std::to_string(serial++);
+        GeneratedProfile design;
+        design.units = {"Add"};
+        design.store_to_dma = RowStage{"Add", o.latency, o.rate, add};
+        register_generated(DeviceFactory::instance(), digest, design);
+        name += "@" + digest;
+    }
+    StandaloneHost host(65536, 5);
+    auto device = DeviceFactory::instance().create(name, HostInterface::RoCC, host, geometry(),
+                                                   timing(0, o.functional));
+    host.attach(*device);
+    Result out;
+    device->set_trace(&out.trace);
+    const auto input = values();
+    const auto *raw = reinterpret_cast<const uint8_t *>(input.data());
+    host.write_bytes(4096, {raw, raw + ROWS * DIM});
+    host.write_bytes(OUTPUT, std::vector<uint8_t>(ROWS * DIM, 0xa5));
+    const uint64_t shape = uint64_t(ROWS) << 48 | uint64_t(DIM) << 32, from = o.acc ? ACC : 0;
+    Issuer issue{host};
+    issue(0, ONE | 16 << 16 | 1 << 8 | (o.acc ? 4 : 0) | 1, DIM);
+    issue(2, 4096, shape | from);
+    /* 4x4 pixels to 2x2: stride 2, size 2. */
+    const uint64_t pooling = 2ull << 4 | 2ull << 6 | 2ull << 24 | 2ull << 32 | 2ull << 40 | 4ull << 48 | 4ull << 56;
+    issue(0, (o.pool ? pooling : 0) | uint64_t(o.setting) << 18 | 2, ONE | DIM);
+    issue(3, OUTPUT, shape | from);
+    host.run();
+    CHECK(device->quiescent() && host.accepts.size() == issue.id);
+    out.bytes = host.read_bytes(OUTPUT, ROWS * DIM);
+    out.faults = host.faults;
+    return out;
+}
+
+static void check_out()
+{
+    const auto input = values();
+    const auto *narrow = reinterpret_cast<const int8_t *>(input.data());
+    for (bool acc : {false, true})
+        for (bool pool : {false, true}) {
+            Out base, idle;
+            base.acc = idle.acc = acc;
+            base.pool = idle.pool = pool;
+            base.stage = false;
+            base.setting = idle.setting = 0;
+            idle.latency = 9;
+            idle.rate = 1;
+            const auto stock = run(base), b = run(idle);
+            CHECK(stock.faults.empty() && stock.bytes == b.bytes);
+            CHECK(stock.trace.events == b.trace.events && b.trace.spans.empty());
+            const unsigned rows = pool ? 4 : ROWS;
+            for (bool functional : {false, true}) {
+                Out o = base;
+                o.stage = true;
+                o.setting = 9;
+                o.functional = functional;
+                const auto r = run(o);
+                CHECK(r.faults.empty());
+                for (unsigned i = 0; i < rows; ++i)
+                    for (unsigned j = 0; j < DIM; ++j) {
+                        int v = narrow[i * DIM + j];
+                        if (pool) {
+                            const unsigned at = i / 2 * 8 + i % 2 * 2;
+                            v = -128;
+                            for (unsigned k : {0u, 1u, 4u, 5u})
+                                v = std::max<int>(v, narrow[(at + k) * DIM + j]);
+                        }
+                        CHECK(int8_t(r.bytes[i * DIM + j]) == std::min(v + 9, 127));
+                    }
+            }
+            for (uint32_t latency : {0u, 1u, 7u, 20u}) {
+                Out o = base;
+                o.stage = true;
+                o.setting = 9;
+                o.latency = latency;
+                const auto r = run(o);
+                CHECK(r.trace.spans.size() == rows && r.trace.puts.size() == rows);
+                CHECK(r.trace.puts[0] == stock.trace.puts[0] + latency);
+            }
+            for (uint32_t rate : {1u, 2u}) {
+                Out o = base;
+                o.stage = true;
+                o.setting = 9;
+                o.rate = rate;
+                const auto puts = run(o).trace.puts;
+                for (unsigned i = rows / 2 + 1; i < rows; ++i)
+                    CHECK(puts[i] - puts[i - 1] == row_cycles(DIM, rate));
+            }
+        }
 }
 
 struct Load
@@ -356,6 +466,7 @@ static void check_load()
 int main()
 {
     check_load();
+    check_out();
     Setup plain;
     plain.stage = false;
     plain.setting = 0;

@@ -61,7 +61,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       mem_(config, AccumulatePolicy::Wrap),
       load_(config_.dim, additions_ && additions_->dma_to_local ? &*additions_->dma_to_local : nullptr),
       store_(timing.clock, config_.dim, timing.sp_read_delay, timing.acc_scale_latency, timing.acc_scale_units,
-             additions_ && additions_->acc_to_store ? &*additions_->acc_to_store : nullptr),
+             additions_ && additions_->acc_to_store ? &*additions_->acc_to_store : nullptr,
+             additions_ && additions_->store_to_dma ? &*additions_->store_to_dma : nullptr),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
@@ -675,7 +676,7 @@ void GemminiDevice::process_event()
             dma_.accept_put(now(), q, c, *id);
             return true;
         }, [this](const StoreController::StageSpan &s) {
-            trace(UnitSpan{additions_->acc_to_store->unit, s.begin, s.end, s.command_id, s.parent});
+            trace(UnitSpan{s.stage->unit, s.begin, s.end, s.command_id, s.parent});
         });
         return;
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deque>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -15,15 +16,17 @@ class StoreController
 public:
     struct StageSpan
     {
+        const RowStage *stage;
         Tick     begin, end;
         uint64_t command_id, parent;
     };
 
     StoreController(Clock clock, uint32_t dim, uint32_t sp_read_delay, uint32_t acc_scale_latency,
-                    uint32_t acc_scale_units, const RowStage *stage)
+                    uint32_t acc_scale_units, const RowStage *stage, const RowStage *out_stage)
         : clock_(clock), sp_read_delay_(sp_read_delay), acc_scale_latency_(acc_scale_latency),
           scaler_cycles_(row_cycles(dim, acc_scale_units)),
-          stage_cycles_(stage ? row_cycles(dim, stage->rate) : 0), stage_(stage) {}
+          stage_cycles_(stage ? row_cycles(dim, stage->rate) : 0),
+          out_cycles_(out_stage ? row_cycles(dim, out_stage->rate) : 0), stage_(stage), out_stage_(out_stage) {}
 
     const isa::ConfigStFields &config() const { return store_.config; }
     void configure(const RawCommand &cmd);
@@ -50,8 +53,7 @@ public:
             if (row.packets.empty())
                 writer_row_.reset();
         }
-        if (const auto span = advance_pipeline(now))
-            trace(*span);
+        advance_pipeline(now, trace);
     }
 
     template<class Visit>
@@ -66,19 +68,19 @@ public:
     }
 
 private:
-    std::optional<StageSpan> advance_pipeline(Tick now);
+    void advance_pipeline(Tick now, const std::function<void(const StageSpan &)> &trace);
 
     Clock clock_;
     uint32_t sp_read_delay_, acc_scale_latency_;
-    uint32_t scaler_cycles_, stage_cycles_;   /* cycles one row occupies each */
-    const RowStage *stage_;
-    Tick scaler_free_ = 0, stage_free_ = 0;
+    uint32_t scaler_cycles_, stage_cycles_, out_cycles_;   /* cycles one row occupies each */
+    const RowStage *stage_, *out_stage_;                   /* before and behind pooling    */
+    Tick scaler_free_ = 0, stage_free_ = 0, out_free_ = 0;
     struct StoreState
     {
         bool                    valid      = false;
         isa::ConfigStFields     config{};
         std::optional<uint32_t> acc_scale_bits;
-        uint32_t                setting    = 0;   /* RowStage's, 0 without one */
+        uint32_t                setting = 0, out_setting = 0;   /* the stages', 0 without one */
     } store_;
 
     // One metadata entry per local read, not per outgoing DRAM row.
@@ -89,7 +91,7 @@ private:
         int sp_bank;  // -1 for ACC or garbage
         std::deque<Chunk> packets;
         std::vector<uint8_t> data;
-        bool staged;
+        bool staged, staged_out;
     };
     std::deque<StoreRow> store_norm_, store_scale_, store_pipe_;
     std::optional<StoreRow> writer_row_;
