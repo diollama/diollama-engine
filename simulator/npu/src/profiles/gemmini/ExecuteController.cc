@@ -404,7 +404,7 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
     const uint32_t dim = config_.dim;
     if (d.empty())
         return {};   /* adding to an uninitialized PE does not initialize it */
-    if (exec_.pe_setting) {
+    if (pe_active()) {
         if (a.empty() || b.empty())
             return {};    /* what a user's operation does with garbage is unknown */
         Tile result(d.begin(), d.begin() + std::size_t(output_rows) * dim);

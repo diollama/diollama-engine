@@ -987,7 +987,7 @@ void GemminiDevice::advance_mesh(Slot &unit)
         schedule_finish(unit, tail + 1);
         if (staged_inputs_)
             unit.event = next_input_ + tail * timing_.clock.period;
-        if (execute_.pe_setting())
+        if (execute_.pe_active())
             trace(UnitSpan{additions_->pe->unit, now(), unit.event, unit.q.command.command_id, unit.q.parent});
     } else {
         unit.phase = Phase::Mesh;

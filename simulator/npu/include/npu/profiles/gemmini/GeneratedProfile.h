@@ -58,19 +58,26 @@ struct StageRow
     uint32_t lanes;
     bool     wide;         /* accumulator-width elements, else input-width   */
     uint32_t scale_bits;   /* the scale the base commands set at this place  */
-    uint32_t setting;      /* the stage's own field, never 0 in a call       */
+    uint32_t setting;      /* the stage's own field; 0 only if it is `always` */
 };
 
 /* What a user adds at a place: a row function and its timing. The function
- * returns nullptr, or why the command faults. A place passes rows through
- * the stage only for commands whose setting is not 0, so a program that
- * does not know the stage keeps the base behaviour and the base ticks. */
+ * returns nullptr, or why the command faults. Unless the stage is `always`,
+ * only commands whose setting is not 0 pass their rows through it, so a
+ * program that does not know it keeps the base behaviour and ticks. */
 struct RowStage
 {
     std::string unit;
     uint32_t latency = 0;  /* cycles from a row's last element in to it out  */
     uint32_t rate = 0;     /* elements taken a cycle; 0 takes a whole row    */
     const char *(*apply)(const StageRow &) = nullptr;
+    bool always = false;   /* with any program, asked for or not             */
+    enum Rows { Any, Wide, Narrow } rows = Any;   /* the element width it is for */
+
+    bool takes(uint32_t setting, bool wide) const
+    {
+        return (always || setting) && (rows == Any || (rows == Wide) == wide);
+    }
 };
 
 /* One step of a pass: @a meets a row of the other operand in one row of PEs. */
@@ -80,7 +87,7 @@ struct PeRow
     const int64_t *b;
     int64_t       *partial;   /* in: from the PE above; out: to the PE below */
     uint32_t       lanes;     /* always DIM: padding is zeros, and is computed */
-    uint32_t       setting;   /* never 0 in a call */
+    uint32_t       setting;   /* 0 only if the operation is `always` */
 };
 
 /* The operation of every PE, instead of partial + a * b, and whatever sits
@@ -93,6 +100,7 @@ struct PeStage
     std::string unit;
     uint32_t hop_latency = 0;  /* cycles added between neighbouring PEs */
     void (*apply)(const PeRow &) = nullptr;
+    bool always = false;       /* setting 0 selects it too */
 };
 
 /* Cycles a row of @dim elements occupies something that takes @rate a cycle. */

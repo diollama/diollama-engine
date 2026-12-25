@@ -25,11 +25,12 @@ static int64_t reference(unsigned operation, int64_t a, int64_t b, int64_t parti
 
 static void operation(const PeRow &row)
 {
+    const unsigned chosen = row.setting ? row.setting : 2;   /* what `always` runs unasked */
     for (uint32_t j = 0; j < row.lanes; ++j) {
         const int64_t product = row.a * row.b[j];
-        if (row.setting == 1)
+        if (chosen == 1)
             row.partial[j] += product;
-        else if (row.setting == 2)
+        else if (chosen == 2)
             row.partial[j] = std::min<int64_t>(std::max<int64_t>(row.partial[j] + product, -3000), 3000);
         else
             row.partial[j] = std::max(row.partial[j], 64 * product);
@@ -54,7 +55,7 @@ struct Trace final : TraceSink
 struct Case
 {
     uint32_t dim = 16;
-    bool ws = true, functional = false, stage = true;
+    bool ws = true, functional = false, stage = true, always = false;
     unsigned operation = 1, latency = 0;
 };
 
@@ -79,7 +80,7 @@ static Result run(const Case &c)
 {
     GeneratedProfile design;
     design.units = {"Pe"};
-    design.pe = PeStage{"Pe", c.latency, operation};
+    design.pe = PeStage{"Pe", c.latency, operation, c.always};
     StandaloneHost host(65536, 5);
     auto device = DeviceFactory::instance().create(c.stage ? registered(design) : "gemmini", HostInterface::RoCC,
                                                    host, geometry(c.dim), timing(0, c.functional));
@@ -145,6 +146,11 @@ int main()
                     if (op == 1 && !functional)
                         CHECK(r.trace.events == stock.trace.events && r.trace.spans);
                 }
+
+            Case asked = base, unasked = base;
+            asked.stage = unasked.stage = unasked.always = true;
+            asked.operation = 2;
+            CHECK(run(asked).out == run(unasked).out && run(unasked).trace.events == stock.trace.events);
 
             /* Registers between PEs delay the result by the hops a pass crosses. */
             for (unsigned latency : {1u, 3u})

@@ -37,7 +37,8 @@ public:
           pe_(profile && profile->pe ? &*profile->pe : nullptr) {}
 
     bool weight_stationary() const noexcept { return exec_.weight_stationary; }
-    uint32_t pe_setting() const noexcept { return exec_.pe_setting; }
+    /* Whether passes run the user's PE operation instead of the base one. */
+    bool pe_active() const noexcept { return pe_ && (pe_->always || exec_.pe_setting); }
     uint64_t macs_total() const noexcept { return macs_; }
     uint64_t ignored_dataflow_requests() const noexcept { return ignored_dataflow_requests_; }
     bool awaiting_compute(uint64_t seq) const

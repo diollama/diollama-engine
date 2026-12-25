@@ -1,6 +1,7 @@
 #include "stage_rig.h"
 #include "npu/FloatFormat.h"
 
+#include <optional>
 #include <random>
 #include <tuple>
 
@@ -50,7 +51,7 @@ struct Trace final : TraceSink
     }
     void span(const UnitSpan &s) override
     {
-        CHECK(s.unit == "Convert" || s.unit == "Offset" || s.unit == "Add");
+        CHECK(s.unit == "Convert" || s.unit == "Offset" || s.unit == "Add" || s.unit == "Invert");
         spans.emplace_back(s.begin, s.end);
     }
 };
@@ -395,8 +396,62 @@ static void check_load()
     }
 }
 
+/* A stage that is always on works under a program that never heard of it,
+ * and only on rows of the width it was made for. */
+static const char *invert(const StageRow &row)
+{
+    CHECK(row.setting == 0);
+    for (uint32_t i = 0; i < row.lanes; ++i)
+        row.payload[i] = ~row.payload[i];
+    return nullptr;
+}
+
+static void check_always()
+{
+    using Place = std::optional<RowStage> GeneratedProfile::*;
+    for (Place place : {&GeneratedProfile::dma_to_local, &GeneratedProfile::acc_to_store,
+                        &GeneratedProfile::store_to_dma})
+        for (bool wide : {true, false})
+            for (auto rows : {RowStage::Any, RowStage::Wide, RowStage::Narrow})
+                for (bool functional : {false, true}) {
+                    auto move = [&](const std::string &name) {
+                        StandaloneHost host(65536, 5);
+                        auto device = DeviceFactory::instance().create(name, HostInterface::RoCC, host, geometry(),
+                                                                       timing(0, functional));
+                        host.attach(*device);
+                        Trace trace;
+                        device->set_trace(&trace);
+                        const auto input = values();
+                        const auto *raw = reinterpret_cast<const uint8_t *>(input.data());
+                        host.write_bytes(4096, {raw, raw + input.size() * 4});
+                        /* Narrow values reach ACC through CONFIG_LD's shrink bit. */
+                        const uint64_t shape = uint64_t(ROWS) << 48 | uint64_t(DIM) << 32 | ACC;
+                        Issuer issue{host};
+                        issue(0, ONE | 16 << 16 | 1 << 8 | (wide ? 0 : 4) | 1, DIM * 4);
+                        issue(2, 4096, shape);
+                        issue(0, 2, ONE | DIM * 4);
+                        issue(3, OUTPUT, shape | (wide ? FULL : 0));
+                        host.run();
+                        CHECK(device->quiescent() && host.faults.empty());
+                        return std::pair{host.read_bytes(OUTPUT, ROWS * DIM * 4), trace.events};
+                    };
+                    GeneratedProfile design;
+                    design.units = {"Invert"};
+                    design.*place = RowStage{"Invert", 0, 0, invert, true, rows};
+                    const auto stock = move("gemmini"), staged = move(registered(design));
+                    const bool applies = rows == RowStage::Any || (rows == RowStage::Wide) == wide;
+                    CHECK(staged.second == stock.second);   /* latency 0 */
+                    for (unsigned i = 0; i < ROWS; ++i)
+                        for (unsigned j = 0; j < DIM * (wide ? 4 : 1); ++j) {
+                            const uint8_t was = stock.first[i * DIM * 4 + j];
+                            CHECK(staged.first[i * DIM * 4 + j] == uint8_t(applies ? ~was : was));
+                        }
+                }
+}
+
 int main()
 {
+    check_always();
     check_load();
     check_out();
     Setup plain;

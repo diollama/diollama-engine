@@ -57,7 +57,8 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
     if (pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * pixel_repeats > ctx.config.dim))
         return "MVIN pixel packing outside SPAD row";
 
-    const bool staged = ld.setting && cmd.rs1 != 0;   /* the zero writer passes the stage by */
+    /* The zero writer passes the stage by. */
+    const bool staged = stage_ && cmd.rs1 != 0 && stage_->takes(ld.setting, elem_bits == ctx.config.accumulator_bits);
     if (staged && pixel_repeats > 1)
         return "MVIN pixel packing with a stage on the load path";
 
