@@ -33,6 +33,11 @@ constexpr Port ports[] = {
     {"mesh.b",     "in",  "weight",      "input_bits"},
     {"mesh.d",     "in",  "input",       "input_bits"},
     {"mesh.resp",  "out", "accumulator", "accumulator_bits"},
+    {"dma.read",       "out", "input",       "input_bits"},
+    {"dma.read_full",  "out", "accumulator", "accumulator_bits"},
+    {"store.out",      "out", "input",       "input_bits"},
+    {"dma.write",      "in",  "input",       "input_bits"},
+    {"dma.write_full", "in",  "accumulator", "accumulator_bits"},
 };
 
 const char *unit_name(Unit unit)

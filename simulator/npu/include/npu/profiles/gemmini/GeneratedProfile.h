@@ -40,7 +40,10 @@ using InputStages = std::array<std::optional<InputStage>, 3>; // A, B, D
 inline std::set<ProfileEdge> insertion_edges()
 {
     return {{"mesh.resp", "acc.write"}, {"spad.read", "mesh.a"},
-            {"spad.read", "mesh.b"}, {"spad.read", "mesh.d"}};
+            {"spad.read", "mesh.b"}, {"spad.read", "mesh.d"},
+            /* dma_to_local, by width; acc_to_store on full rows; store_to_dma on the rest. */
+            {"dma.read", "spad.write"}, {"dma.read_full", "acc.write"},
+            {"acc.read", "dma.write_full"}, {"store.out", "dma.write"}};
 }
 
 struct MemoryStage
