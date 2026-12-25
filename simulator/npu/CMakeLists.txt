@@ -80,7 +80,8 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
     # Self-contained tests: one executable per file, run by ctest.
     foreach(test_name memory_port_smoke npu_config_smoke npu_decoder_smoke
                      npu_time_smoke npu_local_memory_smoke npu_float_smoke npu_float_helpers
-                     npu_gemmini_smoke npu_refactor_guards npu_generated_profile npu_stream)
+                     npu_gemmini_smoke npu_refactor_guards npu_generated_profile npu_stream
+                     npu_store_stage)
         add_executable(${test_name} tests/${test_name}.cc)
         target_link_libraries(${test_name} PRIVATE diollama_npu)
         add_test(NAME ${test_name} COMMAND ${test_name})

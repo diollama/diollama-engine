@@ -50,6 +50,7 @@ makeDevice(npu::DeviceHost &host, const NpuBridgeParams &p, Tick period)
     t.xacts_per_stream       = p.xacts_per_stream;
     t.sp_read_delay          = p.sp_read_delay;
     t.acc_scale_latency      = p.acc_scale_latency;
+    t.acc_scale_units        = p.acc_scale_units;
     t.config_cycles          = p.config_cycles;
     t.load_commands_in_flight  = p.load_commands_in_flight;
     t.store_commands_in_flight = p.store_commands_in_flight;

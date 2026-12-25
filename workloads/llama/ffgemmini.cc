@@ -194,7 +194,8 @@ extern "C" {
 // rs_entries_execute, rs_entries_store, serial, dma_requests_in_flight, xacts_per_stream,
 // sp_read_delay, acc_scale_latency, config_cycles, load_commands_in_flight,
 // store_commands_in_flight, ex_in_flight, ex_min_rows, ex_latency_cycles,
-// precision (0 int8, 1 fp32, 2 fp16, 3 bf16), mesh_hop_cycles (0 auto), mesh_output_delay (-1 auto)
+// precision (0 int8, 1 fp32, 2 fp16, 3 bf16), mesh_hop_cycles (0 auto), mesh_output_delay (-1 auto),
+// acc_scale_units (0 one per lane)
 void *ffg_create_profile(const char *profile, const int64_t *p, uint8_t *phys,
                          uint64_t phys_size, ffg_translate tr, char *err, int err_len)
 {
@@ -238,6 +239,7 @@ void *ffg_create_profile(const char *profile, const int64_t *p, uint8_t *phys,
             throw std::invalid_argument("mesh_output_delay must be -1 or in 0..4294967294");
         t.mesh_hop_cycles = static_cast<uint32_t>(p[27]);
         t.mesh_output_delay = static_cast<uint32_t>(p[28]);
+        t.acc_scale_units = static_cast<uint32_t>(p[29]);
         return new Shim(profile ? profile : "", phys, phys_size, tr, config, t);
     } catch (const std::exception &e) {
         std::snprintf(err, err_len, "%s", e.what());

@@ -59,7 +59,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),
       mem_(config, AccumulatePolicy::Wrap),
-      store_(timing.clock, timing.sp_read_delay, timing.acc_scale_latency),
+      store_(timing.clock, config_.dim, timing.sp_read_delay, timing.acc_scale_latency, timing.acc_scale_units,
+             additions_ && additions_->acc_to_store ? &*additions_->acc_to_store : nullptr),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
@@ -119,6 +120,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         local_ports_.enable_memory_unit();
         pipes_.resize(stage.slots);
     }
+    if (additions_ && additions_->acc_to_store && fp)
+        throw std::invalid_argument("a stage on ACC reads requires an int8 base");
 }
 
 /* ---- Device hooks -------------------------------------------------------- */
@@ -132,7 +135,8 @@ void GemminiDevice::declare_tracks(TraceSink &sink) const
         // Sorted profile names give stable IDs. Skip the whole 32-bit hart range.
         const uint64_t tid = id < 10 ? 6 + id : (uint64_t{1} << 33) + id;
         const bool stage = std::any_of(additions_->edges.begin(), additions_->edges.end(),
-                                       [&](const auto &edge) { return edge.second == name; });
+                                       [&](const auto &edge) { return edge.second == name; }) ||
+                           (additions_->acc_to_store && additions_->acc_to_store->unit == name);
         sink.track({id++, tid, name, stage});
     }
 }
@@ -667,6 +671,8 @@ void GemminiDevice::process_event()
                 return false;
             dma_.accept_put(now(), q, c, *id);
             return true;
+        }, [this](const StoreController::StageSpan &s) {
+            trace(UnitSpan{additions_->acc_to_store->unit, s.begin, s.end, s.command_id, s.parent});
         });
         return;
     }

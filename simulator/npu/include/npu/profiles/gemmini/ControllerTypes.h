@@ -58,6 +58,7 @@ struct Current
     Input mesh[3]; // A, B, D; D reads rows in reverse order
     uint32_t mesh_rows = 0;
     bool from_acc = false;
+    bool staged = false;               /* MVOUT rows pass a RowStage   */
     bool     zero_fill = false, broadcast = false;
 };
 

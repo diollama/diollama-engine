@@ -95,6 +95,9 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
             throw std::invalid_argument("unknown edge unit: " + unit);
     }
 
+    if (additions.acc_to_store &&
+        (!additions.acc_to_store->apply || !additions.units.count(additions.acc_to_store->unit)))
+        throw std::invalid_argument("invalid stage on ACC reads");
     if (additions.memory) {
         const auto &m = *additions.memory;
         if (!additions.descriptors.count(m.funct) || !m.apply || !m.entries || !m.slots || !m.latency)

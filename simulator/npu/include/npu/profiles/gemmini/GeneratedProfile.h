@@ -50,6 +50,29 @@ struct MemoryStage
     bool (*apply)(const int64_t *, const int64_t *, bool, int64_t *);
 };
 
+/* A row at a place in the data path, for the duration of the stage call.
+ * Values are canonical lanes: sign-extended integers, or raw fp32 bits. */
+struct StageRow
+{
+    int64_t *payload;
+    uint32_t lanes;
+    bool     wide;         /* accumulator-width elements, else input-width   */
+    uint32_t scale_bits;   /* the scale the base commands set at this place  */
+    uint32_t setting;      /* the stage's own field, never 0 in a call       */
+};
+
+/* What a user adds at a place: a row function and its timing. The function
+ * returns nullptr, or why the command faults. A place passes rows through
+ * the stage only for commands whose setting is not 0, so a program that
+ * does not know the stage keeps the base behaviour and the base ticks. */
+struct RowStage
+{
+    std::string unit;
+    uint32_t latency = 0;  /* cycles from a row's last element in to it out  */
+    uint32_t rate = 0;     /* elements taken a cycle; 0 takes a whole row    */
+    const char *(*apply)(const StageRow &) = nullptr;
+};
+
 /* Additions only. The base command table and built-in units remain shared. */
 struct GeneratedProfile
 {
@@ -65,6 +88,8 @@ struct GeneratedProfile
     std::optional<MeshStage> mesh_to_acc;
     InputStages spad_to_mesh{};
     std::optional<MemoryStage> memory;
+    /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[23:12]. */
+    std::optional<RowStage> acc_to_store;
     /* Throws std::invalid_argument for a geometry the units were not compiled for. */
     void (*check)(const NpuConfig &) = nullptr;
 };

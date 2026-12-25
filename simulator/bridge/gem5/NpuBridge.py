@@ -51,6 +51,9 @@ class NpuBridge(ClockedObject):
     xacts_per_stream = Param.Unsigned(16, "DMA source IDs per reader/writer stream")
     sp_read_delay = Param.Unsigned(4, "Scratchpad read pipeline delay")
     acc_scale_latency = Param.Unsigned(8, "Accumulator scale pipeline latency")
+    acc_scale_units = Param.Unsigned(
+        0, "Scalers on accumulator reads for MVOUT (0 = one per lane)"
+    )
     config_cycles = Param.Unsigned(1, "CONFIG_* latency")
     load_commands_in_flight = Param.Unsigned(
         0, "MVIN tracker slots (0 = xacts_per_stream / dim + 1)"

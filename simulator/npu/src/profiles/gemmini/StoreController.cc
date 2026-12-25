@@ -16,6 +16,8 @@ void StoreController::configure(const RawCommand &cmd)
     store_.config     = f;
     if (f.acc_scale_bits != SCALE_KEEP)
         store_.acc_scale_bits = f.acc_scale_bits;
+    if (stage_)
+        store_.setting = uint32_t(cmd.rs1 >> 12) & 0xfff;   /* unused by the base command */
 }
 
 /*
@@ -65,8 +67,10 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
     /* Float acc_scale_t (gemmini_params.h ACC_SCALE): round half to even of
      * float(acc) * scale. A CONFIG_ST that never set a scale means 1.0. */
     const uint32_t scale_bits = store_.acc_scale_bits.value_or(FP32_ONE);
+    const bool staged = from_acc && store_.setting;
+    const char *reason = nullptr;
     std::vector<int64_t> block(dim), values(std::size_t(blocks) * dim);
-    auto read_block = [&](uint64_t offset) {
+    auto read_block = [&](uint64_t offset, uint32_t lanes) {
         const uint64_t row = src.address.row + offset;
         if (!from_acc)
             ctx.mem.read_spad(row, block.data());
@@ -84,6 +88,8 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
                     for (auto &v : block)
                         v = saturate_signed(v, ctx.config.input_bits);
             }
+            if (staged && !reason)
+                reason = stage_->apply({block.data(), lanes, full, scale_bits, store_.setting});
         }
     };
     const uint32_t rows = pool ? st.porows * st.pocols : local_rows;
@@ -93,7 +99,7 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
         auto &out = unit.cur.rows[r];
         if (!pool) {
             for (uint32_t b = 0; b < blocks; ++b) {
-                read_block(uint64_t(b) * dim + r);
+                read_block(uint64_t(b) * dim + r, std::min(dim, src.cols - b * dim));
                 std::copy(block.begin(), block.end(), values.begin() + std::size_t(b) * dim);
             }
             pack_elements(out.data(), values.data(), src.cols, elem_bits);
@@ -110,7 +116,7 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
                 if (pad)
                     std::fill(block.begin(), block.end(), 0);
                 else
-                    read_block(y * st.ocols + x);
+                    read_block(y * st.ocols + x, dim);
                 if (full) {
                     pack_elements(sample.data(), block.data(), dim, elem_bits);
                     if (!wy && !wx)
@@ -132,7 +138,11 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
         pack_elements(out.data(), values.data(), lanes, ctx.config.input_bits);
     }
 
+    if (reason)
+        return reason;
+
     unit.phase = Phase::Memory;
+    unit.cur.staged = staged;
     unit.cur.requests_per_row = pool ? st.pool_size * st.pool_size : blocks;
     unit.cur.from_acc = from_acc;
     unit.cur.dst = src; // local address used by the store-side read arbiter
@@ -161,7 +171,7 @@ void StoreController::enqueue(Slot &unit, Tick now, int acc_bank, int sp_bank, b
     const Tick ready = edge + (x.from_acc ? 1 : uint64_t(sp_read_delay_) + 1) * clock_.period;
     if (!pending())
         store_edge_ = edge + clock_.period;
-    store_norm_.push_back({unit.q, ready, acc_bank, sp_bank, {}, {}});
+    store_norm_.push_back({unit.q, ready, acc_bank, sp_bank, {}, {}, x.staged && acc_bank >= 0});
     if (last_block) {
         const auto row = x.requests_sent / x.requests_per_row - 1;
         auto &out = store_norm_.back();
@@ -176,8 +186,9 @@ void StoreController::enqueue(Slot &unit, Tick now, int acc_bank, int sp_bank, b
 // Local read responses and metadata are ordered. A TL Put occupies the A
 // channel for one edge per beat (DMA.scala:550-584), then lives on in the
 // independent source-ID scoreboard until D ack. Neither holds an RS slot.
-void StoreController::advance_pipeline(Tick now)
+std::optional<StoreController::StageSpan> StoreController::advance_pipeline(Tick now)
 {
+    std::optional<StageSpan> span;
     if (!writer_row_ && !store_pipe_.empty() && store_pipe_.front().ready <= now) {
         if (!store_pipe_.front().packets.empty())
             writer_row_ = std::move(store_pipe_.front());
@@ -188,12 +199,26 @@ void StoreController::advance_pipeline(Tick now)
     const bool scale_space = store_scale_.size() < uint64_t(sp_read_delay_) + 2;
     const bool norm_space = std::count_if(store_scale_.begin(), store_scale_.end(),
         [](const StoreRow &row) { return row.acc_bank >= 0; }) < 2; // Normalizer.scala:621
-    if (!store_scale_.empty() && store_pipe_.size() < uint64_t(sp_read_delay_) + 1) {
+    /* A row leaves the scaler with its last element and enters the stage if
+     * that is free by then. The stage's own registers hold `latency` rows. */
+    const Tick edge = clock_.edge_at_or_after(now);
+    const Tick scaled = edge + (acc_scale_latency_ + scaler_cycles_ - 1) * clock_.period;
+    const auto fits = [&](const StoreRow &row) {
+        return store_pipe_.size() < uint64_t(sp_read_delay_) + 1 + (row.staged ? stage_->latency : 0) &&
+               (row.acc_bank < 0 || scaler_free_ <= edge) && (!row.staged || stage_free_ <= scaled);
+    };
+    if (!store_scale_.empty() && fits(store_scale_.front())) {
         auto &row = store_scale_.front();
-        if (row.acc_bank >= 0)
-            row.ready = clock_.edge_at_or_after(now) + acc_scale_latency_ * clock_.period;
-        else
+        if (row.acc_bank >= 0) {
+            row.ready = scaled;
+            scaler_free_ = edge + scaler_cycles_ * clock_.period;
+        } else
             row.ready = std::max(row.ready, store_edge_);
+        if (row.staged) {
+            stage_free_ = scaled + stage_cycles_ * clock_.period;
+            row.ready += (stage_cycles_ - 1 + stage_->latency) * clock_.period;
+            span = {scaled, row.ready, row.q.command.command_id, row.q.parent};
+        }
         store_pipe_.push_back(std::move(row));
         store_scale_.pop_front();
     }
@@ -201,6 +226,7 @@ void StoreController::advance_pipeline(Tick now)
         store_scale_.push_back(std::move(store_norm_.front()));
         store_norm_.pop_front();
     }
+    return span;
 }
 
 } /* namespace diollama::npu::gemmini */

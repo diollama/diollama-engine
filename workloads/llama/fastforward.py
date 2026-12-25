@@ -344,7 +344,8 @@ class Machine:
         vals = [int(g[k]) for k in names] + [{"both": 0, "ws": 1, "os": 2}[g["dataflow"]], period]
         vals += [int(g[k]) for k in later]
         vals += [{"int8": 0, "fp32": 1, "fp16": 2, "bf16": 3}[g.get("precision", "int8")],
-                 int(g.get("mesh_hop_cycles", 0)), int(g.get("mesh_output_delay", -1))]
+                 int(g.get("mesh_hop_cycles", 0)), int(g.get("mesh_output_delay", -1)),
+                 int(g.get("acc_scale_units", 0))]
         name = "libffgemmini.dylib" if sys.platform == "darwin" else "libffgemmini.so"
         lib = ctypes.CDLL(os.environ.get("DIOLLAMA_FFG_LIBRARY", str(Path(__file__).with_name(name))))
         profile = g.get("npu_profile", "gemmini")

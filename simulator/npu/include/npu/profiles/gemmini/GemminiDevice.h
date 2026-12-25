@@ -91,6 +91,9 @@ struct GemminiTiming
     uint32_t xacts_per_stream = 16; /* Configs.scala:63 */
     uint32_t sp_read_delay = 4; /* GemminiConfigs.scala:42 */
     uint32_t acc_scale_latency = 8; /* Configs.scala:148 */
+    /* Scalers on ACC reads for MVOUT (RTL num_scale_units); 0 is one per
+     * lane, the RTL default. Fewer: a throughput rule, not calibrated. */
+    uint32_t acc_scale_units = 0;
     Clock    clock;                       /* NPU clock domain                  */
     uint32_t rs_entries_load        = 0;  /* RS entries per queue; a full      */
     uint32_t rs_entries_execute     = 0;  /*   queue makes try_accept Stall    */
