@@ -158,7 +158,8 @@ protected:
     /* Take @command or return Stall. Must not block. */
     virtual Accept accept(const RawCommand &command) = 0;
 
-    /* Tick of the earliest scheduled event, or nullopt (idle or waiting). */
+    /* Tick of the earliest scheduled event, or nullopt (idle or waiting).
+     * Only accept(), process_event() and memory_responded() may change it. */
     virtual std::optional<Tick> next_event() const = 0;
 
     /* Run the event at now() == next_event(); must consume or move it. */
@@ -203,6 +204,7 @@ protected:
     }
 
 private:
+    std::optional<Tick> earliest_event();
     void advance(Tick target);
     void notify_host();
 
@@ -211,6 +213,7 @@ private:
     MemoryPort          memory_;
     Tick                now_      = 0;     /* tick of the last entry point   */
     std::optional<Tick> wakeup_;           /* last wakeup sent to the host   */
+    std::optional<std::optional<Tick>> earliest_; /* next_event(), if still valid */
     bool                stalled_  = false; /* a Stall is waiting for unstall */
     TraceSink          *trace_    = nullptr;
 };

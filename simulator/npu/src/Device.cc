@@ -3,6 +3,7 @@
  */
 #include "npu/Device.h"
 
+#include <cassert>
 #include <stdexcept>
 
 namespace diollama::npu
@@ -20,6 +21,7 @@ Accept Device::try_accept(const RawCommand &command, Tick now)
     advance(now);
 
     const Accept result = accept(command);
+    earliest_.reset();
     stalled_ = (result == Accept::Stall);
 
     notify_host();
@@ -36,6 +38,7 @@ void Device::on_memory_response(Tick now)
 {
     advance(now);
     memory_responded();
+    earliest_.reset();
     notify_host();
 }
 
@@ -68,6 +71,20 @@ void Device::raise_fault(uint64_t command_id, const char *reason)
 }
 
 /*
+ * earliest_event - next_event(), kept until a hook may have changed it.
+ *
+ * The query that ends advance() also answers notify_host() and the start of
+ * the next entry point. Every hook that changes model state drops the result.
+ */
+std::optional<Tick> Device::earliest_event()
+{
+    if (!earliest_)
+        earliest_ = next_event();
+    assert(*earliest_ == next_event());
+    return *earliest_;
+}
+
+/*
  * advance - bring the device to @target (contract rules 1 and 2).
  *
  * Events run one by one in tick order, each with now_ set to its own tick,
@@ -80,11 +97,12 @@ void Device::advance(Tick target)
     if (target < now_)
         throw std::logic_error("Device time cannot move backwards");
 
-    for (auto next = next_event(); next && *next <= target; next = next_event()) {
+    for (auto next = earliest_event(); next && *next <= target; next = earliest_event()) {
         if (*next < now_)
             throw std::logic_error("Device event scheduled in the past");
         now_ = *next;
         process_event();
+        earliest_.reset();
     }
     now_ = target;
 
@@ -104,7 +122,7 @@ void Device::notify_host()
     if (memory_.queued() > 0)
         host_.memory_requests_pending(now_);
 
-    const auto next = next_event();
+    const auto next = earliest_event();
     if (next && next != wakeup_) {
         wakeup_ = next;
         host_.schedule_wakeup(*next);
