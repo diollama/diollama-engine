@@ -3118,10 +3118,12 @@ static void mesh_writeback()
             if (latency < 0)
                 CHECK(!has(json.str(), "\"name\":\"shift\""));
             else {
-                CHECK(count(json.str(), "\"tid\":6,\"name\":\"shift\"") == 1);
+                /* A row a cycle, the last when the pass is done: one slice where the rows overlap. */
+                const unsigned rows = path == Path::Compute ? 4 : 16;
+                CHECK(count(json.str(), "\"tid\":6,\"name\":\"shift\"") == (latency ? 1 : rows));
                 CHECK(has(json.str(), "\"name\":\"shift\",\"ts\":" +
-                          std::to_string(double(baseline) / t.clock.period) +
-                          ",\"dur\":" + std::to_string(double(latency))));
+                          std::to_string(double(baseline) / t.clock.period - (latency ? rows - 1 : 0)) +
+                          ",\"dur\":" + std::to_string(double(latency ? rows - 1 + latency : 0))));
             }
             const Tick tick = event_tick(rec, pre, Stage::Retired);
             if (latency < 0)

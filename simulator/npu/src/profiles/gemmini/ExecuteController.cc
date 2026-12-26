@@ -233,7 +233,7 @@ static bool repeated_acc(const MatrixOperand &c, uint32_t rows, uint16_t stride,
 }
 
 void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, const Tile &tile,
-                                   uint32_t rows, uint32_t shift, uint32_t first)
+                                   uint32_t rows, uint32_t shift)
 {
     if (c.address.garbage || !c.cols || !c.rows)
         return;
@@ -242,7 +242,7 @@ void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, c
     if (repeated_acc(c, rows, exec_.c_stride, mem_.acc_rows()))
         return fault("consecutive mesh rows accumulate to the same ACC address");
     std::vector<int64_t> row(c.cols);
-    for (uint32_t counter = first; counter < rows; ++counter) {
+    for (uint32_t counter = 0; counter < rows; ++counter) {
         const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
         if (i >= c.rows)
             continue;
@@ -290,30 +290,17 @@ void ExecuteController::produce(const Fault &fault, Writeback *out,
     }
     if (out) {
         out->stages = stages;
-        out->by_row = false;
-        outputs_.each(stages, [&](const RowStage &stage, unsigned) { out->by_row |= stage.flow == RowStage::WS; });
         out->results.push_back({c, std::move(tile), rows, shift});
     } else // Functional execution has no timing queue.
         write_tile(fault, c, tile, rows, shift);
 }
 
-bool ExecuteController::commit(Writeback &out, const Fault &fault)
+void ExecuteController::commit(Writeback &out, const Fault &fault)
 {
-    if (out.by_row && !out.results.empty()) {
-        // WS produces one result per pass.
-        const auto &r = out.results.front();
-        const uint32_t first = out.next_row++;
-        write_tile(fault, r.destination, r.tile, first + 1, r.shift, first);
-        if (out.next_row < r.rows)
-            return false;
-        out.next_row = 0;
-    } else {
-        for (const auto &r : out.results)
-            write_tile(fault, r.destination, r.tile, r.rows, r.shift);
-    }
+    for (const auto &r : out.results)
+        write_tile(fault, r.destination, r.tile, r.rows, r.shift);
     out.results.clear();
     out.pending = false;
-    return true;
 }
 
 void ExecuteController::do_preload(const Slot &unit, const Fault &fault, Writeback *out)

@@ -197,6 +197,8 @@ struct Oracle {
     StreamReference mesh{EdgeMode::NonStallable}, memory{EdgeMode::ReadyValid};
     unsigned sent = 0, shifted = 0, written = 0;
     std::deque<Tick> starts;
+    Tick meshed = 0;
+    std::vector<Transaction> landing;
     Oracle()
     {
         mesh.unit({3, 1, {}});
@@ -214,26 +216,36 @@ struct Oracle {
             row.last = i + 1 == s.rows;
             return row;
         };
-        auto check = [&](const Transaction &out, bool quant) {
+        auto check = [&](const Transaction &out) {
             Row actual{};
-            if (quant)
-                r.dev().mem_.read_spad(out.destination, actual.data(), false);
-            else
-                r.dev().mem_.read_acc(out.destination, actual.data(), false);
+            r.dev().mem_.read_spad(out.destination, actual.data(), false);
             CHECK(std::equal(actual.begin(), actual.end(), out.payload.begin()));
-            CHECK(out.last == ((quant ? r.memory_done : r.mesh_done) == tick));
+            CHECK(out.last == (r.memory_done == tick));
         };
         if (s.mesh && !r.shifts.empty()) {
-            const Tick i = tick - r.shifts.front().first;
-            std::optional<Transaction> row;
-            if (i < s.rows)
-                row = input(i, false);
-            if (auto out = mesh.step(row, true).output) {
-                CHECK(r.shifts.at(shifted) == std::make_pair(tick - 3, tick));
-                check(*out, false);
-                ++shifted;
+            // The device tells of the rows when the pass is through the array, the last one just then:
+            // catch up with those before it. The tile lands with the last row out.
+            const Tick first = r.shifts.front().first, done = r.shifts.back().second;
+            for (meshed = std::max(meshed, first); meshed <= tick; ++meshed) {
+                std::optional<Transaction> row;
+                if (meshed - first < s.rows)
+                    row = input(meshed - first, false);
+                if (auto out = mesh.step(row, true).output) {
+                    CHECK(r.shifts.at(shifted) == std::make_pair(meshed - 3, meshed));
+                    CHECK(meshed <= done);
+                    landing.push_back(std::move(*out));
+                    ++shifted;
+                }
             }
-            CHECK(r.dev().mem_.accesses().acc_writes == shifted + unsigned(s.memory));
+            CHECK(r.dev().mem_.accesses().acc_writes == (tick < done ? 0 : s.rows) + unsigned(s.memory));
+            if (tick == done) {
+                CHECK(shifted == s.rows && r.mesh_done == done);
+                for (const auto &out : landing) {
+                    Row actual{};
+                    r.dev().mem_.read_acc(out.destination, actual.data(), false);
+                    CHECK(std::equal(actual.begin(), actual.end(), out.payload.begin()));
+                }
+            }
         }
         if (!s.memory || tick < rq)
             return;
@@ -251,7 +263,7 @@ struct Oracle {
             CHECK(written < r.writes.size());
             CHECK(r.writes[written] == std::make_pair(starts.front(), tick));
             starts.pop_front();
-            check(*result.output, true);
+            check(*result.output);
             ++written;
         }
         const auto &p = r.dev().pipes_.front();
@@ -299,7 +311,7 @@ void compare(Run &fast, Run &cycle)
     }
     for (unsigned i = 0; i < a.writebacks_.size(); ++i) {
         auto &x = a.writebacks_[i], &y = b.writebacks_[i];
-        CHECK(x.pending == y.pending && x.next_row == y.next_row && x.stages == y.stages && x.by_row == y.by_row);
+        CHECK(x.pending == y.pending && x.stages == y.stages);
         CHECK(x.results.size() == y.results.size());
         for (unsigned j = 0; j < x.results.size(); ++j)
             CHECK(x.results[j].tile == y.results[j].tile && x.results[j].rows == y.results[j].rows);

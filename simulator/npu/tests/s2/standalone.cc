@@ -135,6 +135,7 @@ static Tick exercise(const std::string &profile, int shift, Path path)
     }
     CHECK(host.faults.empty() && device->quiescent());
     CHECK(commits.size() == rows * (add ? 2 : 1));
+    const auto pass = trace.writes.size() / (add ? 2 : 1);   /* a short tile still takes the least pass */
     for (unsigned i = 0; i < rows; ++i) {
         int64_t row[16];
         mem.read_acc(i, row, false);
@@ -142,8 +143,9 @@ static Tick exercise(const std::string &profile, int shift, Path path)
         for (unsigned j = 0; j < 16; ++j)
             CHECK(row[j] == (i == j ? expected * (add ? 2 : 1) : 0));
         if (active) {
-            CHECK(commits[i] == commits.front() + i);
-            CHECK(trace.writes.at(i) == commits[i]);
+            // The tile lands with its last row, as without a stage; the rows come out one a cycle before.
+            CHECK(commits[i] == commits.front());
+            CHECK(trace.writes.at(i) == commits[i] - (pass - 1 - i));
         }
     }
     if (!active)

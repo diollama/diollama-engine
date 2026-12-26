@@ -24,8 +24,6 @@ public:
         };
         std::vector<Result> results;
         StageChain::Taken stages = 0;      /* that the results pass        */
-        bool by_row = false;               /* one row a cycle, not a tile  */
-        uint32_t next_row = 0;
         bool os_delayed = false;
         bool pending = false;
     };
@@ -66,7 +64,7 @@ public:
     void configure(const RawCommand &cmd, const Fault &fault);
     void do_preload(const Slot &unit, const Fault &fault, Writeback *out);
     void do_compute(const Slot &unit, bool flip, const Fault &fault, Writeback *out);
-    bool commit(Writeback &out, const Fault &fault);
+    void commit(Writeback &out, const Fault &fault);
     bool os_delayed() const { return os_delayed_.has_value(); }
 
     /* A PRELOAD can outlive its slot. Retire each tag through the device
@@ -134,7 +132,7 @@ private:
     void produce(const Fault &fault, Writeback *out, const isa::MatrixOperand &c,
                  Tile &&tile, uint32_t rows, uint32_t shift);
     void write_tile(const Fault &fault, const isa::MatrixOperand &c, const Tile &tile,
-                    uint32_t rows, uint32_t shift, uint32_t first = 0);
+                    uint32_t rows, uint32_t shift);
 
     const NpuConfig               &config_;
     LocalMemory                   &mem_;

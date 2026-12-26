@@ -1111,14 +1111,12 @@ bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out,
         if (!out.results.empty()) {
             const Tick period = timing_.clock.period;
             const uint32_t latency = execute_.outputs().latency(out.stages);
-            commit = edge_after_cycles(latency);
-            const auto rows = out.by_row ? out.results.front().rows : 1u;
-            // A short pass following a full pass cannot reuse its last row slot.
-            if (out.by_row && commit <= last_commit_)
-                commit = last_commit_ + period;
-            last_commit_ = commit + (rows - 1) * period;
+            /* A pass completes with its last row; the tile lands then, as without a stage.
+             * An older pass with a longer way out still goes first. */
+            commit = last_commit_ = std::max(last_commit_, edge_after_cycles(latency));
+            const uint32_t rows = out.results.front().rows;
             for (uint32_t i = 0; i < rows; ++i) {
-                Tick at = commit + i * period - latency * period;
+                Tick at = commit - (rows - 1 - i) * period - latency * period;
                 execute_.outputs().each(out.stages, [&](const RowStage &stage, unsigned) {
                     const Tick end = at + stage.latency * period;
                     trace(UnitSpan{stage.unit, at, end, unit.q.command.command_id, unit.q.parent});
@@ -1134,12 +1132,7 @@ bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out,
             return false;
         }
     }
-    if (!execute_.commit(out, [&](const char *reason) { fault(unit, reason); })) {
-        credit(unit.q, &*rs_.find(unit.seq), work_now() - before);
-        out.pending = true;
-        unit.event = edge_after_cycles(1);
-        return false;
-    }
+    execute_.commit(out, [&](const char *reason) { fault(unit, reason); });
     return true;
 }
 
