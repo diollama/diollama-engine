@@ -143,7 +143,35 @@ inline uint32_t row_cycles(uint32_t dim, uint32_t rate)
     return rate ? (dim + rate - 1) / rate : 1;
 }
 
-/* Additions only. The base command table and built-in units remain shared. */
+/* Where a design's command carries one field of a base command: @width bits at @low of @reg
+ * (1 rs1, 2 rs2). Width 0: the command does not carry it, and it is always @fixed. */
+struct FieldPlace
+{
+    uint8_t  reg, low, width;
+    uint8_t  base_reg, base_low;
+    uint64_t fixed = 0;
+};
+
+/* A base command as a design's command holds it. CONFIG has one per kind. */
+struct EncodedPart
+{
+    uint8_t                 base;            /* its base funct7 */
+    int                     config = -1;     /* the kind, for CONFIG */
+    std::vector<FieldPlace> fields;
+};
+
+/* A command of the design's own instruction set. The device turns it into base commands where
+ * it enters, so all behind that point, the loops' own commands included, is the base's. More
+ * than one part besides CONFIG's kinds: the command does them in order, all but the last only
+ * setting the state of a loop. */
+struct EncodedCommand
+{
+    uint8_t                  funct;
+    std::vector<EncodedPart> parts;
+};
+
+/* Additions, and a design's own encoding of base commands. The base command table and
+ * built-in units remain shared. */
 struct GeneratedProfile
 {
     struct Descriptor
@@ -153,6 +181,7 @@ struct GeneratedProfile
     };
 
     std::map<uint8_t, Descriptor> descriptors; // RoCC funct7
+    std::vector<EncodedCommand> encodings;     // a base command in none keeps its base form
     std::set<std::string> units;
     std::multimap<ProfileEdge, std::string> edges;  // insertion edge -> its units
     /* Array wires carry no setting, so their stages are `always`, and take a row a cycle.

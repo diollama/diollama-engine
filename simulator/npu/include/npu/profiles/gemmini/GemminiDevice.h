@@ -246,6 +246,9 @@ private:
     void advance_mesh(Slot &unit);
     void finish_unit(Slot &unit);
     bool finish_staged(Slot &unit, ExecuteController::Writeback &out, const Work &before);
+    /* A base command, as every one is behind accept(). */
+    Accept accept_base(const RawCommand &command);
+    const char *decode_design(const RawCommand &command);
     void trace_command(const Queued &q, Stage stage, bool faulted = false,
                        const Work &work = {}) const;
     void trace_loop(const RunningLoop &loop, bool faulted = false) const;
@@ -288,6 +291,12 @@ private:
     std::vector<Slot>       units_;
     std::vector<ExecuteController::Writeback> writebacks_;  /* staged profiles only, by slot */
     Tick                    last_commit_ = 0;
+    /* A design's encoding: by funct7, 0 the base's own, -1 no command, else encodings[n - 1]. */
+    std::array<int, 128>    encoded_{};
+    std::vector<RawCommand> parts_;               /* of the command being taken */
+    std::size_t             next_part_ = 0;
+    uint64_t                parts_of_  = UINT64_MAX;
+    bool                    quiet_     = false;   /* a part that is not a command of its own */
     Tick                    next_input_ = 0; // next free skew edge, after input pipelines
     bool                    staged_inputs_ = false;
     enum class Priority { Feed, DReturn, Store, Unit };

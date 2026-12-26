@@ -98,6 +98,23 @@ void layout(const CommandFields &row)
             fields("rs1", {CFG_KIND, ST_ACTIVATION, ST_POOL_STRD, ST_POOL_SIZE, ST_UPAD, ST_LPAD,
                            ST_POOL_OUT, ST_POROWS, ST_POCOLS, ST_OROWS, ST_OCOLS});
             fields("rs2", {ST_DRAM_STRD, ST_ACC_SCALE});
+        } else if (row.config == ConfigKind::Execute) {
+            fields("rs1", {CFG_KIND, EX_DATAFLOW, EX_ACTIVATION, EX_ONLY_STRD, EX_A_TRANS, EX_B_TRANS,
+                           EX_A_STRIDE, EX_ACC_SCALE});
+            fields("rs2", {EX_IN_SHIFT, EX_RELU6_SHFT, EX_C_STRIDE});
+        }
+        break;
+    case CommandKind::LoopWs:
+        fields("rs1", {LW_EX_ACC, LW_FULL_C, LW_LOW_D, LW_ACTIVATION, LW_B_SPAD_ID, LW_A_SPAD_ID});
+        fields("rs2", {LW_A_TRANS, LW_B_TRANS, LW_RESADD});
+        break;
+    case CommandKind::LoopWsConfig:
+        if (row.funct == Funct::LoopWsBounds) {
+            fields("rs1", {BND_I, BND_J, BND_K});
+            fields("rs2", {BND_I, BND_J, BND_K});
+        } else {
+            fields("rs1", {whole});
+            fields("rs2", {whole});
         }
         break;
     default:

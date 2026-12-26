@@ -1,3 +1,5 @@
+#include <set>
+#include "npu/profiles/gemmini/Commands.h"
 #include "npu/profiles/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/GeneratedProfile.h"
 #include "npu/profiles/potal/Isa.h"
@@ -87,6 +89,49 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
             throw std::invalid_argument("unavailable funct7: " + std::to_string(funct));
         if (desc.name.empty() || !additions.units.count(desc.unit))
             throw std::invalid_argument("invalid command descriptor for unit: " + desc.unit);
+    }
+    std::set<uint8_t> moved, numbered;
+    for (const auto &encoded : additions.encodings)
+        for (const auto &part : encoded.parts)
+            moved.insert(part.base);
+    for (const auto &encoded : additions.encodings) {
+        const auto refuse_encoding = [&](const char *why) {
+            throw std::invalid_argument("command encoding with funct7 " + std::to_string(encoded.funct) + ": " + why);
+        };
+        const auto &parts = encoded.parts;
+        if (encoded.funct >= 128 || !numbered.insert(encoded.funct).second || additions.descriptors.count(encoded.funct) ||
+            (isa::is_base_funct(isa::Funct(encoded.funct)) && !moved.count(encoded.funct)))
+            refuse_encoding("the number is taken");
+        if (parts.empty())
+            refuse_encoding("no base command");
+        uint64_t taken[2] = {};
+        for (const auto &part : parts) {
+            const auto kind = command_spec(isa::Funct(part.base)).kind;
+            const bool config = kind == CommandKind::Config;
+            if (!isa::is_base_funct(isa::Funct(part.base)) || kind == CommandKind::Counter || config != (part.config >= 0))
+                refuse_encoding("not a base command it can hold");
+            if (parts.size() > 1 && !config && &part != &parts.back() && kind != CommandKind::LoopWsConfig)
+                refuse_encoding("only the last base command of several may be more than a loop's state");
+            if (config && parts.front().config < 0)
+                refuse_encoding("CONFIG is held alone");
+            uint64_t own[2] = {}, base[2] = {};
+            for (const auto &f : part.fields) {
+                const unsigned width = f.width ? f.width : 1;
+                if (f.base_reg < 1 || f.base_reg > 2 || f.base_low + width > 64 ||
+                    (f.width && (f.reg < 1 || f.reg > 2 || f.low + f.width > 64)))
+                    refuse_encoding("a field leaves the operands");
+                if (!f.width)
+                    continue;
+                const uint64_t bits = f.width < 64 ? (uint64_t{1} << f.width) - 1 : UINT64_MAX;
+                if ((own[f.reg - 1] & bits << f.low) || (!config && (taken[f.reg - 1] & bits << f.low)) ||
+                    (base[f.base_reg - 1] & bits << f.base_low))
+                    refuse_encoding("fields overlap");
+                own[f.reg - 1] |= bits << f.low;
+                base[f.base_reg - 1] |= bits << f.base_low;
+            }
+            taken[0] |= own[0];
+            taken[1] |= own[1];
+        }
     }
     for (const auto &[edge, unit] : additions.edges) {
         if (!caps.edges.count(edge))

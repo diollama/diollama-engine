@@ -105,6 +105,13 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
             u.queue = queue;
             units_.push_back(u);
         }
+    if (additions_) {
+        for (const auto &encoded : additions_->encodings)
+            for (const auto &part : encoded.parts)
+                encoded_[part.base] = -1;
+        for (std::size_t n = 0; n < additions_->encodings.size(); ++n)
+            encoded_[additions_->encodings[n].funct] = int(n) + 1;
+    }
     for (unsigned port = 0; port < 3; ++port)
         staged_inputs_ |= !execute_.inputs(port).empty();
     if (!execute_.outputs().empty())
@@ -151,6 +158,74 @@ void GemminiDevice::declare_tracks(TraceSink &sink) const
  */
 Accept GemminiDevice::accept(const RawCommand &command)
 {
+    if (!additions_ || additions_->encodings.empty())
+        return accept_base(command);
+    if (parts_of_ != command.command_id) {
+        parts_.clear();
+        next_part_ = 0;
+        if (const char *reason = decode_design(command)) {
+            track_activity();
+            raise_fault(command.command_id, reason);
+            return Accept::Accepted;
+        }
+        parts_of_ = command.command_id;
+    }
+    /* A command that stalls is offered again, and goes on with the part that did. */
+    for (; next_part_ < parts_.size(); ++next_part_) {
+        quiet_ = next_part_ + 1 < parts_.size();
+        const Accept accepted = accept_base(parts_[next_part_]);
+        quiet_ = false;
+        if (accepted == Accept::Stall)
+            return Accept::Stall;
+    }
+    parts_of_ = UINT64_MAX;
+    return Accept::Accepted;
+}
+
+/* @command in the design's encoding, as base commands in parts_. */
+const char *GemminiDevice::decode_design(const RawCommand &command)
+{
+    const int at = command.opcode() == isa::CUSTOM_OPCODE ? encoded_[command.funct7()] : 0;
+    if (at < 0)
+        return "no command of the design has this funct7";
+    if (!at) {
+        parts_.push_back(command);
+        return nullptr;
+    }
+    const uint64_t from[] = {command.rs1, command.rs2};
+    const auto mask = [](unsigned width) { return width < 64 ? (uint64_t{1} << width) - 1 : UINT64_MAX; };
+    uint64_t named[2] = {};
+    for (const auto &part : additions_->encodings[std::size_t(at - 1)].parts) {
+        uint64_t to[2] = {}, held[2] = {};
+        for (const auto &f : part.fields) {
+            uint64_t value = f.fixed;
+            if (f.width) {
+                value = (from[f.reg - 1] >> f.low) & mask(f.width);
+                held[f.reg - 1] |= mask(f.width) << f.low;
+            }
+            to[f.base_reg - 1] |= value << f.base_low;
+        }
+        if (part.config >= 0 && int(isa::decode_config_kind(to[0])) != part.config)
+            continue;
+        named[0] |= held[0];
+        named[1] |= held[1];
+        RawCommand base = command;
+        base.instruction = (command.instruction & 0x01ffffffu) | uint32_t(part.base) << 25;
+        base.rs1 = to[0];
+        base.rs2 = to[1];
+        parts_.push_back(base);
+    }
+    if (parts_.empty())
+        return "CONFIG of a kind the design does not have";
+    if ((from[0] & ~named[0]) || (from[1] & ~named[1])) {
+        parts_.clear();
+        return "operand bits outside the fields of the design's command";
+    }
+    return nullptr;
+}
+
+Accept GemminiDevice::accept_base(const RawCommand &command)
+{
     if (functional_active_)
         return Accept::Stall;
     track_activity();
@@ -177,6 +252,8 @@ Accept GemminiDevice::accept(const RawCommand &command)
             return Accept::Stall;
     }
     auto retire_now = [&] {
+        if (quiet_)
+            return Accept::Accepted;
         trace_command(q, Stage::Accepted);
         trace_command(q, Stage::Issued);
         trace_command(q, Stage::Retired);

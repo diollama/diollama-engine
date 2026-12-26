@@ -10,7 +10,8 @@ Studio can use the builder's bundled sources or a local engine workspace.
 The design compiler emits a C++ profile, not HDL. It may hold stages on the
 load, array, PE, accumulator read-out and store paths, in order, and one unit
 with its own command between the scratchpad, accumulator and main memory
-(`GeneratedProfile.h`). Their latencies are the designer's, not calibrated. It registers
+(`GeneratedProfile.h`), and its own encoding of base commands, which the device
+turns into base commands where they enter. Their latencies are the designer's, not calibrated. It registers
 `gemmini@<designDigest>` alongside `gemmini`; selecting no design uses the
 original profile. Keep the profile name, `gem5.fast` and `libffgemmini.so`
 from one build together. Use its SDK header for guest extensions. Check

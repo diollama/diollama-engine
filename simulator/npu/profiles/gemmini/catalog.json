@@ -73,6 +73,19 @@
         {"name": "ocols", "reg": "rs1", "low": 56, "width": 8},
         {"name": "dram_stride_bytes", "reg": "rs2", "low": 0, "width": 32},
         {"name": "acc_scale_bits", "reg": "rs2", "low": 32, "width": 32}
+      ]},
+      {"configKind": 0, "fields": [
+        {"name": "kind", "reg": "rs1", "low": 0, "width": 2},
+        {"name": "dataflow", "reg": "rs1", "low": 2, "width": 1},
+        {"name": "activation", "reg": "rs1", "low": 3, "width": 2},
+        {"name": "set_only_strides", "reg": "rs1", "low": 7, "width": 1},
+        {"name": "a_transpose", "reg": "rs1", "low": 8, "width": 1},
+        {"name": "b_transpose", "reg": "rs1", "low": 9, "width": 1},
+        {"name": "a_stride", "reg": "rs1", "low": 16, "width": 16},
+        {"name": "acc_scale_bits", "reg": "rs1", "low": 32, "width": 32},
+        {"name": "in_shift", "reg": "rs2", "low": 0, "width": 32},
+        {"name": "relu6_shift", "reg": "rs2", "low": 32, "width": 16},
+        {"name": "c_stride", "reg": "rs2", "low": 48, "width": 16}
       ]}
     ]},
     {"funct7": 1, "name": "MVIN2", "unit": "load", "layouts": [
@@ -130,12 +143,53 @@
       ]}
     ]},
     {"funct7": 7, "name": "FLUSH", "unit": "config", "layouts": []},
-    {"funct7": 8, "name": "LOOP_WS", "unit": "config", "layouts": []},
-    {"funct7": 9, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": []},
-    {"funct7": 10, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": []},
-    {"funct7": 11, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": []},
-    {"funct7": 12, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": []},
-    {"funct7": 13, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": []},
+    {"funct7": 8, "name": "LOOP_WS", "unit": "config", "layouts": [
+      {"fields": [
+        {"name": "ex_accumulate", "reg": "rs1", "low": 0, "width": 1},
+        {"name": "full_c", "reg": "rs1", "low": 1, "width": 1},
+        {"name": "low_d", "reg": "rs1", "low": 2, "width": 1},
+        {"name": "activation", "reg": "rs1", "low": 8, "width": 3},
+        {"name": "b_spad_id", "reg": "rs1", "low": 16, "width": 2},
+        {"name": "a_spad_id", "reg": "rs1", "low": 18, "width": 2},
+        {"name": "a_transpose", "reg": "rs2", "low": 0, "width": 1},
+        {"name": "b_transpose", "reg": "rs2", "low": 1, "width": 1},
+        {"name": "is_resadd", "reg": "rs2", "low": 2, "width": 1}
+      ]}
+    ]},
+    {"funct7": 9, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": [
+      {"fields": [
+        {"name": "pad_i", "reg": "rs1", "low": 0, "width": 16},
+        {"name": "pad_j", "reg": "rs1", "low": 16, "width": 16},
+        {"name": "pad_k", "reg": "rs1", "low": 32, "width": 16},
+        {"name": "i", "reg": "rs2", "low": 0, "width": 16},
+        {"name": "j", "reg": "rs2", "low": 16, "width": 16},
+        {"name": "k", "reg": "rs2", "low": 32, "width": 16}
+      ]}
+    ]},
+    {"funct7": 10, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": [
+      {"fields": [
+        {"name": "a", "reg": "rs1", "low": 0, "width": 64},
+        {"name": "b", "reg": "rs2", "low": 0, "width": 64}
+      ]}
+    ]},
+    {"funct7": 11, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": [
+      {"fields": [
+        {"name": "d", "reg": "rs1", "low": 0, "width": 64},
+        {"name": "c", "reg": "rs2", "low": 0, "width": 64}
+      ]}
+    ]},
+    {"funct7": 12, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": [
+      {"fields": [
+        {"name": "a_stride", "reg": "rs1", "low": 0, "width": 64},
+        {"name": "b_stride", "reg": "rs2", "low": 0, "width": 64}
+      ]}
+    ]},
+    {"funct7": 13, "name": "LOOP_WS_CONFIG", "unit": "config", "layouts": [
+      {"fields": [
+        {"name": "d_stride", "reg": "rs1", "low": 0, "width": 64},
+        {"name": "c_stride", "reg": "rs2", "low": 0, "width": 64}
+      ]}
+    ]},
     {"funct7": 14, "name": "MVIN3", "unit": "load", "layouts": [
       {"fields": [
         {"name": "dram_addr", "reg": "rs1", "low": 0, "width": 64},
