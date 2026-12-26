@@ -397,13 +397,25 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
     if (d.empty())
         return {};   /* adding to an uninitialized PE does not initialize it */
     if (pe_active()) {
-        if (a.empty() || b.empty())
-            return {};    /* what a user's operation does with garbage is unknown */
+        if (a.empty() || b.empty()) {
+            /* Garbage in: defined only where the operation gives one result whatever it holds,
+             * as the base's product with zeros does. Try the ends of the input type and zero. */
+            Tile known;
+            for (const int64_t guess : {int64_t(0), int64_t(-128), int64_t(127)}) {
+                const Tile any(std::size_t(dim) * dim, guess);
+                Tile found = mesh_product(a.empty() ? any : a, b.empty() ? any : b, d, output_rows);
+                if (!known.empty() && found != known)
+                    return {};
+                known = std::move(found);
+            }
+            return known;
+        }
         Tile result(d.begin(), d.begin() + std::size_t(output_rows) * dim);
         for (uint32_t i = 0; i < output_rows; ++i) {
             int64_t *partial = result.data() + i * dim;
             for (uint32_t k = 0; k < dim; ++k) {
-                pe_->apply({a[i * dim + k], b.data() + k * dim, partial, dim, exec_.pe_setting});
+                pe_->apply({a[i * dim + k], b.data() + k * dim, partial, dim, exec_.pe_setting,
+                            exec_.weight_stationary});
                 for (uint32_t j = 0; j < dim; ++j)
                     partial[j] = wrap_signed(partial[j], config_.array_output_bits);
             }

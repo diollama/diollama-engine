@@ -117,6 +117,7 @@ struct PeRow
     int64_t       *partial;   /* in: from the PE above; out: to the PE below */
     uint32_t       lanes;     /* always DIM: padding is zeros, and is computed */
     uint32_t       setting;   /* 0 only if the operation is `always` */
+    bool           ws;        /* b holds weights and partial moves; under OS partial stays */
 };
 
 /* The operation of every PE, instead of partial + a * b, and whatever sits
@@ -130,6 +131,7 @@ struct PeStage
     uint32_t hop_latency = 0;  /* cycles added between neighbouring PEs */
     void (*apply)(const PeRow &) = nullptr;
     bool always = false;       /* setting 0 selects it too */
+    int32_t extra_cycles = 0;  /* added once to a pass: its depth beyond the base array's */
 };
 
 /* Cycles a row of @dim elements occupies something that takes @rate a cycle. */

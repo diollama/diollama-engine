@@ -23,8 +23,11 @@ static int64_t reference(unsigned operation, int64_t a, int64_t b, int64_t parti
     }
 }
 
+static bool told_ws;
+
 static void operation(const PeRow &row)
 {
+    told_ws = row.ws;
     const unsigned chosen = row.setting ? row.setting : 2;   /* what `always` runs unasked */
     for (uint32_t j = 0; j < row.lanes; ++j) {
         const int64_t product = row.a * row.b[j];
@@ -57,6 +60,7 @@ struct Case
     uint32_t dim = 16;
     bool ws = true, functional = false, stage = true, always = false;
     unsigned operation = 1, latency = 0;
+    int extra = 0;
 };
 
 struct Result
@@ -80,7 +84,7 @@ static Result run(const Case &c)
 {
     GeneratedProfile design;
     design.units = {"Pe"};
-    design.pe = PeStage{"Pe", c.latency, operation, c.always};
+    design.pe = PeStage{"Pe", c.latency, operation, c.always, c.extra};
     StandaloneHost host(65536, 5);
     auto device = DeviceFactory::instance().create(c.stage ? registered(design) : "gemmini", HostInterface::RoCC,
                                                    host, geometry(c.dim), timing(0, c.functional));
@@ -143,6 +147,7 @@ int main()
                                 partial = reference(op, ws ? a[i * dim + k] : a[k * dim + i], b[k * dim + j], partial);
                             CHECK(r.out[i * dim + j] == partial);
                         }
+                    CHECK(!op || told_ws == ws);
                     if (op == 1 && !functional)
                         CHECK(r.trace.events == stock.trace.events && r.trace.spans);
                 }
@@ -163,6 +168,14 @@ int main()
                     CHECK(r.trace.retired.at(r.compute) ==
                           stock.trace.retired.at(stock.compute) + (2 * dim - 1) * latency);
                 }
+            /* A depth of its own is added once, whatever the size, and may be less than the base's. */
+            for (int extra : {-1, 5}) {
+                Case c = base;
+                c.stage = true;
+                c.extra = extra;
+                const auto r = run(c);
+                CHECK(r.trace.retired.at(r.compute) == stock.trace.retired.at(stock.compute) + extra);
+            }
         }
 
     GeneratedProfile unnamed;
