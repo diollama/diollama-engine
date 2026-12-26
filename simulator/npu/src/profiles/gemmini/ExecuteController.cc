@@ -1,5 +1,6 @@
 #include "npu/profiles/gemmini/ExecuteController.h"
 #include "npu/FloatFormat.h"
+#include "npu/profiles/gemmini/BitFields.h"
 #include "npu/profiles/gemmini/DatapathHelpers.h"
 
 #include <algorithm>
@@ -144,7 +145,7 @@ void ExecuteController::configure(const RawCommand &cmd, const Fault &fault)
         exec_.shift = f.in_shift & ((1u << log2_up(config_.accumulator_bits)) - 1);
         exec_.activation = f.activation;
         exec_.scale_bits = f.acc_scale_bits;
-        exec_.pe_setting = pe_ ? uint32_t(cmd.rs1 >> 10) & 0x3f : 0;   /* unused by the base command */
+        exec_.pe_setting = pe_ ? isa::get<uint32_t>(cmd.rs1, isa::EX_SETTING) : 0;
         if (exec_.weight_stationary)
             flush_flip_ = false;
     }

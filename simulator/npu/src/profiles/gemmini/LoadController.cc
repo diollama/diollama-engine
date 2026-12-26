@@ -1,5 +1,6 @@
 #include "npu/profiles/gemmini/LoadController.h"
 #include "npu/FloatFormat.h"
+#include "npu/profiles/gemmini/BitFields.h"
 #include "npu/profiles/gemmini/DatapathHelpers.h"
 
 namespace diollama::npu::gemmini
@@ -12,7 +13,7 @@ const char *LoadController::configure(const RawCommand &cmd, const FootprintCont
         return "CONFIG_LD state id 3 does not exist";
     load_[f.state_id] = {true, f.shrink, ctx.narrow_local_stride(f.block_stride),
                          f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats),
-                         f.scale_bits, stages_.empty() ? 0 : uint32_t(cmd.rs1 >> 5) & 7};
+                         f.scale_bits, stages_.empty() ? 0 : isa::get<uint32_t>(cmd.rs1, isa::LD_SETTING)};
     return nullptr;
 }
 

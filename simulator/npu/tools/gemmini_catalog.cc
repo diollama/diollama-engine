@@ -122,7 +122,26 @@ void layout(const CommandFields &row)
     }
     if (name != row.names.end())
         throw std::logic_error("missing bit slice for " + std::string(*name));
-    cout << "\n      ]}";
+    cout << "\n      ]";
+    /* What only a design's own stages read, 0 unless it says otherwise. */
+    const char *sep = ", \"settings\": [\n";
+    const auto setting = [&](const char *id, BitField f) {
+        cout << sep << "        {\"name\": " << quoted(id) << ", \"reg\": \"rs1\", \"low\": " << f.low
+             << ", \"width\": " << f.width << "}";
+        sep = ",\n";
+    };
+    if (row.funct == Funct::Config) {
+        if (row.config == ConfigKind::Load) {
+            setting("load_setting", LD_SETTING);
+        } else if (row.config == ConfigKind::Store) {
+            setting("store_setting", ST_SETTING);
+            setting("output_setting", ST_OUT_SETTING);
+        } else if (row.config == ConfigKind::Execute) {
+            setting("pe_setting", EX_SETTING);
+        }
+        cout << "\n      ]";
+    }
+    cout << "}";
 }
 } // namespace
 

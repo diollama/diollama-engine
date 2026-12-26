@@ -16,21 +16,6 @@ namespace diollama::npu::isa
 namespace
 {
 
-/*
- * BitField - a contiguous bit range inside a register value.
- *   low:   position of the least significant bit
- *   width: number of bits (1..32)
- *
- * Example: {16, 16} is bits [31:16].
- */
-/* Return the bits of @value described by @f, converted to T. */
-template <class T>
-T get(uint64_t value, BitField f) noexcept
-{
-    const uint64_t mask = (uint64_t{1} << f.width) - 1;
-    return static_cast<T>((value >> f.low) & mask);
-}
-
 /* ---- Local address word (32 bits) ---------------------------------------
  *  31      30          29         28..26    M          M-1..0
  *  is_acc  accumulate  read_full  norm_cmd  garbage    row data

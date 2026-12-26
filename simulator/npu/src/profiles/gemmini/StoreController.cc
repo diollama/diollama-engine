@@ -1,4 +1,5 @@
 #include "npu/profiles/gemmini/StoreController.h"
+#include "npu/profiles/gemmini/BitFields.h"
 #include "npu/profiles/gemmini/DatapathHelpers.h"
 #include "npu/FloatFormat.h"
 
@@ -16,11 +17,10 @@ void StoreController::configure(const RawCommand &cmd)
     store_.config     = f;
     if (f.acc_scale_bits != SCALE_KEEP)
         store_.acc_scale_bits = f.acc_scale_bits;
-    /* rs1[23:12] means nothing to the base command. */
     if (!stages_.empty())
-        store_.setting = uint32_t(cmd.rs1 >> 12) & 0x3f;
+        store_.setting = isa::get<uint32_t>(cmd.rs1, isa::ST_SETTING);
     if (!out_stages_.empty())
-        store_.out_setting = uint32_t(cmd.rs1 >> 18) & 0x3f;
+        store_.out_setting = isa::get<uint32_t>(cmd.rs1, isa::ST_OUT_SETTING);
 }
 
 /*

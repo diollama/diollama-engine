@@ -58,6 +58,8 @@
         {"name": "block_stride", "reg": "rs1", "low": 16, "width": 16},
         {"name": "scale_bits", "reg": "rs1", "low": 32, "width": 32},
         {"name": "dram_stride_bytes", "reg": "rs2", "low": 0, "width": 64}
+      ], "settings": [
+        {"name": "load_setting", "reg": "rs1", "low": 5, "width": 3}
       ]},
       {"configKind": 2, "fields": [
         {"name": "kind", "reg": "rs1", "low": 0, "width": 2},
@@ -73,6 +75,9 @@
         {"name": "ocols", "reg": "rs1", "low": 56, "width": 8},
         {"name": "dram_stride_bytes", "reg": "rs2", "low": 0, "width": 32},
         {"name": "acc_scale_bits", "reg": "rs2", "low": 32, "width": 32}
+      ], "settings": [
+        {"name": "store_setting", "reg": "rs1", "low": 12, "width": 6},
+        {"name": "output_setting", "reg": "rs1", "low": 18, "width": 6}
       ]},
       {"configKind": 0, "fields": [
         {"name": "kind", "reg": "rs1", "low": 0, "width": 2},
@@ -86,6 +91,8 @@
         {"name": "in_shift", "reg": "rs2", "low": 0, "width": 32},
         {"name": "relu6_shift", "reg": "rs2", "low": 32, "width": 16},
         {"name": "c_stride", "reg": "rs2", "low": 48, "width": 16}
+      ], "settings": [
+        {"name": "pe_setting", "reg": "rs1", "low": 10, "width": 6}
       ]}
     ]},
     {"funct7": 1, "name": "MVIN2", "unit": "load", "layouts": [

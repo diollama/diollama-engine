@@ -175,6 +175,33 @@ static Raw encoded(const GeneratedProfile &design, const std::vector<Raw> &raws)
     throw std::logic_error("no encoding");
 }
 
+static const char *scaled(const StageRow &row)
+{
+    for (uint32_t i = 0; i < row.lanes; ++i)
+        row.payload[i] = std::clamp<int64_t>(row.payload[i] * row.setting, -128, 127);
+    return nullptr;
+}
+
+/* CONFIG as the base has it, and the setting of stages on loads: placed, or always @fixed. */
+static GeneratedProfile with_setting(unsigned width, uint64_t fixed)
+{
+    GeneratedProfile design;
+    design.units = {"scaled"};
+    design.dma_to_local.push_back({"scaled", 2, 0, scaled, false});
+    design.encodings.push_back({0, {}});
+    for (const auto &base : bases) {
+        if (base.funct)
+            continue;
+        EncodedPart part{0, base.config, {}};
+        for (const auto &[reg, low, wide] : base.fields)
+            part.fields.push_back({uint8_t(reg), uint8_t(low), uint8_t(wide), uint8_t(reg), uint8_t(low)});
+        if (base.config == 1)
+            part.fields.push_back({1, 5, uint8_t(width), 1, 5, fixed});
+        design.encodings[0].parts.push_back(part);
+    }
+    return design;
+}
+
 template<class F>
 static void refused(F change)
 {
@@ -232,6 +259,15 @@ int main()
         CHECK(run({{8, 0, uint64_t{1} << 40}}, design, functional).reason ==
               "operand bits outside the fields of the design's command");
     }
+
+    /* A setting the design fixes is the one a program would send. */
+    auto asking = plain;
+    for (auto &raw : asking)
+        if (raw.funct == 0 && (raw.rs1 & 3) == 1)
+            raw.rs1 |= 2 << 5;
+    const auto sent = run(asking, with_setting(3, 0), false), fixed = run(plain, with_setting(0, 2), false);
+    CHECK(!sent.faults && !fixed.faults && sent.memory == fixed.memory && sent.seen.events == fixed.seen.events);
+    CHECK(run(plain, with_setting(3, 0), false).memory == run(plain, {}, false).memory && sent.memory != run(plain, {}, false).memory);
 
     refused([](auto &d) { d.encodings[0].funct = 3; });
     refused([](auto &d) { d.encodings.push_back(d.encodings[0]); });
