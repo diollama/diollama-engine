@@ -5,8 +5,8 @@
 #include <optional>
 #include <vector>
 
-#include "npu/profiles/gemmini/GeneratedProfile.h"
 #include "npu/profiles/gemmini/LocalPortRequests.h"
+#include "npu/profiles/gemmini/StageChain.h"
 
 namespace diollama::npu::gemmini
 {
@@ -16,17 +16,16 @@ class StoreController
 public:
     struct StageSpan
     {
-        const RowStage *stage;
+        const RowStage &stage;
         Tick     begin, end;
         uint64_t command_id, parent;
     };
 
     StoreController(Clock clock, uint32_t dim, uint32_t sp_read_delay, uint32_t acc_scale_latency,
-                    uint32_t acc_scale_units, const RowStage *stage, const RowStage *out_stage)
+                    uint32_t acc_scale_units, StageChain stages, StageChain out_stages)
         : clock_(clock), sp_read_delay_(sp_read_delay), acc_scale_latency_(acc_scale_latency),
           scaler_cycles_(row_cycles(dim, acc_scale_units)),
-          stage_cycles_(stage ? row_cycles(dim, stage->rate) : 0),
-          out_cycles_(out_stage ? row_cycles(dim, out_stage->rate) : 0), stage_(stage), out_stage_(out_stage) {}
+          stages_(std::move(stages)), out_stages_(std::move(out_stages)) {}
 
     const isa::ConfigStFields &config() const { return store_.config; }
     void configure(const RawCommand &cmd);
@@ -72,9 +71,9 @@ private:
 
     Clock clock_;
     uint32_t sp_read_delay_, acc_scale_latency_;
-    uint32_t scaler_cycles_, stage_cycles_, out_cycles_;   /* cycles one row occupies each */
-    const RowStage *stage_, *out_stage_;                   /* before and behind pooling    */
-    Tick scaler_free_ = 0, stage_free_ = 0, out_free_ = 0;
+    uint32_t scaler_cycles_;                /* cycles one row occupies it */
+    StageChain stages_, out_stages_;        /* before and behind pooling  */
+    Tick scaler_free_ = 0;
     struct StoreState
     {
         bool                    valid      = false;
@@ -91,7 +90,7 @@ private:
         int sp_bank;  // -1 for ACC or garbage
         std::deque<Chunk> packets;
         std::vector<uint8_t> data;
-        bool staged, staged_out;
+        StageChain::Taken stages, stages_out;
     };
     std::deque<StoreRow> store_norm_, store_scale_, store_pipe_;
     std::optional<StoreRow> writer_row_;

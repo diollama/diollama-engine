@@ -2980,8 +2980,6 @@ static void mesh_inputs()
     };
     static Matrix seen;
     static bool negate;
-    static unsigned tags;
-    const char *ports[] = {"mesh.a", "mesh.b", "mesh.d"};
     for (unsigned port = 0; port < 3; ++port)
     for (bool ws : {false, true})
     for (unsigned mode = 0; mode < 3; ++mode) {
@@ -2997,23 +2995,17 @@ static void mesh_inputs()
         Tick base = 0;
         for (int op : {0, 1, 2}) {
             seen.clear();
-            tags = 0;
             negate = op == 2;
             auto profile = std::make_shared<GeneratedProfile>();
             profile->units.insert("Input");
-            profile->edges[{"spad.read", ports[port]}] = "Input";
-            profile->spad_to_mesh[port] = InputStage{3, [](const MeshRow &row) {
-                CHECK(!row.destination.garbage && !row.destination.is_acc);
-                CHECK(row.last == row.completion.has_value());
-                if (row.last) {
-                    CHECK(*row.completion == row.sequence);
-                    ++tags;
-                }
+            profile->spad_to_mesh[port] = {RowStage{"Input", 3, 0, [](const StageRow &row) -> const char * {
+                CHECK(!row.wide);
                 seen.emplace_back(row.payload, row.payload + row.lanes);
                 if (negate)
                     for (unsigned i = 0; i < row.lanes; ++i)
                         row.payload[i] = -row.payload[i];
-            }};
+                return nullptr;
+            }, true}};
             Rig r(gemmini_d16(), timing(16), 65536, 100, op ? profile : nullptr);
             InputTrace trace;
             r.device.set_trace(&trace);
@@ -3043,7 +3035,7 @@ static void mesh_inputs()
                 base = tick;
                 continue;
             }
-            CHECK(seen == expected && tags == 1);
+            CHECK(seen == expected);
             CHECK(trace.starts.size() == expected.size());
             for (unsigned i = 0; i < trace.starts.size(); ++i)
                 CHECK(trace.starts[i] == trace.starts.front() + i * 1000);
@@ -3075,8 +3067,8 @@ static void mesh_writeback()
             auto profile = std::make_shared<GeneratedProfile>();
             if (latency >= 0) {
                 profile->units.insert("shift");
-                profile->edges[{"mesh.resp", "acc.write"}] = "shift";
-                profile->mesh_to_acc = MeshStage{uint32_t(latency), [](const MeshRow &) {}};
+                profile->mesh_to_acc = {RowStage{"shift", uint32_t(latency), 0,
+                    [](const StageRow &) -> const char * { return nullptr; }, true}};
             }
             const auto t = timing(16);
             Rig r(gemmini_d16(), t, 1 << 16, 100, latency < 0 ? nullptr : profile);

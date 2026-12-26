@@ -12,7 +12,7 @@ const char *LoadController::configure(const RawCommand &cmd, const FootprintCont
         return "CONFIG_LD state id 3 does not exist";
     load_[f.state_id] = {true, f.shrink, ctx.narrow_local_stride(f.block_stride),
                          f.dram_stride_bytes, std::max<uint8_t>(1, f.pixel_repeats),
-                         f.scale_bits, stage_ ? uint32_t(cmd.rs1 >> 5) & 7 : 0};
+                         f.scale_bits, stages_.empty() ? 0 : uint32_t(cmd.rs1 >> 5) & 7};
     return nullptr;
 }
 
@@ -57,12 +57,12 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
     if (pixel_repeats > 1 && (to_acc || uint64_t(dst.cols) * pixel_repeats > ctx.config.dim))
         return "MVIN pixel packing outside SPAD row";
 
-    /* The zero writer passes the stage by. */
-    const bool staged = stage_ && cmd.rs1 != 0 && stage_->takes(ld.setting, elem_bits == ctx.config.accumulator_bits);
-    if (staged && pixel_repeats > 1)
+    /* The zero writer passes the stages by. */
+    const auto stages = cmd.rs1 != 0 ? stages_.taken(ld.setting, elem_bits == ctx.config.accumulator_bits) : 0;
+    if (stages && pixel_repeats > 1)
         return "MVIN pixel packing with a stage on the load path";
 
-    unit.cur.staged           = staged;
+    unit.cur.stages           = stages;
     unit.cur.stage_setting    = ld.setting;
     unit.cur.stage_scale_bits = ld.scale_bits;
     unit.cur.dst           = dst;
@@ -103,16 +103,14 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
             }
         } else if (unit.cur.mvin_scale_bits)
             scale_row(elems, *unit.cur.mvin_scale_bits, 8);
-        if (!unit.cur.staged)
-            return nullptr;
         for (uint32_t at = 0; at < dst.cols; at += dim)
-            if (const char *reason = stage_->apply({elems.data() + at, std::min(dim, dst.cols - at),
+            if (const char *reason = stages_.apply(unit.cur.stages, {elems.data() + at, std::min(dim, dst.cols - at),
                     unit.cur.elem_bits == config.accumulator_bits, unit.cur.stage_scale_bits,
                     unit.cur.stage_setting}))
                 return reason;
         return nullptr;
     };
-    if (unit.cur.staged)
+    if (unit.cur.stages)
         for (uint32_t r = 0; r < dst.rows; ++r)
             if (const char *reason = load_row(r))
                 return reason;

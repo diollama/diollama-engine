@@ -4,7 +4,7 @@
 
 #include "npu/profiles/gemmini/IssuePolicy.h"
 #include "npu/profiles/gemmini/LocalPorts.h"
-#include "npu/profiles/gemmini/GeneratedProfile.h"
+#include "npu/profiles/gemmini/StageChain.h"
 
 namespace diollama::npu::gemmini
 {
@@ -23,8 +23,9 @@ public:
             uint32_t rows, shift;
         };
         std::vector<Result> results;
+        StageChain::Taken stages = 0;      /* that the results pass        */
+        bool by_row = false;               /* one row a cycle, not a tile  */
         uint32_t next_row = 0;
-        std::optional<uint64_t> completion;
         bool os_delayed = false;
         bool pending = false;
     };
@@ -32,9 +33,14 @@ public:
     ExecuteController(const NpuConfig &config, LocalMemory &mem, const isa::LocalAddressLayout &layout,
                       const Station &rs, uint32_t min_rows, bool serial, const GeneratedProfile *profile)
         : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial),
-          stage_(profile && profile->mesh_to_acc ? &*profile->mesh_to_acc : nullptr),
-          inputs_(profile ? &profile->spad_to_mesh : nullptr),
-          pe_(profile && profile->pe ? &*profile->pe : nullptr) {}
+          pe_(profile && profile->pe ? &*profile->pe : nullptr)
+    {
+        if (!profile)
+            return;
+        outputs_ = {profile->mesh_to_acc, config.dim};
+        for (unsigned port = 0; port < 3; ++port)
+            inputs_[port] = {profile->spad_to_mesh[port], config.dim};
+    }
 
     bool weight_stationary() const noexcept { return exec_.weight_stationary; }
     /* Whether passes run the user's PE operation instead of the base one. */
@@ -50,7 +56,10 @@ public:
     void start_compute(Slot &unit);
     /* Advance one nonempty mesh pass by one edge; true on the last input. */
     bool mesh_edge(Current &x, Tick now, LocalPorts &ports) const;
-    const InputStage *input_stage(unsigned port, const isa::MatrixOperand &tile) const;
+    /* The stages on the way to A, B, D and from the array to the accumulator. */
+    const StageChain &inputs(unsigned port) const { return inputs_[port]; }
+    const StageChain &outputs() const { return outputs_; }
+    StageChain::Taken input_stages(unsigned port, const isa::MatrixOperand &tile) const;
 
     /* Report each fault synchronously, including a drain that continues to update state. */
     using Fault = std::function<void(const char *)>;
@@ -119,10 +128,10 @@ private:
     };
 
     bool read_tile(const Fault &fault, isa::MatrixOperand m, bool transpose, uint16_t stride, Tile &tile,
-                   const Slot &unit, unsigned port, bool inserted = false);
+                   unsigned port, bool inserted = false);
     Tile mesh_product(const Tile &a, const Tile &b, const Tile &d, uint32_t output_rows) const;
     const Entry *overlapping_preload(const Slot &unit, const isa::MatrixOperand &tag) const;
-    void produce(const Slot &unit, const Fault &fault, Writeback *out, const isa::MatrixOperand &c,
+    void produce(const Fault &fault, Writeback *out, const isa::MatrixOperand &c,
                  Tile &&tile, uint32_t rows, uint32_t shift);
     void write_tile(const Fault &fault, const isa::MatrixOperand &c, const Tile &tile,
                     uint32_t rows, uint32_t shift, uint32_t first = 0);
@@ -133,9 +142,8 @@ private:
     const Station                 &rs_;
     uint32_t min_rows_;
     bool serial_;
-    const MeshStage *stage_;
-    const InputStages *inputs_;
     const PeStage *pe_;
+    StageChain outputs_, inputs_[3];
 
     ExecState                exec_;
     std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */

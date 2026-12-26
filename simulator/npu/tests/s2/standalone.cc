@@ -81,7 +81,7 @@ static Tick exercise(const std::string &profile, int shift, Path path)
         // The D16 dot product cannot reach the i32 limits. Exercise them
         // directly at the registered stage's full-width input.
         int64_t limits[] = {INT32_MIN, INT32_MAX};
-        gemmini.extensions()->mesh_to_acc->apply({limits, 2, {}, 1, 0, true, 1});
+        gemmini.extensions()->mesh_to_acc.front().apply({limits, 2, true, 0, 0});
         CHECK(limits[0] == reference(INT32_MIN, shift));
         CHECK(limits[1] == reference(INT32_MAX, shift));
     }

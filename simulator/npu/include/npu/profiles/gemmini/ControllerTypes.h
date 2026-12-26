@@ -58,8 +58,8 @@ struct Current
     Input mesh[3]; // A, B, D; D reads rows in reverse order
     uint32_t mesh_rows = 0;
     bool from_acc = false, pooled = false;
-    bool staged = false;               /* its rows pass a RowStage     */
-    bool staged_out = false;           /* MVOUT: and the one before DMA */
+    uint32_t stages = 0;               /* StageChain::Taken of its rows */
+    uint32_t stages_out = 0;           /* MVOUT: and before the DMA     */
     uint32_t stage_setting = 0, stage_scale_bits = 0;   /* MVIN, latched */
     bool     zero_fill = false, broadcast = false;
 };

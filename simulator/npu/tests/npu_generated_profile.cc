@@ -35,10 +35,10 @@ int main()
     GeneratedProfile design;
     design.units.insert("shift");
     design.descriptors.emplace(64, GeneratedProfile::Descriptor{"SHIFT", "shift"});
-    design.edges[{"mesh.resp", "acc.write"}] = "shift";
+    design.edges.emplace(ProfileEdge{"mesh.resp", "acc.write"}, "shift");
     register_generated(factory, "example", design);
     rejects("duplicate", [&] { register_generated(factory, "example", {}); });
-    design.edges[{"mesh.resp", "mesh.a"}] = "shift";
+    design.edges.emplace(ProfileEdge{"mesh.resp", "mesh.a"}, "shift");
     rejects("unsupported edge", [&] { register_generated(factory, "invalid", design); });
     design.edges.clear();
     design.descriptors[2] = {"OVERRIDE_MVIN", "shift"};
@@ -77,7 +77,7 @@ int main()
         throw std::runtime_error("unused generated track missing from trace");
     const auto *data = dynamic_cast<GemminiDevice &>(*generated).extensions();
     if (!data || data->descriptors.size() != 1 || data->descriptors.at(64).name != "SHIFT" ||
-        !data->units.count("shift") || data->edges.at({"mesh.resp", "acc.write"}) != "shift")
+        !data->units.count("shift") || data->edges.find({"mesh.resp", "acc.write"})->second != "shift")
         throw std::runtime_error("generated device lost its registered extensions");
     if (dynamic_cast<GemminiDevice &>(*original).extensions())
         throw std::runtime_error("extensions leaked into the default profile");

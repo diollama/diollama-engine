@@ -1,41 +1,15 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <optional>
+#include <vector>
 
 #include "npu/profiles/gemmini/Isa.h"
 #include "npu/runtime/DeviceFactory.h"
 
 namespace diollama::npu::gemmini
 {
-
-/* Non-stallable mesh stream. Active lanes are the prefix [0, lanes).
- * The payload is borrowed only for the duration of the stage call. */
-struct MeshRow
-{
-    int64_t *payload;
-    uint32_t lanes;
-    isa::LocalAddress destination;
-    uint64_t sequence, parent;
-    bool last;
-    std::optional<uint64_t> completion;
-};
-
-struct MeshStage
-{
-    uint32_t latency = 0;
-    void (*apply)(const MeshRow &) = nullptr;
-    enum Mode { Tile, WsRows } mode = Tile;
-};
-
-struct InputStage
-{
-    uint32_t latency;
-    void (*apply)(const MeshRow &);
-    enum Guard { Always, WS, OS } guard = Always;
-};
-
-using InputStages = std::array<std::optional<InputStage>, 3>; // A, B, D
 
 inline std::set<ProfileEdge> insertion_edges()
 {
@@ -78,12 +52,16 @@ struct RowStage
     const char *(*apply)(const StageRow &) = nullptr;
     bool always = false;   /* with any program, asked for or not             */
     enum Rows { Any, Wide, Narrow } rows = Any;   /* the element width it is for */
+    enum Flow { Both, WS, OS } flow = Both;       /* array wires: the dataflow   */
 
-    bool takes(uint32_t setting, bool wide) const
+    bool takes(uint32_t setting, bool wide, bool weight_stationary) const
     {
-        return (always || setting) && (rows == Any || (rows == Wide) == wide);
+        return (always || setting) && (rows == Any || (rows == Wide) == wide) &&
+               (flow == Both || (flow == WS) == weight_stationary);
     }
 };
+
+using Stages = std::vector<RowStage>;   /* in the order a row meets them */
 
 /* One step of a pass: @a meets a row of the other operand in one row of PEs. */
 struct PeRow
@@ -125,24 +103,28 @@ struct GeneratedProfile
 
     std::map<uint8_t, Descriptor> descriptors; // RoCC funct7
     std::set<std::string> units;
-    std::map<ProfileEdge, std::string> edges;  // insertion edge -> unit
-    std::optional<MeshStage> mesh_to_acc;
-    InputStages spad_to_mesh{};
+    std::multimap<ProfileEdge, std::string> edges;  // insertion edge -> its units
+    /* Array wires carry no setting, so their stages are `always`, and take a row a cycle.
+     * Rows of the result, before the accumulator. With a stage for WS alone they are
+     * written one a cycle; otherwise the tile lands at once, as in the base design. */
+    Stages mesh_to_acc;
+    std::array<Stages, 3> spad_to_mesh;             // SPAD rows to A, B and D
     std::optional<MemoryStage> memory;
     std::optional<PeStage> pe;
     /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
-    std::optional<RowStage> dma_to_local;
+    Stages dma_to_local;
     /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[17:12]. */
-    std::optional<RowStage> acc_to_store;
+    Stages acc_to_store;
     /* MVOUT rows from either memory, behind pooling and before the DMA. Setting: CONFIG_ST rs1[23:18]. */
-    std::optional<RowStage> store_to_dma;
+    Stages store_to_dma;
 
     template<class F>
     void for_each_row_stage(F f) const
     {
-        for (const auto *stage : {&dma_to_local, &acc_to_store, &store_to_dma})
-            if (*stage)
-                f(**stage);
+        for (const auto *stages : {&mesh_to_acc, &spad_to_mesh[0], &spad_to_mesh[1], &spad_to_mesh[2],
+                                   &dma_to_local, &acc_to_store, &store_to_dma})
+            for (const auto &stage : *stages)
+                f(stage);
     }
     /* Throws std::invalid_argument for a geometry the units were not compiled for. */
     void (*check)(const NpuConfig &) = nullptr;

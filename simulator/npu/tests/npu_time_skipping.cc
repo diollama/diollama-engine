@@ -299,7 +299,7 @@ void compare(Run &fast, Run &cycle)
     }
     for (unsigned i = 0; i < a.writebacks_.size(); ++i) {
         auto &x = a.writebacks_[i], &y = b.writebacks_[i];
-        CHECK(x.pending == y.pending && x.next_row == y.next_row && x.completion == y.completion);
+        CHECK(x.pending == y.pending && x.next_row == y.next_row && x.stages == y.stages && x.by_row == y.by_row);
         CHECK(x.results.size() == y.results.size());
         for (unsigned j = 0; j < x.results.size(); ++j)
             CHECK(x.results[j].tile == y.results[j].tile && x.results[j].rows == y.results[j].rows);

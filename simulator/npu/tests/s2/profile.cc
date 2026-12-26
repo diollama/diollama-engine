@@ -78,14 +78,13 @@ using namespace diollama::npu::gemmini;
 constexpr uint32_t DIM = 16;
 
 /* RoundShift on mesh.resp -> acc.write: latency 3, II 1 (user). */
-void mesh_to_acc(const MeshRow &row)
+const char *stage_0(const StageRow &row)
 {
-    if (!row.lanes)
-        return; /* a masked row carries only its completion */
     std::array<int64_t, DIM> lanes{};
     std::copy_n(row.payload, row.lanes, lanes.begin());
-    (void)diollama_generated::unit0::apply({lanes.data()}, {}, lanes.data());
+    const bool bad = diollama_generated::unit0::apply({lanes.data()}, {}, lanes.data());
     std::copy_n(lanes.begin(), row.lanes, row.payload);
+    return bad ? "RoundShift: non-finite operand" : nullptr;
 }
 
 void check(const NpuConfig &geometry)
@@ -98,8 +97,8 @@ GeneratedProfile additions()
 {
     GeneratedProfile profile;
     profile.units = {"RoundShift"};
-    profile.edges[{"mesh.resp", "acc.write"}] = "RoundShift";
-    profile.mesh_to_acc = MeshStage{3, mesh_to_acc, MeshStage::WsRows};
+    profile.edges.emplace(ProfileEdge{"mesh.resp", "acc.write"}, "RoundShift");
+    profile.mesh_to_acc.push_back({"RoundShift", 3, 0, stage_0, true, RowStage::Wide, RowStage::WS});
     profile.check = check;
     return profile;
 }

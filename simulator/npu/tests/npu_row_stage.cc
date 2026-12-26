@@ -91,7 +91,7 @@ static Result run(const Setup &s)
     if (s.stage) {
         GeneratedProfile design;
         design.units = {"Convert"};
-        design.acc_to_store = RowStage{"Convert", s.latency, s.rate, convert};
+        design.acc_to_store = {RowStage{"Convert", s.latency, s.rate, convert}};
         name = registered(design);
     }
     StandaloneHost host(65536, 5);
@@ -168,7 +168,7 @@ static Result run(const Out &o)
     if (o.stage) {
         GeneratedProfile design;
         design.units = {"Add"};
-        design.store_to_dma = RowStage{"Add", o.latency, o.rate, add};
+        design.store_to_dma = {RowStage{"Add", o.latency, o.rate, add}};
         name = registered(design);
     }
     StandaloneHost host(65536, 5);
@@ -268,7 +268,7 @@ static Result run(const Load &l)
     if (l.stage) {
         GeneratedProfile design;
         design.units = {"Offset"};
-        design.dma_to_local = RowStage{"Offset", l.latency, l.rate, offset};
+        design.dma_to_local = {RowStage{"Offset", l.latency, l.rate, offset}};
         name = registered(design);
     }
     StandaloneHost host(65536, 5);
@@ -408,7 +408,7 @@ static const char *invert(const StageRow &row)
 
 static void check_always()
 {
-    using Place = std::optional<RowStage> GeneratedProfile::*;
+    using Place = Stages GeneratedProfile::*;
     for (Place place : {&GeneratedProfile::dma_to_local, &GeneratedProfile::acc_to_store,
                         &GeneratedProfile::store_to_dma})
         for (bool wide : {true, false})
@@ -437,7 +437,7 @@ static void check_always()
                     };
                     GeneratedProfile design;
                     design.units = {"Invert"};
-                    design.*place = RowStage{"Invert", 0, 0, invert, true, rows};
+                    design.*place = {RowStage{"Invert", 0, 0, invert, true, rows}};
                     const auto stock = move("gemmini"), staged = move(registered(design));
                     const bool applies = rows == RowStage::Any || (rows == RowStage::Wide) == wide;
                     CHECK(staged.second == stock.second);   /* latency 0 */
@@ -523,7 +523,7 @@ int main()
     }
 
     GeneratedProfile unnamed;
-    unnamed.acc_to_store = RowStage{"Convert", 0, 0, convert};
+    unnamed.acc_to_store = {RowStage{"Convert", 0, 0, convert}};
     try {
         register_generated(DeviceFactory::instance(), "unnamed", unnamed);
         CHECK(false && "accepted a stage of no unit");

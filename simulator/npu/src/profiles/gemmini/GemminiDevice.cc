@@ -59,10 +59,10 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),
       mem_(config, AccumulatePolicy::Wrap),
-      load_(config_.dim, additions_ && additions_->dma_to_local ? &*additions_->dma_to_local : nullptr),
+      load_(additions_ ? StageChain(additions_->dma_to_local, config_.dim) : StageChain()),
       store_(timing.clock, config_.dim, timing.sp_read_delay, timing.acc_scale_latency, timing.acc_scale_units,
-             additions_ && additions_->acc_to_store ? &*additions_->acc_to_store : nullptr,
-             additions_ && additions_->store_to_dma ? &*additions_->store_to_dma : nullptr),
+             additions_ ? StageChain(additions_->acc_to_store, config_.dim) : StageChain(),
+             additions_ ? StageChain(additions_->store_to_dma, config_.dim) : StageChain()),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
@@ -102,24 +102,10 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
             u.queue = queue;
             units_.push_back(u);
         }
-    if (additions_) {
-        const char *ports[] = {"mesh.a", "mesh.b", "mesh.d"};
-        for (unsigned i = 0; i < 3; ++i) {
-            const auto &stage = additions_->spad_to_mesh[i];
-            if (!stage)
-                continue;
-            const auto edge = additions_->edges.find({"spad.read", ports[i]});
-            if (!stage->apply || edge == additions_->edges.end())
-                throw std::invalid_argument("mesh input requires a row operation and track");
-            input_tracks_[i] = &edge->second;
-            staged_inputs_ = true;
-        }
-    }
-    if (additions_ && additions_->mesh_to_acc) {
-        if (!additions_->mesh_to_acc->apply)
-            throw std::invalid_argument("mesh output stage requires a row operation");
+    for (unsigned port = 0; port < 3; ++port)
+        staged_inputs_ |= !execute_.inputs(port).empty();
+    if (!execute_.outputs().empty())
         writebacks_.resize(units_.size());
-    }
     if (additions_ && additions_->memory) {
         const auto &stage = *additions_->memory;
         if (fp || stage.dim != config_.dim)
@@ -681,7 +667,7 @@ void GemminiDevice::process_event()
             dma_.accept_put(now(), q, c, *id);
             return true;
         }, [this](const StoreController::StageSpan &s) {
-            trace(UnitSpan{s.stage->unit, s.begin, s.end, s.command_id, s.parent});
+            trace(UnitSpan{s.stage.unit, s.begin, s.end, s.command_id, s.parent});
         });
         return;
     }
@@ -729,16 +715,18 @@ void GemminiDevice::memory_responded()
                 const auto reserve = [&](Tick at, uint32_t count, uint32_t block) {
                     return x.local_done = local_ports_.reserve_dma_writes(now(), {x, at, count, row, block});
                 };
-                if (!x.staged) {
+                if (!x.stages) {
                     reserve(first, blocks, first_block);
                     return;
                 }
                 for (uint32_t b = 0; b < blocks; ++b) {
                     const Tick arrival = first + b * timing_.clock.period;
-                    const auto [in, out] = load_.pass_stage(arrival, timing_.clock.period,
-                        [&](Tick at) { return reserve(at, 1, first_block + b); });
+                    const Tick in = load_.stages().pass(x.stages, arrival, timing_.clock.period,
+                        [&](Tick at) { return reserve(at, 1, first_block + b); },
+                        [&](const RowStage &stage, Tick begin, Tick end) {
+                            trace(UnitSpan{stage.unit, begin, end, unit.q.command.command_id, unit.q.parent});
+                        });
                     dma_.hold_d_until(last + (in - arrival));   /* a waiting row fills the BeatMerger */
-                    trace(UnitSpan{additions_->dma_to_local->unit, in, out, unit.q.command.command_id, unit.q.parent});
                 }
             });
         finish_read_packet(unit, chunk, *response);
@@ -972,13 +960,16 @@ void GemminiDevice::advance_mesh(Slot &unit)
             if (input.sent == before[i])
                 continue;
             advanced = true;
-            const auto *stage = execute_.input_stage(i, input.tile);
             const auto row = i == 2 ? config_.dim - 1 - before[i] : before[i];
-            if (!stage || row >= input.tile.rows)
+            if (row >= input.tile.rows)
                 continue;
-            const Tick end = edge_after_cycles(stage->latency);
-            ready = std::max(ready, end);
-            trace(UnitSpan{*input_tracks_[i], now(), end, unit.q.command.command_id, unit.q.parent});
+            Tick at = now();
+            execute_.inputs(i).each(execute_.input_stages(i, input.tile), [&](const RowStage &stage, unsigned) {
+                const Tick end = at + stage.latency * timing_.clock.period;
+                trace(UnitSpan{stage.unit, at, end, unit.q.command.command_id, unit.q.parent});
+                at = end;
+            });
+            ready = std::max(ready, at);
         }
         if (advanced)
             next_input_ = std::max(ready, next_input_) + timing_.clock.period;
@@ -1077,29 +1068,28 @@ void GemminiDevice::apply_command(Slot &unit, ExecuteController::Writeback *out)
 
 bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out, const Work &before)
 {
-    const auto &stage = *additions_->mesh_to_acc;
     if (!out.pending) {
-        out.completion.reset();
         apply_command(unit, &out);
         // Capture pass state before another in-flight pass changes the PE banks.
         out.os_delayed = execute_.os_delayed();
         Tick commit = last_commit_;
-        if (out.results.empty())
-            out.completion = unit.seq;
-        else {
-            commit = edge_after_cycles(stage.latency);
-            const auto rows = stage.mode == MeshStage::WsRows ? out.results.front().rows : 1u;
+        if (!out.results.empty()) {
+            const Tick period = timing_.clock.period;
+            const uint32_t latency = execute_.outputs().latency(out.stages);
+            commit = edge_after_cycles(latency);
+            const auto rows = out.by_row ? out.results.front().rows : 1u;
             // A short pass following a full pass cannot reuse its last row slot.
-            if (stage.mode == MeshStage::WsRows && commit <= last_commit_)
-                commit = last_commit_ + timing_.clock.period;
-            last_commit_ = commit + (rows - 1) * timing_.clock.period;
-            const auto edge = additions_->edges.find({"mesh.resp", "acc.write"});
-            if (edge != additions_->edges.end())
-                for (uint32_t i = 0; i < rows; ++i) {
-                    const Tick delta = i * timing_.clock.period;
-                    trace(UnitSpan{edge->second, commit + delta - stage.latency * timing_.clock.period, commit + delta,
-                                   unit.q.command.command_id, unit.q.parent});
-                }
+            if (out.by_row && commit <= last_commit_)
+                commit = last_commit_ + period;
+            last_commit_ = commit + (rows - 1) * period;
+            for (uint32_t i = 0; i < rows; ++i) {
+                Tick at = commit + i * period - latency * period;
+                execute_.outputs().each(out.stages, [&](const RowStage &stage, unsigned) {
+                    const Tick end = at + stage.latency * period;
+                    trace(UnitSpan{stage.unit, at, end, unit.q.command.command_id, unit.q.parent});
+                    at = end;
+                });
+            }
         }
         // An output-free pass must not overtake an older PRELOAD tag.
         if (commit > now()) {
@@ -1218,11 +1208,9 @@ void GemminiDevice::finish_unit(Slot &unit)
         unit.event = edge_after_cycles(1);
 
     if (queue == Queue::Execute) {
-        const auto tag = out ? out->completion : std::optional{seq};
-        if (tag)
-            execute_.finish(command_spec(q.funct).kind, *tag, faulted,
-                            out ? out->os_delayed : execute_.os_delayed(),
-                            [this](uint64_t id) { complete(id); });
+        execute_.finish(command_spec(q.funct).kind, seq, faulted,
+                        out ? out->os_delayed : execute_.os_delayed(),
+                        [this](uint64_t id) { complete(id); });
     } else
         complete(seq);
     // A later MVIN may have all its payloads before an overlapping older

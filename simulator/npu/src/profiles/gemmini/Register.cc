@@ -101,11 +101,24 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
         if (!stage.apply || !additions.units.count(stage.unit))
             throw std::invalid_argument("invalid row stage: " + stage.unit);
     });
+    const auto refuse = [](const Stages &stages, bool array) {
+        if (stages.size() > 32)
+            throw std::invalid_argument("more than 32 stages at one place");
+        for (const auto &stage : stages)
+            if (array ? stage.rate || !stage.always : stage.flow != RowStage::Both)
+                throw std::invalid_argument(stage.unit + (array ? ": a stage on an array wire takes every row, one a cycle"
+                                                                : ": only array wires know the dataflow"));
+    };
+    for (const auto *stages : {&additions.mesh_to_acc, &additions.spad_to_mesh[0], &additions.spad_to_mesh[1],
+                               &additions.spad_to_mesh[2]})
+        refuse(*stages, true);
+    for (const auto *stages : {&additions.dma_to_local, &additions.acc_to_store, &additions.store_to_dma})
+        refuse(*stages, false);
     if (additions.memory) {
         const auto &m = *additions.memory;
         if (!additions.descriptors.count(m.funct) || !m.apply || !m.entries || !m.slots || !m.latency)
             throw std::invalid_argument("invalid generated memory stage");
-        if (additions.units.size() == 1 && !additions.mesh_to_acc && additions.edges.empty())
+        if (additions.units.size() == 1 && additions.mesh_to_acc.empty() && additions.edges.empty())
             profile.capabilities.additive_track = {m.dim, additions.descriptors.at(m.funct).unit};
     }
     auto data = std::make_shared<const GeneratedProfile>(std::move(additions));
