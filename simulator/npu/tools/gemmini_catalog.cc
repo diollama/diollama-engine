@@ -38,6 +38,10 @@ constexpr Port ports[] = {
     {"store.out",      "out", "input",       "input_bits"},
     {"dma.write",      "in",  "input",       "input_bits"},
     {"dma.write_full", "in",  "accumulator", "accumulator_bits"},
+    {"dram.read",       "out", "input",       "input_bits"},
+    {"dram.write",      "in",  "input",       "input_bits"},
+    {"dram_full.read",  "out", "accumulator", "accumulator_bits"},
+    {"dram_full.write", "in",  "accumulator", "accumulator_bits"},
     {"pe.partial",     "out", "partial",     "array_output_bits"},
     {"pe.sum",         "in",  "partial",     "array_output_bits"},
 };
@@ -121,7 +125,9 @@ int main()
   ],
   "memoryEndpoints": [
     {"id": "spad", "mode": "ReadyValid", "banks": "spad_banks", "rowsPerBank": "spad_bank_rows", "totalRows": "spad_banks * spad_bank_rows"},
-    {"id": "acc", "mode": "ReadyValid", "banks": "acc_banks", "rowsPerBank": "acc_rows / acc_banks", "totalRows": "acc_rows"}
+    {"id": "acc", "mode": "ReadyValid", "banks": "acc_banks", "rowsPerBank": "acc_rows / acc_banks", "totalRows": "acc_rows"},
+    {"id": "dram", "mode": "ReadyValid"},
+    {"id": "dram_full", "mode": "ReadyValid"}
   ],
   "bankRules": {
     "minBanks": )" << NpuConfig::min_banks << R"(,

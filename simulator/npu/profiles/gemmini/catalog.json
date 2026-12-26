@@ -15,12 +15,18 @@
     {"id": "store.out", "direction": "out", "element": "input", "bits": "input_bits", "lanes": "dim"},
     {"id": "dma.write", "direction": "in", "element": "input", "bits": "input_bits", "lanes": "dim"},
     {"id": "dma.write_full", "direction": "in", "element": "accumulator", "bits": "accumulator_bits", "lanes": "dim"},
+    {"id": "dram.read", "direction": "out", "element": "input", "bits": "input_bits", "lanes": "dim"},
+    {"id": "dram.write", "direction": "in", "element": "input", "bits": "input_bits", "lanes": "dim"},
+    {"id": "dram_full.read", "direction": "out", "element": "accumulator", "bits": "accumulator_bits", "lanes": "dim"},
+    {"id": "dram_full.write", "direction": "in", "element": "accumulator", "bits": "accumulator_bits", "lanes": "dim"},
     {"id": "pe.partial", "direction": "out", "element": "partial", "bits": "array_output_bits", "lanes": "dim"},
     {"id": "pe.sum", "direction": "in", "element": "partial", "bits": "array_output_bits", "lanes": "dim"}
   ],
   "memoryEndpoints": [
     {"id": "spad", "mode": "ReadyValid", "banks": "spad_banks", "rowsPerBank": "spad_bank_rows", "totalRows": "spad_banks * spad_bank_rows"},
-    {"id": "acc", "mode": "ReadyValid", "banks": "acc_banks", "rowsPerBank": "acc_rows / acc_banks", "totalRows": "acc_rows"}
+    {"id": "acc", "mode": "ReadyValid", "banks": "acc_banks", "rowsPerBank": "acc_rows / acc_banks", "totalRows": "acc_rows"},
+    {"id": "dram", "mode": "ReadyValid"},
+    {"id": "dram_full", "mode": "ReadyValid"}
   ],
   "bankRules": {
     "minBanks": 2,
