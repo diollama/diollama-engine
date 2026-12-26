@@ -223,8 +223,22 @@ private:
         std::vector<int64_t> state;
         std::deque<Pending> pending;
         uint32_t sent = 0;
+        struct Arrival {
+            uint32_t left;      /* bytes still to come */
+            Tick ready;
+        };
+        std::vector<Arrival> arrivals;          /* rows from main memory     */
+        std::deque<Chunk> chunks, puts;         /* rows to main memory, and the one on its way */
+        bool last_put = false;
     };
+    bool begin_memory(Slot &unit, MemoryPipe &pipe);
     bool memory_step(Slot &unit, MemoryPipe &pipe);
+    bool stop_memory(Slot &unit, MemoryPipe &pipe);
+    void advance_memory_dma(Slot &unit, MemoryPipe &pipe);
+    void pace_memory(Slot &unit, const MemoryPipe &pipe);
+    void wake_memory(Slot &unit, Tick at);
+    MemoryPipe &pipe_of(const Slot &unit);
+    MemoryPipe functional_pipe_;
     std::vector<MemoryPipe> pipes_;
     std::string bad_operands_, not_finite_;     /* the unit's faults, by its command's name */
     bool start_dma(Slot &unit);
@@ -243,6 +257,7 @@ private:
     void fault(Slot &unit, const char *reason);
     void reject(Slot &unit, const char *reason);
 
+    bool split_rows(Slot &unit, uint64_t base, uint64_t stride, uint32_t tile_cols = 0, uint32_t image_cols = 0);
     bool plan_transfer(Slot &unit, MemoryOp op, uint64_t base, uint64_t stride,
                        uint32_t tile_cols = 0, uint32_t image_cols = 0);
     void dma_edge(Slot &unit);

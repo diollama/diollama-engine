@@ -28,11 +28,17 @@ public:
     const Stream &writer() const { return writer_; }
     const auto &write_acks() const { return write_acks_; }
     void begin_read(Slot &unit) { reader_.owner = &unit; }
+    void drop_read(const Slot &unit)
+    {
+        if (reader_.owner == &unit)
+            reader_.owner = nullptr;
+    }
 
     /* Commit the final beat only after MemoryPort accepts the request. */
     bool can_get(Tick now) const;
     void accept_get(Tick now, Slot &unit, uint64_t id);
-    bool put_ready(Tick now, const Chunk &c);
+    /* @who holds the channel over the beats of its Put. */
+    bool put_ready(Tick now, const Chunk &c, const void *who = nullptr);
     void accept_put(Tick now, const Queued &q, const Chunk &c, uint64_t id);
 
     bool queue_ack(Tick now, const MemoryResponse &response);
@@ -52,6 +58,7 @@ private:
     uint32_t ids_, beat_bytes_;
     Stream reader_, writer_;
     uint32_t write_beat_ = 0;
+    const void *put_owner_ = nullptr;
     Tick next_a_ = 0;
     bool prefer_get_ = false;
     std::unordered_map<uint64_t, WriteAck> write_acks_;

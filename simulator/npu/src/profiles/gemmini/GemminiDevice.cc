@@ -18,6 +18,7 @@
 #include "npu/runtime/EventSelect.h"
 
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 
@@ -475,8 +476,17 @@ void GemminiDevice::run_functional(std::optional<Queued> first)
             return;
         }
         if (additions_ && additions_->memory && q.command.funct7() == additions_->memory->funct) {
-            MemoryPipe pipe;
-            while (!memory_step(unit, pipe)) {}
+            auto &pipe = functional_pipe_ = MemoryPipe{};
+            if (begin_memory(unit, pipe)) {
+                if (unit.cur.to_submit.empty())
+                    while (!memory_step(unit, pipe)) {}
+                if (!unit.cur.to_submit.empty()) {
+                    functional_work_ = work_now() - before;
+                    submit_functional_dma(unit);
+                    return;
+                }
+            }
+            pipe.started = false;
         } else
             apply_command(unit);
         retire_functional(unit, work_now() - before);
@@ -518,7 +528,11 @@ void GemminiDevice::functional_memory_responded(Slot &unit)
     if (!x.in_flight.empty())
         return;
     const Work before = work_now();
-    apply_command(unit);
+    if (!functional_pipe_.started)
+        apply_command(unit);
+    else if (x.op == MemoryOp::Read)
+        while (!memory_step(unit, functional_pipe_)) {}
+    functional_pipe_.started = false;
     Work work = functional_work_;
     work += work_now() - before;
     functional_work_ = {};
@@ -713,6 +727,14 @@ void GemminiDevice::memory_responded()
         const Chunk chunk = it->second;
         x.in_flight.erase(it);
         const Tick last = dma_.queue_read(now(), unit, chunk);
+        if (unit.queue == Queue::Memory) {
+            finish_read_packet(unit, chunk, *response);
+            auto &row = pipe_of(unit).arrivals[chunk.row];
+            row.left -= chunk.size;
+            row.ready = std::max(row.ready, timing_.clock.edge_at_or_after(last) + timing_.clock.period);
+            wake_memory(unit, row.ready);
+            continue;
+        }
         load_.scale_return(unit, chunk, last, timing_.clock, config_, dma_,
             [&](Tick first, uint32_t blocks, uint32_t row, uint32_t first_block) {
                 const auto reserve = [&](Tick at, uint32_t count, uint32_t block) {
@@ -769,6 +791,8 @@ Entry GemminiDevice::make_entry(const Queued &q) const
         const auto &m = *additions_->memory;
         const uint64_t rows = m.rows.of(q.command);
         const auto range = [&](const UnitPort &port, uint64_t count) {
+            if (port.memory == UnitPort::Dram)
+                return runtime::RowRange{};
             const uint64_t start = port.start.of(q.command);
             return runtime::RowRange{true, port.memory == UnitPort::Acc, start, start + count};
         };
@@ -1117,6 +1141,123 @@ bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out,
     return true;
 }
 
+GemminiDevice::MemoryPipe &GemminiDevice::pipe_of(const Slot &unit)
+{
+    return pipes_[size_t(&unit - units_.data()) - (units_.size() - pipes_.size())];
+}
+
+/* Check a unit's command and lay out its rows in main memory. False: it faulted. */
+bool GemminiDevice::begin_memory(Slot &unit, MemoryPipe &pipe)
+{
+    const auto &stage = *additions_->memory;
+    const auto &cmd = unit.q.command;
+    const uint64_t rows = stage.rows.of(cmd), written = stage.reduces ? 1 : rows;
+    const auto fits = [&](const UnitPort &port, uint64_t count) {
+        if (port.memory == UnitPort::Dram)
+            return port.start.of(cmd) <= UINT64_MAX - count * stage.dim * port.bytes();
+        return port.start.of(cmd) + count <= (port.memory == UnitPort::Acc ? mem_.acc_rows() : mem_.spad_rows());
+    };
+    uint64_t named[2] = {};
+    const auto names = [&](const CommandField &field) { named[field.reg - 1] |= field.mask(); };
+    bool good = rows && fits(stage.write, written);
+    for (const auto &port : stage.reads) {
+        good &= fits(port, port.rows == UnitPort::Once ? 1 : rows);
+        names(port.start);
+    }
+    for (const auto &field : stage.fields)
+        names(field);
+    names(stage.write.start);
+    names(stage.rows);
+    if (!good || (cmd.rs1 & ~named[0]) || (cmd.rs2 & ~named[1])) {
+        fault(unit, bad_operands_.c_str());
+        return false;
+    }
+    pipe.started = true;
+    pipe.in.assign(stage.reads.size(), std::vector<int64_t>(stage.dim));
+    pipe.held.assign(stage.reads.size(), false);
+    pipe.state.assign(stage.state, 0);
+    const auto place = [&](const UnitPort &port, uint64_t count) {
+        const uint32_t bytes = stage.dim * port.bytes();
+        unit.cur.rows.assign(count, std::vector<uint8_t>(bytes));
+        split_rows(unit, port.start.of(cmd), bytes);
+    };
+    for (const auto &port : stage.reads)
+        if (port.memory == UnitPort::Dram) {
+            unit.cur.op = MemoryOp::Read;
+            place(port, rows);
+            pipe.arrivals.assign(rows, {stage.dim * port.bytes(), 0});
+        }
+    if (stage.write.memory == UnitPort::Dram) {
+        unit.cur.op = MemoryOp::Write;
+        place(stage.write, written);
+        pipe.chunks.swap(unit.cur.to_submit);
+    }
+    return true;
+}
+
+/* After a fault, wait for what is on the way. True: nothing is. */
+bool GemminiDevice::stop_memory(Slot &unit, MemoryPipe &pipe)
+{
+    pipe.pending.clear();
+    unit.cur.to_submit.clear();
+    dma_.drop_read(unit);
+    if (!functional_active_)
+        advance_memory_dma(unit, pipe);
+    return pipe.puts.empty() && unit.cur.in_flight.empty() && !unit.cur.pending_returns;
+}
+
+/* One edge of a unit's requests: a row's Gets as MVIN sends them, or a beat of a Put. */
+void GemminiDevice::advance_memory_dma(Slot &unit, MemoryPipe &pipe)
+{
+    if (dma_.reader().owner == &unit)
+        issue_packet(unit);
+    if (!unit.cur.to_submit.empty() && !dma_.reader().owner)
+        dma_.begin_read(unit);
+    if (pipe.puts.empty() || !dma_.put_ready(now(), pipe.puts.front(), &unit))
+        return;
+    const auto &c = pipe.puts.front();
+    if (const auto id = submit_packet(unit.q, MemoryOp::Write, c, &unit.cur.rows[c.row])) {
+        dma_.accept_put(now(), unit.q, c, *id);
+        pipe.puts.pop_front();
+    }
+}
+
+/* A unit on main memory has an event only while an edge can move it; a response wakes it. */
+void GemminiDevice::pace_memory(Slot &unit, const MemoryPipe &pipe)
+{
+    const auto &stage = *additions_->memory;
+    if (pipe.arrivals.empty() || !unit.cur.to_submit.empty())
+        return;
+    const Tick next = edge_after_cycles(1);
+    std::optional<Tick> at;
+    const auto consider = [&](Tick t) { at = std::min(at.value_or(std::max(next, t)), std::max(next, t)); };
+    if (!unit.cur.faulted) {
+        if (!pipe.pending.empty())
+            consider(pipe.pending.front().ready);
+        if (pipe.sent < pipe.arrivals.size()) {
+            const auto &row = pipe.arrivals[pipe.sent];
+            if (!row.left)
+                consider(row.ready);
+            for (unsigned i = 0; i < stage.reads.size(); ++i)
+                if (stage.reads[i].memory != UnitPort::Dram && !pipe.held[i])
+                    consider(next);
+        }
+    }
+    if (at)
+        unit.event = *at;
+    else
+        unit.phase = Phase::Memory;
+}
+
+void GemminiDevice::wake_memory(Slot &unit, Tick at)
+{
+    at = std::max(at, edge_after_cycles(0));
+    if (unit.phase == Phase::Memory || at < unit.event) {
+        unit.phase = Phase::Finish;
+        unit.event = at;
+    }
+}
+
 /* One step of a unit: the rows it keeps come first, one an edge; then a row of
  * each other port as the ports allow, and what is ready goes out. Backpressure
  * freezes the pipeline, including the last row's retirement tag. Functional mode
@@ -1125,36 +1266,31 @@ bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
 {
     const auto &stage = *additions_->memory;
     const auto &cmd = unit.q.command;
-    const uint64_t rows = stage.rows.of(cmd), written = stage.reduces ? 1 : rows;
+    const uint64_t rows = stage.rows.of(cmd);
     const bool timed = !functional_active_;
     if (timed)
         unit.event = edge_after_cycles(1);
-    if (!pipe.started) {
-        const auto fits = [&](const UnitPort &port, uint64_t count) {
-            return port.start.of(cmd) + count <= (port.memory == UnitPort::Acc ? mem_.acc_rows() : mem_.spad_rows());
-        };
-        uint64_t named[2] = {};
-        const auto names = [&](const CommandField &field) { named[field.reg - 1] |= field.mask(); };
-        bool good = rows && fits(stage.write, written);
-        for (const auto &port : stage.reads) {
-            good &= fits(port, port.rows == UnitPort::Once ? 1 : rows);
-            names(port.start);
-        }
-        for (const auto &field : stage.fields)
-            names(field);
-        names(stage.write.start);
-        names(stage.rows);
-        if (!good || (cmd.rs1 & ~named[0]) || (cmd.rs2 & ~named[1])) {
-            fault(unit, bad_operands_.c_str());
-            return true;
-        }
-        pipe.started = true;
-        pipe.in.assign(stage.reads.size(), std::vector<int64_t>(stage.dim));
-        pipe.held.assign(stage.reads.size(), false);
-        pipe.state.assign(stage.state, 0);
-    }
+    if (!pipe.started && !begin_memory(unit, pipe))
+        return true;
+    if (unit.cur.faulted)
+        return stop_memory(unit, pipe);
+    if (timed)
+        advance_memory_dma(unit, pipe);
     const auto fetch = [&](unsigned i, uint64_t offset) {
         const auto &port = stage.reads[i];
+        if (port.memory == UnitPort::Dram) {
+            if (timed && (pipe.arrivals[offset].left || pipe.arrivals[offset].ready > now()))
+                return;
+            const auto *bytes = unit.cur.rows[offset].data();
+            for (uint32_t j = 0; j < stage.dim; ++j) {
+                uint32_t word = 0;
+                std::memcpy(&word, bytes + j * port.bytes(), port.bytes());
+                pipe.in[i][j] = port.element == UnitPort::I8 ? int64_t(int8_t(word)) :
+                                port.element == UnitPort::I32 ? int64_t(int32_t(word)) : int64_t(word);
+            }
+            pipe.held[i] = true;
+            return;
+        }
         const uint64_t row = port.start.of(cmd) + offset;
         const bool acc = port.memory == UnitPort::Acc;
         if (timed && !(acc ? local_ports_.read_acc(now(), row) : local_ports_.read_spad(now(), row)))
@@ -1174,7 +1310,7 @@ bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
                 bits = uint32_t(bits);
                 if ((bits & 0x7f800000) == 0x7f800000) {
                     fault(unit, not_finite_.c_str());
-                    return true;
+                    return stop_memory(unit, pipe);
                 }
             }
         return false;
@@ -1182,11 +1318,23 @@ bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
     if (!pipe.pending.empty() && pipe.pending.front().ready <= now()) {
         const auto &head = pipe.pending.front();
         const auto &row = head.row;
-        const bool acc = stage.write.memory == UnitPort::Acc;
-        if (timed && !(acc ? local_ports_.write_acc(now(), row.destination, row.accumulate)
+        const bool acc = stage.write.memory == UnitPort::Acc, dram = stage.write.memory == UnitPort::Dram;
+        if (dram && timed && !pipe.puts.empty())
+            return false;
+        if (timed && !dram && !(acc ? local_ports_.write_acc(now(), row.destination, row.accumulate)
                            : local_ports_.write_spad(now(), row.destination)))
             return false;
-        if (acc)
+        if (dram) {
+            auto &bytes = unit.cur.rows[row.destination];
+            for (uint32_t j = 0; j < stage.dim; ++j) {
+                const uint32_t word = uint32_t(row.payload[j]);
+                std::memcpy(bytes.data() + j * stage.write.bytes(), &word, stage.write.bytes());
+            }
+            while (timed && !pipe.chunks.empty() && pipe.chunks.front().row == row.destination) {
+                pipe.puts.push_back(pipe.chunks.front());
+                pipe.chunks.pop_front();
+            }
+        } else if (acc)
             mem_.write_acc(row.destination, row.payload.data(), stage.dim, row.accumulate);
         else
             mem_.write_spad(row.destination, row.payload.data(), stage.dim);
@@ -1195,11 +1343,17 @@ bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
                            cmd.command_id, row.parent_id});
         const auto completion = row.completion_tag;
         pipe.pending.pop_front();
-        if (completion)
-            return true;
+        if (completion) {
+            if (dram && !timed)
+                unit.cur.to_submit.swap(pipe.chunks);
+            pipe.last_put = dram && timed;
+            return !pipe.last_put;
+        }
     }
+    if (pipe.last_put && pipe.puts.empty())
+        return true;
     if (pipe.sent == rows) {
-        if (timed)
+        if (timed && !pipe.pending.empty())
             unit.event = std::max(unit.event, pipe.pending.front().ready);
         return false;
     }
@@ -1225,12 +1379,13 @@ bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
     row.last = pipe.sent == rows;
     if (const char *reason = stage.apply({in, row.payload.data(), pipe.state.data(), fields.data(), index, row.last})) {
         fault(unit, reason);
-        return true;
+        return stop_memory(unit, pipe);
     }
     if (stage.reduces && !row.last)
         return false;
     row.lane_mask.assign(stage.dim, true);
-    row.destination = stage.write.start.of(cmd) + (stage.reduces ? 0 : index);
+    /* In main memory, the row's place in the command. */
+    row.destination = (stage.write.memory == UnitPort::Dram ? 0 : stage.write.start.of(cmd)) + (stage.reduces ? 0 : index);
     row.accumulate = stage.write.accumulate;
     row.sequence = unit.seq;
     row.parent_id = unit.q.parent;
@@ -1247,8 +1402,9 @@ void GemminiDevice::finish_unit(Slot &unit)
     const Work before = work_now();
     auto *out = unit.queue == Queue::Execute && !writebacks_.empty() ? &writebacks_[selected_unit_] : nullptr;
     if (unit.queue == Queue::Memory) {
-        auto &pipe = pipes_[selected_unit_ - (units_.size() - pipes_.size())];
+        auto &pipe = pipe_of(unit);
         if (!memory_step(unit, pipe)) {
+            pace_memory(unit, pipe);
             credit(q, &*rs_.find(seq), work_now() - before);
             return;
         }
@@ -1298,6 +1454,16 @@ bool GemminiDevice::plan_transfer(Slot &unit, MemoryOp op, uint64_t base, uint64
     unit.cur.op = op;
     const uint32_t rows = unit.cur.broadcast ? 1 : uint32_t(unit.cur.rows.size());
     unit.cur.requests_total = rows * unit.cur.requests_per_row;
+    if (!split_rows(unit, base, stride, tile_cols, image_cols))
+        return false;
+    if (!functional_active_)
+        dma_edge(unit);
+    return true;
+}
+
+bool GemminiDevice::split_rows(Slot &unit, uint64_t base, uint64_t stride, uint32_t tile_cols, uint32_t image_cols)
+{
+    const uint32_t rows = unit.cur.broadcast ? 1 : uint32_t(unit.cur.rows.size());
     for (uint32_t r = 0; !unit.cur.zero_fill && r < rows; ++r) {
         const auto bytes = uint32_t(unit.cur.rows[r].size());
 
@@ -1326,8 +1492,6 @@ bool GemminiDevice::plan_transfer(Slot &unit, MemoryOp op, uint64_t base, uint64
             off += size;
         }
     }
-    if (!functional_active_)
-        dma_edge(unit);
     return true;
 }
 
@@ -1434,6 +1598,11 @@ void GemminiDevice::dma_edge(Slot &unit)
 
 void GemminiDevice::finish_dma_if_ready(Slot &unit)
 {
+    if (unit.queue == Queue::Memory) {
+        if (unit.cur.faulted)
+            wake_memory(unit, edge_after_cycles(1));
+        return;
+    }
     if (unit.cur.row_state != RowState::Done || !unit.cur.to_submit.empty() ||
         !unit.cur.in_flight.empty() || unit.cur.pending_returns)
         return;

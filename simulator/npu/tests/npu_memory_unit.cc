@@ -116,14 +116,17 @@ static Result run(MemoryUnit unit, unsigned src, unsigned other, unsigned gain, 
     for (unsigned at : {into, into + 100}) {
         issue(UNIT, src | uint64_t(other) << 16, at | uint64_t(ROWS) << 16 | uint64_t(gain) << 32);
         (at == into ? r.first : r.second) = issue.id;
+        issue(1, 16384, tile(ACC | 300, ROWS));     /* what follows a unit is as without it */
         issue(3, OUTPUT + (at - into) * 64, tile((acc ? ACC | FULL : 0) | at, written));
         r.store = issue.id;
     }
+    issue(3, 57344, tile(ACC | FULL | 300, ROWS));
     if (step)
         for (Tick t = 0; t < 5000; ++t)
             host.run(t);
     host.run();
     CHECK(device->quiescent());
+    CHECK(host.read_bytes(57344, ROWS * DIM * 4) == host.read_bytes(16384, ROWS * DIM * 4));
     r.faults = host.faults;
     for (unsigned at : {0u, 1u})
         for (unsigned i = 0; i < written; ++i) {
@@ -188,8 +191,147 @@ static void refused(const char *what, MemoryUnit u)
     throw std::runtime_error(std::string("accepted ") + what);
 }
 
+/* Rows to or from main memory at MAIN, among loads and stores that use the same channels. */
+constexpr uint64_t MAIN = 40960;
+constexpr CommandField ADDRESS{1, 0, 64}, LOCAL{2, 0, 16}, LENGTH{2, 16, 16};
+
+static const char *plus_one(const UnitRow &row)
+{
+    for (unsigned j = 0; j < DIM; ++j)
+        row.out[j] = row.in[0][j] + 1;
+    return nullptr;
+}
+
+static const char *third_row(const UnitRow &row)
+{
+    return row.index == 2 ? "refused row" : plus_one(row);
+}
+
+static Result over_dma(UnitPort from, UnitPort to, uint64_t at, bool functional, bool step = false, bool busy = false,
+                       const char *(*apply)(const UnitRow &) = plus_one, Tick latency = 5)
+{
+    GeneratedProfile design;
+    design.units = {"Unit"};
+    design.descriptors[UNIT] = {"UNIT", "Unit"};
+    const bool reads = from.memory == UnitPort::Dram;
+    design.memory = MemoryUnit{UNIT, DIM, 3, 4, 1, {from}, to, LENGTH, {}};
+    design.memory->apply = apply;
+    StandaloneHost host(65536, latency);
+    auto device = DeviceFactory::instance().create(registered(design), HostInterface::RoCC, host, geometry(),
+                                                   timing(0, functional));
+    host.attach(*device);
+    Result r;
+    device->set_trace(&r.trace);
+    const Rows wide = rows(3, true), narrow = rows(1, false);
+    std::vector<uint8_t> bytes, small;
+    for (unsigned i = 0; i < ROWS; ++i)
+        for (unsigned j = 0; j < DIM; ++j) {
+            for (unsigned b = 0; b < 4; ++b)
+                bytes.push_back(uint8_t(uint32_t(wide[i][j]) >> 8 * b));
+            small.push_back(uint8_t(narrow[i][j]));
+        }
+    const bool byte = (reads ? from : to).element == UnitPort::I8;
+    host.write_bytes(16384, bytes);
+    host.write_bytes(4096, small);
+    if (reads && at < 60000)
+        host.write_bytes(at, byte ? small : bytes);
+    auto tile = [](uint32_t address, uint64_t n) { return n << 48 | uint64_t(DIM) << 32 | address; };
+    Issuer issue{host};
+    issue(0, ONE | uint64_t(ROWS) << 16 | 1 << 8 | 1, DIM * 4);
+    issue(2, 16384, tile(ACC, ROWS));
+    issue(0, 2, ONE | DIM * 4);
+    if (busy) {
+        issue(2, 16384, tile(ACC | 200, ROWS));
+        issue(3, 24576, tile(ACC | FULL, ROWS));
+    }
+    issue(UNIT, at, (reads ? 600 : 0) | uint64_t(ROWS) << 16);
+    r.first = issue.id;
+    if (busy) {
+        issue(3, 28672, tile(ACC | FULL, ROWS));
+        issue(2, 16384, tile(ACC | 300, ROWS));
+    }
+    if (reads)
+        issue(3, OUTPUT, tile(ACC | FULL | 600, ROWS));
+    if (step)
+        for (Tick t = 0; t < 8000; ++t)
+            host.run(t);
+    host.run();
+    CHECK(device->quiescent());
+    r.faults = host.faults;
+    const unsigned size = !reads && byte ? 1 : 4;
+    const auto out = host.read_bytes(reads ? OUTPUT : at < 60000 ? at : MAIN, ROWS * DIM * size);
+    for (unsigned i = 0; i < ROWS * DIM; ++i) {
+        int32_t v = int8_t(out[i]);
+        if (size == 4)
+            std::memcpy(&v, out.data() + 4 * i, 4);
+        r.out.push_back(v);
+    }
+    if (busy)      /* the stores around the unit wrote what they would without it */
+        CHECK(host.read_bytes(24576, bytes.size()) == bytes && host.read_bytes(28672, bytes.size()) == bytes);
+    return r;
+}
+
+/* A Put keeps the channel for all its beats: another sender's short one cannot end it. */
+static void put_channel()
+{
+    DmaFabric dma(Clock{1}, 4, 16);
+    const Chunk row{0, 0, 0, 64, 64}, word{64, 0, 0, 16, 16};
+    const int store = 0, unit = 0;
+    for (Tick t = 0; t < 3; ++t) {
+        CHECK(!dma.put_ready(t, row, &store));
+        CHECK(!dma.put_ready(t + 1, word, &unit));
+    }
+    CHECK(dma.put_ready(3, row, &store));
+    dma.accept_put(3, {}, row, 1);
+    CHECK(!dma.put_ready(3, word, &unit) && dma.put_ready(4, word, &unit));
+    dma.accept_put(4, {}, word, 2);
+    CHECK(dma.writer().outstanding == 2);
+}
+
+static void main_memory()
+{
+    const UnitPort acc{UnitPort::Acc, LOCAL};
+    const Rows wide = rows(3, true), narrow = rows(1, false);
+    for (auto element : {UnitPort::I8, UnitPort::I32})
+        for (bool reads : {true, false}) {
+            UnitPort dram{UnitPort::Dram, ADDRESS};
+            dram.element = element;
+            const auto &given = reads && element == UnitPort::I8 ? narrow : wide;
+            std::vector<int32_t> expected;
+            for (const auto &row : given)
+                for (int32_t v : row)
+                    expected.push_back(!reads && element == UnitPort::I8 ? int8_t(v + 1) : v + 1);
+            for (uint64_t at : {MAIN, MAIN + 24})       /* a row that takes several packets */
+                for (bool busy : {false, true}) {
+                    const auto go = [&](bool functional, bool step, Tick latency) {
+                        return over_dma(reads ? dram : acc, reads ? acc : dram, at, functional, step, busy, plus_one, latency);
+                    };
+                    const auto timed = go(false, false, 5), stepped = go(false, true, 5), slow = go(false, false, 200);
+                    CHECK(timed.faults.empty() && timed.out == expected && slow.out == expected);
+                    CHECK(go(true, false, 5).out == expected);
+                    CHECK(stepped.trace.events == timed.trace.events && stepped.trace.writes == timed.trace.writes);
+                    CHECK(timed.trace.writes.size() == ROWS);
+                    auto slower = slow.trace.at, faster = timed.trace.at;
+                    const int retired = int(Stage::Retired);
+                    if (reads)
+                        CHECK(slower[slow.first][retired] >= faster[timed.first][retired] + 195);
+                }
+            for (bool functional : {false, true}) {
+                const auto refused = over_dma(reads ? dram : acc, reads ? acc : dram, MAIN, functional, false, true, third_row);
+                CHECK(refused.faults.size() == 1 && refused.faults[0].reason == "refused row");
+                const auto outside = over_dma(reads ? dram : acc, reads ? acc : dram, 65536 - 128, functional);
+                CHECK(!outside.faults.empty() &&
+                      outside.faults[0].reason == (reads ? "DMA request failed" : "DMA write failed"));
+                const auto wraps = over_dma(reads ? dram : acc, reads ? acc : dram, UINT64_MAX - 100, functional);
+                CHECK(wraps.faults.size() == 1 && wraps.faults[0].reason == "UNIT invalid operands");
+            }
+        }
+}
+
 int main()
 {
+    put_channel();
+    main_memory();
     const Rows a = rows(1, false), b = rows(2, false), w = rows(3, true);
     const UnitPort spad{UnitPort::Spad, SRC}, spad2{UnitPort::Spad, OTHER}, acc{UnitPort::Acc, SRC}, acc2{UnitPort::Acc, OTHER};
     const auto mixed = [&](const Rows &x, const Rows &y, int gain) {
@@ -245,6 +387,7 @@ int main()
     refused("no operand", unit({}, UnitPort::Acc, blend));
     refused("three operands", unit({spad, spad2, acc}, UnitPort::Acc, blend));
     refused("only a kept row", unit({{UnitPort::Acc, SRC, UnitPort::Once}}, UnitPort::Acc, blend));
+    refused("two main memory ports", unit({{UnitPort::Dram, SRC}, {UnitPort::Dram, OTHER}}, UnitPort::Acc, blend));
     refused("overlapping fields", unit({spad, {UnitPort::Acc, {1, 8, 16}}}, UnitPort::Acc, blend));
-    std::cout << "memory units: operands, kept rows, state, accumulate, ports, order, faults\n";
+    std::cout << "memory units: operands, kept rows, state, accumulate, ports, order, main memory, faults\n";
 }

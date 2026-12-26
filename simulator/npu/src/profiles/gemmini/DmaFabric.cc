@@ -24,9 +24,9 @@ void DmaFabric::accept_get(Tick now, Slot &unit, uint64_t id)
         reader_.owner = nullptr;
 }
 
-bool DmaFabric::put_ready(Tick now, const Chunk &c)
+bool DmaFabric::put_ready(Tick now, const Chunk &c, const void *who)
 {
-    if (!write_beat_ && writer_.outstanding == ids_)
+    if (write_beat_ ? who != put_owner_ : writer_.outstanding == ids_)
         return false;
     // Scratchpad.scala:197-202, tilelink/Arbiter.scala:87-114:
     // one A grant, round-robin between messages, locked over Put beats.
@@ -36,6 +36,7 @@ bool DmaFabric::put_ready(Tick now, const Chunk &c)
     if (write_beat_ + 1 < c.packet_bytes / beat_bytes_) {
         if (write_beat_++ == 0)
             ++writer_.outstanding;
+        put_owner_ = who;
         next_a_ = clock_.edge_at_or_after(now) + clock_.period;
         return false;
     }

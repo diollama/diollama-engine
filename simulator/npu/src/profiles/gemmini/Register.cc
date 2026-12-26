@@ -123,6 +123,11 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
         if (m.reads.size() > 2 || !each || m.write.rows != UnitPort::Each ||
             (m.write.accumulate && m.write.memory != UnitPort::Acc))
             throw std::invalid_argument("a memory unit reads one or two rows a step and writes one");
+        unsigned dram = m.write.memory == UnitPort::Dram;
+        for (const auto &port : m.reads)
+            dram += port.memory == UnitPort::Dram ? 1 + (port.rows == UnitPort::Once) : 0;
+        if (dram > 1)
+            throw std::invalid_argument("a memory unit has one port on main memory, for the rows it streams");
         std::vector<CommandField> fields = m.fields;
         fields.insert(fields.end(), {m.rows, m.write.start});
         for (const auto &port : m.reads)

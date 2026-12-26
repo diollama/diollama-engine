@@ -31,14 +31,18 @@ struct CommandField
     uint64_t of(const RawCommand &cmd) const { return ((reg == 1 ? cmd.rs1 : cmd.rs2) & mask()) >> low; }
 };
 
-/* Local rows a unit's command names, from the row in @start on. */
+/* Rows a unit's command names, from the row in @start on; in main memory, from
+ * the byte address there on, one after the other. */
 struct UnitPort
 {
-    enum Memory { Spad, Acc } memory;
+    enum Memory { Spad, Acc, Dram } memory;
     CommandField start;
     enum Rows { Each, Once } rows = Each;   /* Once: one row, read first and kept for the command */
     bool finite = false;                    /* read: fp32 values, and none may be inf or NaN      */
     bool accumulate = false;                /* write: add to the ACC row that is there            */
+    enum Element { I8, I32, Fp32 } element = I8;    /* of a row in main memory                   */
+
+    uint32_t bytes() const { return element == I8 ? 1 : 4; }
 };
 
 /* One step of a unit's command, for the duration of the call. */
@@ -53,7 +57,9 @@ struct UnitRow
 };
 
 /* A unit with a command of its own: it reads rows of the local memories, and
- * writes one for each, or one for all. Rows enter one a cycle as the ports
+ * writes one for each, or one for all. One of its ports may be main memory,
+ * over the DMA's channels, in no order with other commands' accesses there:
+ * a FENCE gives that, as for MVIN and MVOUT. Rows enter one a cycle as the ports
  * allow. Its state lives for one command, so nothing is lost where a run is cut. */
 struct MemoryUnit
 {
