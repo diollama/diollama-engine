@@ -90,10 +90,11 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
         if (desc.name.empty() || !additions.units.count(desc.unit))
             throw std::invalid_argument("invalid command descriptor for unit: " + desc.unit);
     }
-    std::set<uint8_t> moved, numbered;
+    std::set<uint8_t> moved, numbered, copies;
     for (const auto &encoded : additions.encodings)
         for (const auto &part : encoded.parts)
-            moved.insert(part.base);
+            if (!encoded.copy)
+                moved.insert(part.base);
     for (const auto &encoded : additions.encodings) {
         const auto refuse_encoding = [&](const char *why) {
             throw std::invalid_argument("command encoding with funct7 " + std::to_string(encoded.funct) + ": " + why);
@@ -104,6 +105,13 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
             refuse_encoding("the number is taken");
         if (parts.empty())
             refuse_encoding("no base command");
+        if (encoded.copy) {
+            const auto kind = command_spec(isa::Funct(parts.front().base)).kind;
+            if (parts.size() != 1 || (kind != CommandKind::Load && kind != CommandKind::Store))
+                refuse_encoding("a copy is of one load or store");
+            if (encoded.copy > 32 || encoded.name.empty() || !copies.insert(encoded.copy).second)
+                refuse_encoding("a copy has a name, and a number from 1 to 32 of its own");
+        }
         uint64_t taken[2] = {};
         for (const auto &part : parts) {
             const auto kind = command_spec(isa::Funct(part.base)).kind;

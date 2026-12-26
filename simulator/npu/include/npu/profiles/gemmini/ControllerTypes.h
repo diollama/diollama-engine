@@ -70,6 +70,7 @@ struct Queued
     isa::Funct funct;
     uint64_t   parent = 0;             /* LOOP_WS that generated it    */
     Tick       accepted = 0;           /* trace only                   */
+    uint8_t    copy = 0;               /* EncodedCommand::copy         */
 };
 
 /* Work a command's effect did (trace only, never read by the model).

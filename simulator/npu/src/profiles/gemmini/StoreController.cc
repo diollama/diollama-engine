@@ -70,8 +70,9 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
     /* Float acc_scale_t (gemmini_params.h ACC_SCALE): round half to even of
      * float(acc) * scale. A CONFIG_ST that never set a scale means 1.0. */
     const uint32_t scale_bits = store_.acc_scale_bits.value_or(FP32_ONE);
-    const auto stages = from_acc ? stages_.taken(store_.setting, full) : 0;
-    const auto stages_out = out_stages_.taken(store_.out_setting, full);
+    const auto stages = from_acc ? stages_.serving(stages_.taken(store_.setting, full), unit.q.funct, unit.q.copy) : 0;
+    const auto stages_out = out_stages_.serving(out_stages_.taken(store_.out_setting, full),
+                                                unit.q.funct, unit.q.copy);
     if (stages_out && pool && full)
         return "full-width pooling with a stage before the DMA";
     const char *reason = nullptr;

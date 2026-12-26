@@ -269,6 +269,29 @@ int main()
     CHECK(!sent.faults && !fixed.faults && sent.memory == fixed.memory && sent.seen.events == fixed.seen.events);
     CHECK(run(plain, with_setting(3, 0), false).memory == run(plain, {}, false).memory && sent.memory != run(plain, {}, false).memory);
 
+    /* A copy of MVIN, and stages that take the rows of one of the two. */
+    GeneratedProfile twice = with_setting(3, 0);
+    twice.encodings = {{50, {{2, -1, {{1, 0, 64, 1, 0}, {2, 0, 32, 2, 0}, {2, 32, 16, 2, 32}, {2, 48, 16, 2, 48}}}}, 1, "MVIN_COPY"}};
+    twice.dma_to_local[0].always = true;
+    twice.dma_to_local[0].apply = [](const StageRow &row) -> const char * {
+        for (uint32_t i = 0; i < row.lanes; ++i)
+            row.payload[i] = 0;
+        return nullptr;
+    };
+    auto copied = plain;
+    for (auto &raw : copied)
+        if (raw.funct == 2 && raw.rs1 == B)
+            raw.funct = 50;
+    const auto stock = run(plain, {}, false);
+    for (const uint64_t takes : {uint64_t{1} << 32, uint64_t{1} << 2}) {
+        twice.dma_to_local[0].commands = takes;
+        const auto by_copy = run(copied, twice, false), by_base = run(plain, twice, false);
+        CHECK(!by_copy.faults && !by_base.faults && by_copy.memory != stock.memory);
+        CHECK((by_base.memory == stock.memory) == (takes >> 32 != 0));
+        CHECK(std::count(by_copy.seen.names.begin(), by_copy.seen.names.end(), "MVIN_COPY") == 1);
+    }
+
+    refused([](auto &d) { d.encodings[0].copy = 1; });
     refused([](auto &d) { d.encodings[0].funct = 3; });
     refused([](auto &d) { d.encodings.push_back(d.encodings[0]); });
     refused([](auto &d) { d.encodings[0].parts[0].base = 126; });

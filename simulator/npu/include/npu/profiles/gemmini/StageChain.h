@@ -33,10 +33,10 @@ public:
     }
 
     /* Those of @taken that take the rows of this command. */
-    Taken serving(Taken taken, isa::Funct funct) const
+    Taken serving(Taken taken, isa::Funct funct, uint8_t copy) const
     {
         each(Taken(taken), [&](const RowStage &stage, unsigned i) {
-            if (!stage.serves(funct))
+            if (!stage.serves(funct, copy))
                 taken &= ~(Taken{1} << i);
         });
         return taken;

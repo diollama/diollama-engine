@@ -108,7 +108,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
     if (additions_) {
         for (const auto &encoded : additions_->encodings)
             for (const auto &part : encoded.parts)
-                encoded_[part.base] = -1;
+                if (!encoded.copy)
+                    encoded_[part.base] = -1;
         for (std::size_t n = 0; n < additions_->encodings.size(); ++n)
             encoded_[additions_->encodings[n].funct] = int(n) + 1;
     }
@@ -186,6 +187,7 @@ Accept GemminiDevice::accept(const RawCommand &command)
 const char *GemminiDevice::decode_design(const RawCommand &command)
 {
     const int at = command.opcode() == isa::CUSTOM_OPCODE ? encoded_[command.funct7()] : 0;
+    copy_ = at > 0 ? additions_->encodings[std::size_t(at - 1)].copy : 0;
     if (at < 0)
         return "no command of the design has this funct7";
     if (!at) {
@@ -239,7 +241,7 @@ Accept GemminiDevice::accept_base(const RawCommand &command)
         return Accept::Accepted;           /* dropped: no hardware reaction modeled */
     }
 
-    const Queued q{command, decoded.funct};
+    const Queued q{command, decoded.funct, 0, 0, copy_};
     const auto &spec = command_spec(q.funct);
     if (spec.kind != CommandKind::Counter && !generated_.empty()) {
         // The second context can be configured while the head is generating
@@ -1106,6 +1108,10 @@ void GemminiDevice::trace_command(const Queued &q, Stage stage, bool faulted,
                    id.unit, stage, faulted, q.parent, q.command.post_tick};
     if (additions_ && additions_->memory && q.command.funct7() == additions_->memory->funct)
         e.name = additions_->descriptors.at(q.command.funct7()).name.c_str();
+    if (q.copy)
+        for (const auto &encoded : additions_->encodings)
+            if (encoded.copy == q.copy)
+                e.name = encoded.name.c_str();
     e.macs        = work.macs;
     e.spad_reads  = work.spad_reads;
     e.spad_writes = work.spad_writes;

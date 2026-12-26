@@ -99,14 +99,19 @@ struct RowStage
     bool always = false;   /* with any program, asked for or not             */
     enum Rows { Any, Wide, Narrow } rows = Any;   /* the element width it is for */
     enum Flow { Both, WS, OS } flow = Both;       /* array wires: the dataflow   */
-    uint32_t commands = 0; /* loads: bit n takes the rows of base funct7 n; 0 takes all */
+    /* Loads and stores whose rows it takes: bit n is base funct7 n, bit 31 + n the design's
+     * n-th copy of a command. 0 takes all. */
+    uint64_t commands = 0;
 
     bool takes(uint32_t setting, bool wide, bool weight_stationary) const
     {
         return (always || setting) && (rows == Any || (rows == Wide) == wide) &&
                (flow == Both || (flow == WS) == weight_stationary);
     }
-    bool serves(isa::Funct funct) const { return !commands || commands >> uint32_t(funct) & 1; }
+    bool serves(isa::Funct funct, uint8_t copy) const
+    {
+        return !commands || commands >> (copy ? 31u + copy : uint32_t(funct)) & 1;
+    }
 };
 
 using Stages = std::vector<RowStage>;   /* in the order a row meets them */
@@ -170,6 +175,10 @@ struct EncodedCommand
 {
     uint8_t                  funct;
     std::vector<EncodedPart> parts;
+    /* From 1 on: a copy of a load or store under this name, beside the command itself. It
+     * does the same but for the stages that tell the two apart. */
+    uint8_t                  copy = 0;
+    std::string              name = {};
 };
 
 /* Additions, and a design's own encoding of base commands. The base command table and

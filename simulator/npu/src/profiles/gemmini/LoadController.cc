@@ -60,7 +60,7 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
 
     /* The zero writer passes the stages by. */
     const auto stages = cmd.rs1 == 0 ? 0 : stages_.serving(
-        stages_.taken(ld.setting, elem_bits == ctx.config.accumulator_bits), unit.q.funct);
+        stages_.taken(ld.setting, elem_bits == ctx.config.accumulator_bits), unit.q.funct, unit.q.copy);
     if (stages && pixel_repeats > 1)
         return "MVIN pixel packing with a stage on the load path";
 

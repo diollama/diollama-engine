@@ -297,6 +297,7 @@ private:
     std::size_t             next_part_ = 0;
     uint64_t                parts_of_  = UINT64_MAX;
     bool                    quiet_     = false;   /* a part that is not a command of its own */
+    uint8_t                 copy_      = 0;       /* EncodedCommand::copy of the command      */
     Tick                    next_input_ = 0; // next free skew edge, after input pipelines
     bool                    staged_inputs_ = false;
     enum class Priority { Feed, DReturn, Store, Unit };
