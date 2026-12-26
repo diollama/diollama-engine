@@ -117,7 +117,22 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
     if (additions.memory) {
         const auto &m = *additions.memory;
         if (!additions.descriptors.count(m.funct) || !m.apply || !m.entries || !m.slots || !m.latency)
-            throw std::invalid_argument("invalid generated memory stage");
+            throw std::invalid_argument("invalid memory unit");
+        const auto each = std::count_if(m.reads.begin(), m.reads.end(),
+                                        [](const UnitPort &p) { return p.rows == UnitPort::Each; });
+        if (m.reads.size() > 2 || !each || m.write.rows != UnitPort::Each ||
+            (m.write.accumulate && m.write.memory != UnitPort::Acc))
+            throw std::invalid_argument("a memory unit reads one or two rows a step and writes one");
+        std::vector<CommandField> fields = m.fields;
+        fields.insert(fields.end(), {m.rows, m.write.start});
+        for (const auto &port : m.reads)
+            fields.push_back(port.start);
+        uint64_t taken[2] = {};
+        for (const auto &f : fields) {
+            if (f.reg < 1 || f.reg > 2 || !f.width || f.low + f.width > 64 || (taken[f.reg - 1] & f.mask()))
+                throw std::invalid_argument("a memory unit's command fields leave the operands or overlap");
+            taken[f.reg - 1] |= f.mask();
+        }
         if (additions.units.size() == 1 && additions.mesh_to_acc.empty() && additions.edges.empty())
             profile.capabilities.additive_track = {m.dim, additions.descriptors.at(m.funct).unit};
     }

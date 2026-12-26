@@ -22,11 +22,51 @@ inline std::set<ProfileEdge> insertion_edges()
             {"pe.partial", "pe.sum"}};
 }
 
-struct MemoryStage
+/* Bits of a command's two operands. */
+struct CommandField
+{
+    uint8_t reg, low, width;   /* rs1 or rs2 */
+
+    uint64_t mask() const { return (width < 64 ? (uint64_t{1} << width) - 1 : ~uint64_t{0}) << low; }
+    uint64_t of(const RawCommand &cmd) const { return ((reg == 1 ? cmd.rs1 : cmd.rs2) & mask()) >> low; }
+};
+
+/* Local rows a unit's command names, from the row in @start on. */
+struct UnitPort
+{
+    enum Memory { Spad, Acc } memory;
+    CommandField start;
+    enum Rows { Each, Once } rows = Each;   /* Once: one row, read first and kept for the command */
+    bool finite = false;                    /* read: fp32 values, and none may be inf or NaN      */
+    bool accumulate = false;                /* write: add to the ACC row that is there            */
+};
+
+/* One step of a unit's command, for the duration of the call. */
+struct UnitRow
+{
+    const int64_t *const *in;   /* a row of each read port, in the ports' order           */
+    int64_t        *out;        /* the row to write; what a reducing unit leaves on @last */
+    int64_t        *state;      /* the unit's words, zero when the command starts         */
+    const uint64_t *fields;     /* the command's own fields                               */
+    uint32_t        index;
+    bool            last;
+};
+
+/* A unit with a command of its own: it reads rows of the local memories, and
+ * writes one for each, or one for all. Rows enter one a cycle as the ports
+ * allow. Its state lives for one command, so nothing is lost where a run is cut. */
+struct MemoryUnit
 {
     uint8_t funct;
     uint32_t dim, latency, entries, slots;
-    bool (*apply)(const int64_t *, const int64_t *, bool, int64_t *);
+    std::vector<UnitPort> reads;        /* one or two; at least one `Each` */
+    UnitPort write;
+    CommandField rows;
+    std::vector<CommandField> fields;
+    uint32_t state = 0;                 /* words   */
+    bool reduces = false;               /* one row out, after the last one in */
+    /* nullptr, or why the command faults. */
+    const char *(*apply)(const UnitRow &) = nullptr;
 };
 
 /* A row at a place in the data path, for the duration of the stage call.
@@ -109,7 +149,7 @@ struct GeneratedProfile
      * written one a cycle; otherwise the tile lands at once, as in the base design. */
     Stages mesh_to_acc;
     std::array<Stages, 3> spad_to_mesh;             // SPAD rows to A, B and D
-    std::optional<MemoryStage> memory;
+    std::optional<MemoryUnit> memory;
     std::optional<PeStage> pe;
     /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
     Stages dma_to_local;

@@ -9,17 +9,6 @@ namespace diollama::npu::gemmini
 
 enum class Queue : uint8_t { Load, Execute, Store, Memory };
 
-/* Row indices, not encoded local addresses. Widen before adding the extent. */
-struct MemoryOperands
-{
-    explicit MemoryOperands(const RawCommand &cmd)
-        : src(uint32_t(cmd.rs1)), scale(cmd.rs1 >> 32), dst(uint32_t(cmd.rs2)),
-          rows(uint16_t(cmd.rs2 >> 32)), relu((cmd.rs2 >> 48) & 1) {}
-
-    uint64_t src, scale, dst, rows;
-    bool relu;
-};
-
 struct Footprint
 {
     Queue             queue;

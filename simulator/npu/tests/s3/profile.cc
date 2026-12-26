@@ -84,9 +84,10 @@ namespace
 using namespace diollama::npu;
 using namespace diollama::npu::gemmini;
 
-bool transform(const int64_t *input, const int64_t *scale, bool relu, int64_t *out)
+const char *step(const UnitRow &row)
 {
-    return diollama_generated::unit0::apply({input, scale}, {relu}, out);
+    const bool bad = diollama_generated::unit0::apply({row.in[0], row.in[1]}, {int64_t(row.fields[0])}, row.out);
+    return bad ? "REQUANT non-finite operand" : nullptr;
 }
 
 GeneratedProfile additions()
@@ -94,8 +95,10 @@ GeneratedProfile additions()
     GeneratedProfile profile;
     profile.units = {"Requant"};
     profile.descriptors[31] = {"REQUANT", "Requant"};
-    // Four RS entries, one pipelined slot. One scale fetch per command.
-    profile.memory = MemoryStage{31, 16, 3, 4, 1, transform};
+    // Four RS entries, one pipelined slot.
+    profile.memory = MemoryUnit{31, 16, 3, 4, 1,
+        {{UnitPort::Acc, {1, 0, 32}}, {UnitPort::Acc, {1, 32, 32}, UnitPort::Once, true}},
+        {UnitPort::Spad, {2, 0, 32}}, {2, 32, 16}, {{2, 48, 1}}, 0, false, step};
     return profile;
 }
 

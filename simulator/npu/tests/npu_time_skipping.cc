@@ -258,7 +258,7 @@ struct Oracle {
         CHECK(r.writes.size() == written);
         CHECK(p.sent == (written == s.rows ? 0 : sent));
         CHECK(p.pending.size() == starts.size());
-        CHECK(p.scales.empty() == (written == s.rows));
+        CHECK(p.in.empty() == (written == s.rows));
         for (unsigned j = 0; j < starts.size(); ++j) {
             const auto &v = p.pending[j];
             const auto expected = input(written + j, true);
@@ -306,7 +306,7 @@ void compare(Run &fast, Run &cycle)
     }
     for (unsigned i = 0; i < a.pipes_.size(); ++i) {
         auto &x = a.pipes_[i], &y = b.pipes_[i];
-        CHECK(x.sent == y.sent && x.scales == y.scales && x.pending.size() == y.pending.size());
+        CHECK(x.sent == y.sent && x.started == y.started && x.in == y.in && x.held == y.held && x.state == y.state && x.pending.size() == y.pending.size());
         auto key = [](const auto &v) {
             const auto &r = v.row;
             return std::tie(v.start, v.ready, r.payload, r.lane_mask, r.destination, r.accumulate,

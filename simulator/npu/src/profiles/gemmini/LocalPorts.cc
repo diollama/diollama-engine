@@ -51,8 +51,12 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
                 fire[i] = memory_.probe({now, port, PortAccess::Read, addr});
                 if (fire[i])
                     reads_.reserve({now, port, PortAccess::Read, addr});
-            } else
-                reads_.reserve({now, spad(bank[i]), PortAccess::Read, addr});
+            } else {
+                const runtime::Reservation request{now, spad(bank[i]), PortAccess::Read, uint32_t(addr)};
+                fire[i] = memory_.probe(request);
+                if (fire[i])
+                    reads_.reserve(request);
+            }
         }
     }
     return fire;
@@ -76,6 +80,30 @@ bool LocalPorts::read_acc(Tick now, uint32_t row)
     memory_.expire(now);
     return reads_.probe(request) && !acc_writes_.last_write(port, row, now, 2 * period_) &&
            acc_writes_.probe(request) && memory_.grant(request);
+}
+
+bool LocalPorts::read_spad(Tick now, uint32_t row)
+{
+    const runtime::Reservation request{now, spad(row / spad_bank_rows_), PortAccess::Read, row};
+    sp_writes_.expire(now);
+    reads_.expire(now);
+    memory_.expire(now);
+    return reads_.probe(request) && sp_writes_.probe(request) && memory_.grant(request);
+}
+
+bool LocalPorts::write_acc(Tick now, uint32_t row, bool accumulate)
+{
+    const auto port = acc(row / acc_bank_rows_);
+    const runtime::Reservation request{now, port, accumulate ? PortAccess::ReadModifyWrite : PortAccess::Write, row};
+    acc_writes_.expire(now, 2 * period_);
+    reads_.expire(now);
+    memory_.expire(now);
+    if (!reads_.probe(request) || !memory_.probe(request) || !acc_writes_.probe(request) ||
+        (accumulate && acc_writes_.last_write(port, row, now, 2 * period_)))
+        return false;
+    acc_writes_.reserve(request);
+    memory_.reserve(request);
+    return true;
 }
 
 bool LocalPorts::write_spad(Tick now, uint32_t row)

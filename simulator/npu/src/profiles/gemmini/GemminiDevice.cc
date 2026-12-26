@@ -109,7 +109,10 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
     if (additions_ && additions_->memory) {
         const auto &stage = *additions_->memory;
         if (fp || stage.dim != config_.dim)
-            throw std::invalid_argument("ACC to SPAD unit requires its compiled DIM and int8");
+            throw std::invalid_argument("a memory unit requires its compiled DIM and int8");
+        const auto &name = additions_->descriptors.at(stage.funct).name;
+        bad_operands_ = name + " invalid operands";
+        not_finite_ = name + " non-finite scale";
         local_ports_.enable_memory_unit();
         pipes_.resize(stage.slots);
     }
@@ -763,10 +766,16 @@ void GemminiDevice::finish_write_packet(const Queued &q, const Chunk &c, uint64_
 Entry GemminiDevice::make_entry(const Queued &q) const
 {
     if (additions_ && additions_->memory && q.command.funct7() == additions_->memory->funct) {
-        const MemoryOperands m(q.command);
-        return {0, q, Queue::Memory, {true, false, m.dst, m.dst + m.rows},
-                {true, true, m.src, m.src + m.rows}, true,
-                {true, true, m.scale, m.scale + 1}};
+        const auto &m = *additions_->memory;
+        const uint64_t rows = m.rows.of(q.command);
+        const auto range = [&](const UnitPort &port, uint64_t count) {
+            const uint64_t start = port.start.of(q.command);
+            return runtime::RowRange{true, port.memory == UnitPort::Acc, start, start + count};
+        };
+        runtime::RowRange reads[2];
+        for (unsigned i = 0; i < m.reads.size(); ++i)
+            reads[i] = range(m.reads[i], m.reads[i].rows == UnitPort::Once ? 1 : rows);
+        return {0, q, Queue::Memory, range(m.write, m.reduces ? 1 : rows), reads[0], true, reads[1]};
     }
     const auto fp = evaluate_footprint(command_spec(q.funct), q.command, allocation_,
                                        footprint_context());
@@ -1108,42 +1117,79 @@ bool GemminiDevice::finish_staged(Slot &unit, ExecuteController::Writeback &out,
     return true;
 }
 
-/* One scale fetch, then one row per available edge. Backpressure freezes
- * the pipeline, including the last row's retirement tag. Functional mode
+/* One step of a unit: the rows it keeps come first, one an edge; then a row of
+ * each other port as the ports allow, and what is ready goes out. Backpressure
+ * freezes the pipeline, including the last row's retirement tag. Functional mode
  * uses exactly the same reads, arithmetic, faults and writes without waits. */
 bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
 {
     const auto &stage = *additions_->memory;
     const auto &cmd = unit.q.command;
-    const MemoryOperands m(cmd);
+    const uint64_t rows = stage.rows.of(cmd), written = stage.reduces ? 1 : rows;
     const bool timed = !functional_active_;
     if (timed)
         unit.event = edge_after_cycles(1);
-    if (pipe.scales.empty()) {
-        if (!m.rows || m.src + m.rows > mem_.acc_rows() || m.scale >= mem_.acc_rows() ||
-            m.dst + m.rows > mem_.spad_rows() || (cmd.rs2 >> 49)) {
-            fault(unit, "REQUANT invalid operands");
+    if (!pipe.started) {
+        const auto fits = [&](const UnitPort &port, uint64_t count) {
+            return port.start.of(cmd) + count <= (port.memory == UnitPort::Acc ? mem_.acc_rows() : mem_.spad_rows());
+        };
+        uint64_t named[2] = {};
+        const auto names = [&](const CommandField &field) { named[field.reg - 1] |= field.mask(); };
+        bool good = rows && fits(stage.write, written);
+        for (const auto &port : stage.reads) {
+            good &= fits(port, port.rows == UnitPort::Once ? 1 : rows);
+            names(port.start);
+        }
+        for (const auto &field : stage.fields)
+            names(field);
+        names(stage.write.start);
+        names(stage.rows);
+        if (!good || (cmd.rs1 & ~named[0]) || (cmd.rs2 & ~named[1])) {
+            fault(unit, bad_operands_.c_str());
             return true;
         }
-        if (timed && !local_ports_.read_acc(now(), m.scale))
-            return false;
-        pipe.scales.resize(stage.dim);
-        mem_.read_acc(m.scale, pipe.scales.data());
-        for (auto &bits : pipe.scales) {
-            bits = uint32_t(bits);
-            if ((bits & 0x7f800000) == 0x7f800000) {
-                fault(unit, "REQUANT non-finite scale");
-                return true;
+        pipe.started = true;
+        pipe.in.assign(stage.reads.size(), std::vector<int64_t>(stage.dim));
+        pipe.held.assign(stage.reads.size(), false);
+        pipe.state.assign(stage.state, 0);
+    }
+    const auto fetch = [&](unsigned i, uint64_t offset) {
+        const auto &port = stage.reads[i];
+        const uint64_t row = port.start.of(cmd) + offset;
+        const bool acc = port.memory == UnitPort::Acc;
+        if (timed && !(acc ? local_ports_.read_acc(now(), row) : local_ports_.read_spad(now(), row)))
+            return;
+        if (acc)
+            mem_.read_acc(row, pipe.in[i].data());
+        else
+            mem_.read_spad(row, pipe.in[i].data());
+        pipe.held[i] = true;
+    };
+    for (unsigned i = 0; i < stage.reads.size(); ++i) {
+        if (stage.reads[i].rows != UnitPort::Once || pipe.held[i])
+            continue;
+        fetch(i, 0);
+        if (pipe.held[i] && stage.reads[i].finite)
+            for (auto &bits : pipe.in[i]) {
+                bits = uint32_t(bits);
+                if ((bits & 0x7f800000) == 0x7f800000) {
+                    fault(unit, not_finite_.c_str());
+                    return true;
+                }
             }
-        }
         return false;
     }
     if (!pipe.pending.empty() && pipe.pending.front().ready <= now()) {
         const auto &head = pipe.pending.front();
         const auto &row = head.row;
-        if (timed && !local_ports_.write_spad(now(), row.destination))
+        const bool acc = stage.write.memory == UnitPort::Acc;
+        if (timed && !(acc ? local_ports_.write_acc(now(), row.destination, row.accumulate)
+                           : local_ports_.write_spad(now(), row.destination)))
             return false;
-        mem_.write_spad(row.destination, row.payload.data(), stage.dim);
+        if (acc)
+            mem_.write_acc(row.destination, row.payload.data(), stage.dim, row.accumulate);
+        else
+            mem_.write_spad(row.destination, row.payload.data(), stage.dim);
         if (timed)
             trace(UnitSpan{additions_->descriptors.at(stage.funct).unit, head.start, now(),
                            cmd.command_id, row.parent_id});
@@ -1152,28 +1198,44 @@ bool GemminiDevice::memory_step(Slot &unit, MemoryPipe &pipe)
         if (completion)
             return true;
     }
-    if (pipe.sent == m.rows) {
+    if (pipe.sent == rows) {
         if (timed)
             unit.event = std::max(unit.event, pipe.pending.front().ready);
         return false;
     }
-    const auto src = m.src + pipe.sent;
-    if (timed && !local_ports_.read_acc(now(), src))
+    bool ready = true;
+    for (unsigned i = 0; i < stage.reads.size(); ++i) {
+        if (!pipe.held[i])
+            fetch(i, pipe.sent);
+        ready &= pipe.held[i];
+    }
+    if (!ready)
         return false;
+    const int64_t *in[2] = {};
+    for (unsigned i = 0; i < stage.reads.size(); ++i) {
+        in[i] = pipe.in[i].data();
+        pipe.held[i] = stage.reads[i].rows == UnitPort::Once;
+    }
+    std::vector<uint64_t> fields;
+    for (const auto &field : stage.fields)
+        fields.push_back(field.of(cmd));
     runtime::Transaction row;
-    row.payload.resize(stage.dim);
-    row.lane_mask.assign(stage.dim, true);
-    row.destination = m.dst + pipe.sent;
-    row.sequence = unit.seq;
-    row.parent_id = unit.q.parent;
-    row.last = ++pipe.sent == m.rows;
-    if (row.last)
-        row.completion_tag = unit.seq;
-    mem_.read_acc(src, row.payload.data());
-    if (stage.apply(row.payload.data(), pipe.scales.data(), m.relu, row.payload.data())) {
-        fault(unit, "REQUANT non-finite operand");
+    row.payload.assign(stage.dim, 0);
+    const uint32_t index = pipe.sent++;
+    row.last = pipe.sent == rows;
+    if (const char *reason = stage.apply({in, row.payload.data(), pipe.state.data(), fields.data(), index, row.last})) {
+        fault(unit, reason);
         return true;
     }
+    if (stage.reduces && !row.last)
+        return false;
+    row.lane_mask.assign(stage.dim, true);
+    row.destination = stage.write.start.of(cmd) + (stage.reduces ? 0 : index);
+    row.accumulate = stage.write.accumulate;
+    row.sequence = unit.seq;
+    row.parent_id = unit.q.parent;
+    if (row.last)
+        row.completion_tag = unit.seq;
     pipe.pending.push_back({std::move(row), now(), timed ? edge_after_cycles(stage.latency) : now()});
     return false;
 }

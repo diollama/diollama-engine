@@ -27,7 +27,10 @@ public:
     bool store_read_blocked(Tick now, const StoreRead &read, const StoreOccupancy &held) const;
     void enable_memory_unit() { shared_ = true; }
     void store_granted(Tick now, const StoreRead &read);
+    /* A unit's access at @now, if its port is free. */
     bool read_acc(Tick now, uint32_t row);
+    bool read_spad(Tick now, uint32_t row);
+    bool write_acc(Tick now, uint32_t row, bool accumulate);
     bool write_spad(Tick now, uint32_t row);
 
 private:

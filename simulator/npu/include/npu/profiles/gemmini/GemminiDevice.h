@@ -217,12 +217,16 @@ private:
             runtime::Transaction row;
             Tick start, ready;
         };
-        std::vector<int64_t> scales;
+        bool started = false;
+        std::vector<std::vector<int64_t>> in;   /* a row of each read port   */
+        std::vector<bool> held;                 /* which of them are in      */
+        std::vector<int64_t> state;
         std::deque<Pending> pending;
         uint32_t sent = 0;
     };
     bool memory_step(Slot &unit, MemoryPipe &pipe);
     std::vector<MemoryPipe> pipes_;
+    std::string bad_operands_, not_finite_;     /* the unit's faults, by its command's name */
     bool start_dma(Slot &unit);
     void apply_command(Slot &unit, ExecuteController::Writeback *out = nullptr);
     void advance_mesh(Slot &unit);
