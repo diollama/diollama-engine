@@ -92,6 +92,8 @@ void ChromeTraceWriter::finish()
 {
     if (closed_)
         return;
+    for (auto &[name, track] : tracks_)
+        emit_run(track);
     /*
      * A command's requests can outlive its Retired event (MVOUT posts
      * writes), so summary spans are complete only at the end of the run.
@@ -135,9 +137,9 @@ void ChromeTraceWriter::track(const UnitTrack &unit)
         if (unit.name == name)
             throw std::invalid_argument("reserved NPU track name: " + unit.name);
     for (const auto &[name, track] : tracks_)
-        if (unit.tid == track.tid || unit.unit_id == track.unit_id || unit.name == name)
+        if (unit.tid == track.unit.tid || unit.unit_id == track.unit.unit_id || unit.name == name)
             throw std::invalid_argument("duplicate NPU track: " + unit.name);
-    tracks_.emplace(unit.name, unit);
+    tracks_[unit.name].unit = unit;
     std::string line;
     append(line, "{\"ph\":\"M\",\"pid\":1,\"tid\":%" PRIu64 ",\"name\":\"thread_name\","
                  "\"args\":{\"name\":\"%s\",\"unit_id\":%" PRIu32 ",\"kind\":\"%s\"}}",
@@ -147,14 +149,33 @@ void ChromeTraceWriter::track(const UnitTrack &unit)
 
 void ChromeTraceWriter::span(const UnitSpan &event)
 {
-    const auto &track = tracks_.at(event.unit);
+    auto &track = tracks_.at(event.unit);
+    if (track.rows && event.command_id == track.command_id && event.parent_id == track.parent_id &&
+        event.begin >= track.begin && event.begin <= track.end) {
+        track.end = std::max(track.end, event.end);
+        ++track.rows;
+        return;
+    }
+    emit_run(track);
+    track.begin      = event.begin;
+    track.end        = event.end;
+    track.command_id = event.command_id;
+    track.parent_id  = event.parent_id;
+    track.rows       = 1;
+}
+
+void ChromeTraceWriter::emit_run(Track &track)
+{
+    if (!track.rows)
+        return;
     std::string line;
     append(line, "{\"ph\":\"X\",\"pid\":1,\"tid\":%" PRIu64 ",\"name\":\"%s\","
                  "\"ts\":%.6f,\"dur\":%.6f,\"args\":{\"command_id\":%" PRIu64
-                 ",\"parent_id\":%" PRIu64 "}}",
-           track.tid, event.unit.c_str(), us(event.begin), us(event.end - event.begin),
-           event.command_id, event.parent_id);
+                 ",\"parent_id\":%" PRIu64 ",\"rows\":%" PRIu64 "}}",
+           track.unit.tid, track.unit.name.c_str(), us(track.begin), us(track.end - track.begin),
+           track.command_id, track.parent_id, track.rows);
     emit(line.c_str());
+    track.rows = 0;
 }
 
 /* Remember Accepted and Issued ticks; write one slice at Retired. */

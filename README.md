@@ -7,7 +7,10 @@ Studio, runtime packaging and the separate `llama.cpp/diollama-sdk/`.
 Paths below are relative to this repository unless stated otherwise.
 
 Studio can use the builder's bundled sources or a local engine workspace.
-The design compiler emits a C++ profile, not HDL. It registers
+The design compiler emits a C++ profile, not HDL. It may hold stages on the
+load, array, PE, accumulator read-out and store paths, in order, and one unit
+with its own command between the scratchpad, accumulator and main memory
+(`GeneratedProfile.h`). Their latencies are the designer's, not calibrated. It registers
 `gemmini@<designDigest>` alongside `gemmini`; selecting no design uses the
 original profile. Keep the profile name, `gem5.fast` and `libffgemmini.so`
 from one build together. Use its SDK header for guest extensions. Check
@@ -47,8 +50,9 @@ point is `tools/build-model.sh --profile-dir /generated --out /out
 --profile-name gemmini@<digest>`. Mount a trusted compiler's single
 `profile.cc` read-only at `/generated/profile.cc` and name the profile it
 registers, or mount an empty directory (no name) for the comparison base.
-Use a fresh writable directory for `/out`. Never pass source files supplied
-by a Studio user. The image's `org.diollama.abi` label names its compiler.
+Use a fresh writable directory for `/out`. The profile may hold unit bodies
+their author wrote in C++, so build and run it in a container without a
+network, never on the host. The image's `org.diollama.abi` label names its compiler.
 
 Only publish results after exit 0: `gem5.fast`, `libffgemmini.so`,
 `npu_trace_replay`, `manifest.json` and `build.log`. A compile error leaves

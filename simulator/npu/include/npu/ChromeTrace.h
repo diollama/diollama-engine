@@ -22,7 +22,9 @@
  * nonzero work counts (macs, *_rows) of standalone commands; loop totals
  * on LOOP_WS (plus its geometry) and LOOP_CONV_WS slices. A leading
  * diollama_counts metadata event says count args were recorded, so an
- * absent count means zero. Ticks are converted to microseconds, the unit
+ * absent count means zero. A generated unit has one slice per unbroken run
+ * of rows of a command (args.rows of them): one per row would be gigabytes
+ * for a unit on the array's wires. Ticks are converted to microseconds, the unit
  * of the format, with @ticks_per_us.
  */
 #pragma once
@@ -80,7 +82,17 @@ private:
         Tick     latency_max = 0;
     };
 
+    struct Track
+    {
+        UnitTrack unit;
+        /* A run of rows not written yet. */
+        Tick      begin = 0, end = 0;
+        uint64_t  command_id = 0, parent_id = 0;
+        uint64_t  rows = 0;
+    };
+
     void   emit(const char *json);
+    void   emit_run(Track &track);
     void   memory_request(const MemoryEvent &event);
     void   emit_dma(uint64_t command_id, MemoryOp op, const DmaSpan &span);
     static Tick start(const std::array<DmaSpan, 2> &spans);
@@ -99,7 +111,7 @@ private:
     std::unordered_map<uint64_t, UnfinishedCommand> live_;
     std::unordered_map<uint64_t, Tick> issued_;
     std::unordered_map<uint32_t, bool> hart_named_;
-    std::unordered_map<std::string, UnitTrack> tracks_;
+    std::unordered_map<std::string, Track> tracks_;
 
     /* Summary mode: per command, one span per direction (0 read, 1 write). */
     std::unordered_map<uint64_t, std::array<DmaSpan, 2>> dma_;

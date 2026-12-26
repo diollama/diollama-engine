@@ -72,7 +72,18 @@ int main()
     generated->set_trace(&writer);
     rejects("tid 5 reserved for DMA", [&] { writer.track({1, 5, "bad", false}); });
     rejects("duplicate NPU track", [&] { writer.track({1, 6, "duplicate", false}); });
+    /* Rows of one command that touch or overlap are one slice; a gap or another command ends it. */
+    writer.span({"shift", 10, 12, 1, 0});
+    writer.span({"shift", 11, 13, 1, 0});
+    writer.span({"shift", 13, 15, 1, 0});
+    writer.span({"shift", 16, 18, 1, 0});
+    writer.span({"shift", 17, 19, 2, 0});
     writer.finish();
+    for (const char *slice : {R"("ts":10.000000,"dur":5.000000,"args":{"command_id":1,"parent_id":0,"rows":3})",
+                              R"("ts":16.000000,"dur":2.000000,"args":{"command_id":1,"parent_id":0,"rows":1})",
+                              R"("ts":17.000000,"dur":2.000000,"args":{"command_id":2,"parent_id":0,"rows":1})"})
+        if (json.str().find(slice) == std::string::npos)
+            throw std::runtime_error(std::string("missing slice ") + slice + " in " + json.str());
     if (json.str().find("\"name\":\"shift\",\"unit_id\":0,\"kind\":\"stage\"") == std::string::npos)
         throw std::runtime_error("unused generated track missing from trace");
     const auto *data = dynamic_cast<GemminiDevice &>(*generated).extensions();
