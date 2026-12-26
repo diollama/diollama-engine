@@ -398,14 +398,20 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
             return known;
         }
         Tile result(d.begin(), d.begin() + std::size_t(output_rows) * dim);
+        const uint32_t chains = exec_.weight_stationary ? pe_->chains : 1;
+        Tile others(std::size_t(chains - 1) * dim);
         for (uint32_t i = 0; i < output_rows; ++i) {
-            int64_t *partial = result.data() + i * dim;
+            int64_t *first = result.data() + i * dim;
+            std::fill(others.begin(), others.end(), 0);
             for (uint32_t k = 0; k < dim; ++k) {
+                int64_t *partial = k % chains ? others.data() + (k % chains - 1) * dim : first;
                 pe_->apply({a[i * dim + k], b.data() + k * dim, partial, dim, exec_.pe_setting,
                             exec_.weight_stationary});
                 for (uint32_t j = 0; j < dim; ++j)
                     partial[j] = wrap_signed(partial[j], config_.array_output_bits);
             }
+            for (std::size_t at = 0; at < others.size(); ++at)
+                first[at % dim] = wrap_signed(first[at % dim] + others[at], config_.array_output_bits);
         }
         return result;
     }

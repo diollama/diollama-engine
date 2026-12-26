@@ -61,6 +61,7 @@ struct Case
     bool ws = true, functional = false, stage = true, always = false;
     unsigned operation = 1, latency = 0;
     int extra = 0;
+    unsigned chains = 1;
 };
 
 struct Result
@@ -84,7 +85,7 @@ static Result run(const Case &c)
 {
     GeneratedProfile design;
     design.units = {"Pe"};
-    design.pe = PeStage{"Pe", c.latency, operation, c.always, c.extra};
+    design.pe = PeStage{"Pe", c.latency, operation, c.always, c.extra, c.chains};
     StandaloneHost host(65536, 5);
     auto device = DeviceFactory::instance().create(c.stage ? registered(design) : "gemmini", HostInterface::RoCC,
                                                    host, geometry(c.dim), timing(0, c.functional));
@@ -168,6 +169,27 @@ int main()
                     CHECK(r.trace.retired.at(r.compute) ==
                           stock.trace.retired.at(stock.compute) + (2 * dim - 1) * latency);
                 }
+            /* Sums side by side in a column, each PE's operation in its own, added at the bottom. */
+            for (unsigned chains : {2u, dim}) {
+                Case c = base;
+                c.stage = true;
+                c.operation = 2;
+                c.chains = chains;
+                const auto r = run(c);
+                const unsigned apart = ws ? chains : 1;   /* under OS a sum stays in its PE */
+                for (uint32_t i = 0; i < dim; ++i)
+                    for (uint32_t j = 0; j < dim; ++j) {
+                        std::vector<int64_t> sums(apart);
+                        sums[0] = d[i * dim + j];
+                        for (uint32_t k = 0; k < dim; ++k)
+                            sums[k % apart] = reference(2, ws ? a[i * dim + k] : a[k * dim + i], b[k * dim + j], sums[k % apart]);
+                        int64_t sum = 0;
+                        for (const int64_t one : sums)
+                            sum = wrap20(sum + one);
+                        CHECK(r.out[i * dim + j] == sum);
+                    }
+                CHECK(r.trace.events == stock.trace.events);
+            }
             /* A depth of its own is added once, whatever the size, and may be less than the base's. */
             for (int extra : {-1, 5}) {
                 Case c = base;

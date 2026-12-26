@@ -132,6 +132,9 @@ struct PeStage
     void (*apply)(const PeRow &) = nullptr;
     bool always = false;       /* setting 0 selects it too */
     int32_t extra_cycles = 0;  /* added once to a pass: its depth beyond the base array's */
+    /* WS: a sum goes on to the PE this many rows down. That many run in a column, the
+     * first from the bias and the rest from zero, and are added under the array. */
+    uint32_t chains = 1;
 };
 
 /* Cycles a row of @dim elements occupies something that takes @rate a cycle. */
