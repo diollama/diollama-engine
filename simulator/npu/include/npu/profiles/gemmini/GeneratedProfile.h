@@ -99,12 +99,14 @@ struct RowStage
     bool always = false;   /* with any program, asked for or not             */
     enum Rows { Any, Wide, Narrow } rows = Any;   /* the element width it is for */
     enum Flow { Both, WS, OS } flow = Both;       /* array wires: the dataflow   */
+    uint32_t commands = 0; /* loads: bit n takes the rows of base funct7 n; 0 takes all */
 
     bool takes(uint32_t setting, bool wide, bool weight_stationary) const
     {
         return (always || setting) && (rows == Any || (rows == Wide) == wide) &&
                (flow == Both || (flow == WS) == weight_stationary);
     }
+    bool serves(isa::Funct funct) const { return !commands || commands >> uint32_t(funct) & 1; }
 };
 
 using Stages = std::vector<RowStage>;   /* in the order a row meets them */

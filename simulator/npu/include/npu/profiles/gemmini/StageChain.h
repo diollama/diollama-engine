@@ -32,6 +32,16 @@ public:
         return taken;
     }
 
+    /* Those of @taken that take the rows of this command. */
+    Taken serving(Taken taken, isa::Funct funct) const
+    {
+        each(Taken(taken), [&](const RowStage &stage, unsigned i) {
+            if (!stage.serves(funct))
+                taken &= ~(Taken{1} << i);
+        });
+        return taken;
+    }
+
     template<class F>
     void each(Taken taken, F f) const
     {

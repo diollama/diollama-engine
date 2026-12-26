@@ -259,6 +259,7 @@ struct Load
     uint32_t setting = 2, latency = 0, rate = 0, repeats = 1;
     unsigned cols = DIM;
     float scale = 1;
+    uint32_t commands = 0;
 };
 
 /* One MVIN into ACC (wide) or SPAD, then an MVOUT that needs all of it. */
@@ -269,6 +270,7 @@ static Result run(const Load &l)
         GeneratedProfile design;
         design.units = {"Offset"};
         design.dma_to_local = {RowStage{"Offset", l.latency, l.rate, offset}};
+        design.dma_to_local[0].commands = l.commands;
         name = registered(design);
     }
     StandaloneHost host(65536, 5);
@@ -373,6 +375,21 @@ static void check_load()
         CHECK(spans.size() == 4 * ROWS);
         for (unsigned i = 32; i < 4 * ROWS; ++i)
             CHECK(spans[i].first - spans[i - 1].first == row_cycles(DIM, rate));
+    }
+
+    /* A stage for some of the load commands: MVIN passes one for MVIN2 and MVIN3 by. */
+    for (bool functional : {false, true}) {
+        Load base, l;
+        base.stage = false;
+        base.setting = 0;
+        base.functional = l.functional = functional;
+        const auto all = run(l);
+        l.commands = 1u << 2;
+        const auto own = run(l);
+        CHECK(own.bytes == all.bytes && own.trace.events == all.trace.events && own.trace.spans == all.trace.spans);
+        l.commands = 1u << 1 | 1u << 14;
+        const auto others = run(l);
+        CHECK(others.faults.empty() && others.trace.spans.empty() && others.bytes == run(base).bytes);
     }
 
     for (bool functional : {false, true}) {
