@@ -80,7 +80,10 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       issue_(timing.serial, in_flight(timing, additions_.get()), additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
       local_ports_(timing.clock, config_, additions_ && additions_->spad_split_ports,
-                   additions_ && additions_->spad_interleaved),
+                   additions_ && !additions_->spad_banks.empty() ? BankMap(additions_->spad_banks)
+                   : BankMap(additions_ && additions_->spad_interleaved ? config_.dim : config_.spad_bank_rows, config_.spad_banks),
+                   additions_ && !additions_->acc_banks.empty() ? BankMap(additions_->acc_banks)
+                                                                : BankMap(config_.acc_bank_rows(), config_.acc_banks)),
       loop_ws_(additions_ && additions_->loop_ws_apart)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
@@ -88,6 +91,13 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         timing.xacts_per_stream == 0 || timing.ex_in_flight == 0)
         throw std::invalid_argument("GemminiTiming queue sizes must be positive");
 
+    if (additions_)
+        for (const auto &[sizes, rows] : {std::pair{&additions_->spad_banks, mem_.spad_rows()}, std::pair{&additions_->acc_banks, mem_.acc_rows()}}) {
+            const auto uneven = [this](uint32_t size) { return !size || size % config_.dim; };
+            if (!sizes->empty() && (std::any_of(sizes->begin(), sizes->end(), uneven) ||
+                                    std::accumulate(sizes->begin(), sizes->end(), uint64_t{0}) != rows))
+                throw std::invalid_argument("banks are of whole tiles, and have the rows of their memory between them");
+        }
     const bool fp = config_.is_float();
     if (timing_.mesh_hop_cycles == 0)
         timing_.mesh_hop_cycles = fp ? 3 : 1;
@@ -123,7 +133,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
             };
         };
         const auto spad = [this](uint64_t row) { return local_ports_.spad_bank(row); };
-        const auto acc = [rows = config_.acc_bank_rows()](uint64_t row) { return row / rows; };
+        const auto acc = [this](uint64_t row) { return local_ports_.acc_banks().of(row); };
         auto keep = path(additions_->acc_write, acc);
         if (const auto bits = additions_->accumulator_bits)
             keep = [bits, before = std::move(keep)](uint64_t row, int64_t *values, uint32_t count) {
@@ -717,8 +727,7 @@ void GemminiDevice::feed()
                         // reads from its base through the end of its ACC
                         // bank, not through the other loop context's bank.
                         const auto &st = *future_store_config;
-                        const auto bank_rows = mem_.acc_rows() / config_.acc_banks;
-                        const auto end = (o.opa.start / bank_rows + 1) * bank_rows;
+                        const auto end = local_ports_.acc_banks().end(o.opa.start);
                         if (o.opa.acc && st.pool_stride &&
                             o.opa.start + st.orows * st.ocols <= end) {
                             o.opa.end = end;
@@ -1678,8 +1687,7 @@ void GemminiDevice::dma_edge(Slot &unit)
         } else if (local_read) {
             source_row += n / x.requests_per_row + (n % x.requests_per_row) * config_.dim;
         }
-        const auto bank_rows = mem_.acc_rows() / config_.acc_banks;
-        const int acc_bank = local_read && x.from_acc ? int(source_row / bank_rows) : -1;
+        const int acc_bank = local_read && x.from_acc ? int(local_ports_.acc_banks().of(source_row)) : -1;
         const int sp_bank = local_read && !x.from_acc ? int(local_ports_.spad_bank(source_row)) : -1;
         const StoreRead request{acc_bank, sp_bank, source_row};
         const bool store_ready = !read &&

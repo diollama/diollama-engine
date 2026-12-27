@@ -1,6 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <numeric>
+#include <utility>
+#include <vector>
 
 #include "npu/NpuConfig.h"
 #include "npu/profiles/gemmini/LocalPortRequests.h"
@@ -9,12 +13,35 @@
 namespace diollama::npu::gemmini
 {
 
+/* Which bank a row of a local memory is in. */
+class BankMap
+{
+public:
+    /* @count banks alike, @run rows to one before the next. */
+    BankMap(uint32_t run, uint32_t count) : run_(run), count_(count) {}
+    /* Banks of @sizes rows, one after another. */
+    explicit BankMap(const std::vector<uint32_t> &sizes) : ends_(sizes)
+    {
+        std::partial_sum(ends_.begin(), ends_.end(), ends_.begin());
+    }
+    uint32_t of(uint64_t row) const
+    {
+        return ends_.empty() ? uint32_t(row / run_ % count_)
+                             : uint32_t(std::upper_bound(ends_.begin(), ends_.end(), row) - ends_.begin());
+    }
+    /* The first row after the bank that has @row, where banks are one after another. */
+    uint64_t end(uint64_t row) const { return ends_.empty() ? (row / run_ + 1) * run_ : ends_[of(row)]; }
+
+private:
+    uint32_t run_ = 0, count_ = 0;
+    std::vector<uint32_t> ends_;
+};
+
 class LocalPorts
 {
 public:
-    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split, bool spad_interleaved = false)
-        : period_(clock.period), spad_rows_(config.spad_rows()), spad_banks_(config.spad_banks),
-          spad_run_(spad_interleaved ? config.dim : config.spad_bank_rows), acc_bank_rows_(config.acc_bank_rows()),
+    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split, BankMap spad, BankMap acc)
+        : period_(clock.period), spad_rows_(config.spad_rows()), spad_banks_(std::move(spad)), acc_banks_(std::move(acc)),
           spad_ports_(spad_split ? runtime::PortClass::Split : runtime::PortClass::Shared) {}
 
     struct Request {
@@ -23,8 +50,8 @@ public:
         uint32_t blocks, row, first_block;
     };
 
-    /* The bank a scratchpad row is in. */
-    uint32_t spad_bank(uint64_t row) const { return uint32_t(row / spad_run_ % spad_banks_); }
+    uint32_t spad_bank(uint64_t row) const { return spad_banks_.of(row); }
+    const BankMap &acc_banks() const { return acc_banks_; }
     Tick reserve_dma_writes(Tick now, const Request &request);
     std::array<bool, 3> mesh_grants(Tick now, const MeshReadSet &reads);
     bool store_read_blocked(Tick now, const StoreRead &read, const StoreOccupancy &held) const;
@@ -41,8 +68,7 @@ private:
 
     Tick period_;
     uint64_t spad_rows_;
-    uint32_t spad_banks_, spad_run_; /* rows in a bank before the next one's */
-    uint32_t acc_bank_rows_;
+    BankMap spad_banks_, acc_banks_;
     runtime::PortClass spad_ports_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     runtime::Reservations acc_writes_, sp_writes_;

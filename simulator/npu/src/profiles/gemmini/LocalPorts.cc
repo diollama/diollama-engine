@@ -1,6 +1,7 @@
 #include "npu/profiles/gemmini/LocalPorts.h"
 
 #include <algorithm>
+#include <climits>
 
 namespace diollama::npu::gemmini
 {
@@ -25,7 +26,7 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
         const auto row = i == 2 ? reads.dim - 1 - s.sent : s.sent;
         const auto &a = s.tile.address;
         // ExecuteController.same_bank serializes any two ACC operands.
-        bank[i] = a.garbage ? -1 : a.is_acc ? int(reads.spad_banks) :
+        bank[i] = a.garbage ? -1 : a.is_acc ? INT_MAX :
             int(spad_bank(a.row + uint64_t(row) * (i ? 1 : reads.a_stride)));
         fire[i] = s.sent < reads.rows && !(reads.held[i] && row < s.tile.rows) &&
             (row >= s.tile.rows || a.garbage || a.is_acc ||
@@ -45,7 +46,7 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
                 continue;
             const auto addr = s.tile.address.row + row * (i ? 1 : reads.a_stride);
             if (s.tile.address.is_acc) {
-                const auto port = acc(addr / acc_bank_rows_);
+                const auto port = acc(acc_banks_.of(addr));
                 fire[i] = memory_.probe({now, port, PortAccess::Read, addr});
                 if (fire[i])
                     reads_.reserve({now, port, PortAccess::Read, addr});
@@ -71,7 +72,7 @@ void LocalPorts::store_granted(Tick now, const StoreRead &read)
 
 bool LocalPorts::read_acc(Tick now, uint32_t row)
 {
-    const auto port = acc(row / acc_bank_rows_);
+    const auto port = acc(acc_banks_.of(row));
     const runtime::Reservation request{now, port, PortAccess::Read, row};
     acc_writes_.expire(now, 2 * period_);
     reads_.expire(now);
@@ -91,7 +92,7 @@ bool LocalPorts::read_spad(Tick now, uint32_t row)
 
 bool LocalPorts::write_acc(Tick now, uint32_t row, bool accumulate)
 {
-    const auto port = acc(row / acc_bank_rows_);
+    const auto port = acc(acc_banks_.of(row));
     const runtime::Reservation request{now, port, accumulate ? PortAccess::ReadModifyWrite : PortAccess::Write, row};
     acc_writes_.expire(now, 2 * period_);
     reads_.expire(now);
@@ -170,7 +171,7 @@ Tick LocalPorts::reserve_dma_writes(Tick now, const Request &request)
                 const auto addr = x.dst.address.row + (first_block + b) * x.block_stride +
                                   row + repeats - 1 - i;
                 const Tick offset = (b * repeats + i) * step;
-                const auto port = acc(addr / acc_bank_rows_);
+                const auto port = acc(acc_banks_.of(addr));
                 const auto access = x.dst.address.accumulate ? PortAccess::ReadModifyWrite : PortAccess::Write;
                 if (access == PortAccess::ReadModifyWrite) {
                     if (const auto *w = acc_writes_.last_write(port, addr, start + offset, latency))

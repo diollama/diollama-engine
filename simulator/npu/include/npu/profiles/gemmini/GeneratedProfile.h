@@ -273,6 +273,9 @@ struct GeneratedProfile
     uint32_t spad_read_latency = 0;
     bool spad_split_ports = false;                  /* a bank reads and writes in one cycle */
     bool spad_interleaved = false;                  /* DIM rows a bank, in turn, not one bank after another */
+    /* The rows of each bank, one after another, for banks that are not alike; empty for the base's. A memory
+     * has as many rows as ever, so no program sees how they are divided. */
+    std::vector<uint32_t> spad_banks, acc_banks;
     /* LOOP_WS puts B into the other half of the scratchpad than its A. Programs keep an operand from one
      * loop to the next by naming halves, so each still has two, and only which pair makes a loop changes. */
     bool loop_ws_apart = false;
