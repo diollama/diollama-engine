@@ -270,6 +270,10 @@ struct GeneratedProfile
     /* Registers behind the banks' read ports, on a store's way; on the array's they are stages. */
     uint32_t spad_read_latency = 0;
     bool spad_split_ports = false;                  /* a bank reads and writes in one cycle */
+    bool spad_interleaved = false;                  /* DIM rows a bank, in turn, not one bank after another */
+    /* LOOP_WS puts B into the other half of the scratchpad than its A. Programs keep an operand from one
+     * loop to the next by naming halves, so each still has two, and only which pair makes a loop changes. */
+    bool loop_ws_apart = false;
     /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
     Stages dma_to_local;
     /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[17:12]. */

@@ -26,8 +26,7 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
         const auto &a = s.tile.address;
         // ExecuteController.same_bank serializes any two ACC operands.
         bank[i] = a.garbage ? -1 : a.is_acc ? int(reads.spad_banks) :
-            int((a.row + uint64_t(row) * (i ? 1 : reads.a_stride)) /
-                spad_bank_rows_ % reads.spad_banks);
+            int(spad_bank(a.row + uint64_t(row) * (i ? 1 : reads.a_stride)));
         fire[i] = s.sent < reads.rows && !(reads.held[i] && row < s.tile.rows) &&
             (row >= s.tile.rows || a.garbage || a.is_acc ||
              sp_writes_.probe({now, spad(bank[i]), PortAccess::Read, a.row}));
@@ -83,7 +82,7 @@ bool LocalPorts::read_acc(Tick now, uint32_t row)
 
 bool LocalPorts::read_spad(Tick now, uint32_t row)
 {
-    const runtime::Reservation request{now, spad(row / spad_bank_rows_), PortAccess::Read, row};
+    const runtime::Reservation request{now, spad(spad_bank(row)), PortAccess::Read, row};
     sp_writes_.expire(now);
     reads_.expire(now);
     memory_.expire(now);
@@ -107,7 +106,7 @@ bool LocalPorts::write_acc(Tick now, uint32_t row, bool accumulate)
 
 bool LocalPorts::write_spad(Tick now, uint32_t row)
 {
-    const runtime::Reservation request{now, spad(row / spad_bank_rows_), PortAccess::Write, row};
+    const runtime::Reservation request{now, spad(spad_bank(row)), PortAccess::Write, row};
     sp_writes_.expire(now);
     reads_.expire(now);
     memory_.expire(now);
@@ -160,7 +159,7 @@ Tick LocalPorts::reserve_dma_writes(Tick now, const Request &request)
                     const uint32_t sub = x.pixel_repeats - 1 - j;
                     if (addr >= floor + sub)
                         sp_writes_.reserve({start + (b * repeats + i) * step + j * period_,
-                            spad((addr - sub) / spad_bank_rows_), PortAccess::Write, uint32_t(addr - sub)});
+                            spad(spad_bank(addr - sub)), PortAccess::Write, uint32_t(addr - sub)});
                 }
             }
     } else {

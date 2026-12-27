@@ -79,7 +79,9 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
       issue_(timing.serial, in_flight(timing, additions_.get()), additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
-      local_ports_(timing.clock, config_, additions_ && additions_->spad_split_ports)
+      local_ports_(timing.clock, config_, additions_ && additions_->spad_split_ports,
+                   additions_ && additions_->spad_interleaved),
+      loop_ws_(additions_ && additions_->loop_ws_apart)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
         timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
@@ -110,18 +112,20 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         });
 
     if (additions_) {
-        const auto path = [](const std::vector<BankStage> &stages, uint32_t bank_rows) -> LocalMemory::Path {
+        const auto path = [](const std::vector<BankStage> &stages, auto bank_of) -> LocalMemory::Path {
             if (stages.empty())
                 return {};
-            return [&stages, bank_rows](uint64_t row, int64_t *values, uint32_t count) {
+            return [&stages, bank_of](uint64_t row, int64_t *values, uint32_t count) {
                 for (const auto &stage : stages)
-                    if (stage.serves(row / bank_rows))
+                    if (stage.serves(bank_of(row)))
                         if (const char *reason = stage.apply({values, nullptr, count, 0, false}))
                             throw std::logic_error(reason);
             };
         };
-        mem_.set_paths({path(additions_->spad_read, config_.spad_bank_rows), path(additions_->spad_write, config_.spad_bank_rows),
-                        path(additions_->acc_read, config_.acc_bank_rows()), path(additions_->acc_write, config_.acc_bank_rows())});
+        const auto spad = [this](uint64_t row) { return local_ports_.spad_bank(row); };
+        const auto acc = [rows = config_.acc_bank_rows()](uint64_t row) { return row / rows; };
+        mem_.set_paths({path(additions_->spad_read, spad), path(additions_->spad_write, spad),
+                        path(additions_->acc_read, acc), path(additions_->acc_write, acc)});
     }
 
     const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;
@@ -1668,7 +1672,7 @@ void GemminiDevice::dma_edge(Slot &unit)
         }
         const auto bank_rows = mem_.acc_rows() / config_.acc_banks;
         const int acc_bank = local_read && x.from_acc ? int(source_row / bank_rows) : -1;
-        const int sp_bank = local_read && !x.from_acc ? int(source_row / config_.spad_bank_rows) : -1;
+        const int sp_bank = local_read && !x.from_acc ? int(local_ports_.spad_bank(source_row)) : -1;
         const StoreRead request{acc_bank, sp_bank, source_row};
         const bool store_ready = !read &&
             !local_ports_.store_read_blocked(now(), request, store_.occupancy(request));

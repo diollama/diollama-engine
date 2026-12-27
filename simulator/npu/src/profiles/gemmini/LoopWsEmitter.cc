@@ -77,7 +77,8 @@ const char *LoopWsEmitter::expand_loop_ws(EmissionSink sink, const FootprintCont
     const uint64_t half    = ctx.mem.spad_rows() / 2;
     const uint64_t slot    = loops_started_++ % 2;
     const uint64_t a_start = f.a_spad_id == 0 ? slot * half : (f.a_spad_id - 1) * half;
-    const uint64_t b_end   = f.b_spad_id == 0 ? (slot + 1) * half : f.b_spad_id * half;
+    const uint64_t b_half  = f.b_spad_id == 0 ? slot : f.b_spad_id - 1;
+    const uint64_t b_end   = ((apart_ ? b_half ^ 1 : b_half) + 1) * half;
     if (!f.is_resadd &&
         (a_start >= ctx.mem.spad_rows() || b_end > ctx.mem.spad_rows() ||
          I * K * dim > half || K * J * dim > half ||

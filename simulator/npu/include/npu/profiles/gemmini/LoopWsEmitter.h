@@ -18,7 +18,7 @@ public:
         uint64_t d_stride = 0, c_stride = 0;
     };
 
-    LoopWsEmitter()
+    explicit LoopWsEmitter(bool apart = false) : apart_(apart)
     {
         static_assert(validate(emission::loop_ws), "LOOP_WS field sources incomplete");
     }
@@ -30,6 +30,7 @@ public:
                                uint64_t &ignored_activation_commands);
 
 private:
+    bool       apart_; /* GeneratedProfile::loop_ws_apart */
     LoopConfig loop_;
     uint64_t   loops_started_ = 0;
     uint64_t   c_partition_   = 0;

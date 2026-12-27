@@ -12,9 +12,9 @@ namespace diollama::npu::gemmini
 class LocalPorts
 {
 public:
-    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split)
-        : period_(clock.period), spad_rows_(config.spad_rows()),
-          spad_bank_rows_(config.spad_bank_rows), acc_bank_rows_(config.acc_bank_rows()),
+    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split, bool spad_interleaved = false)
+        : period_(clock.period), spad_rows_(config.spad_rows()), spad_banks_(config.spad_banks),
+          spad_run_(spad_interleaved ? config.dim : config.spad_bank_rows), acc_bank_rows_(config.acc_bank_rows()),
           spad_ports_(spad_split ? runtime::PortClass::Split : runtime::PortClass::Shared) {}
 
     struct Request {
@@ -23,6 +23,8 @@ public:
         uint32_t blocks, row, first_block;
     };
 
+    /* The bank a scratchpad row is in. */
+    uint32_t spad_bank(uint64_t row) const { return uint32_t(row / spad_run_ % spad_banks_); }
     Tick reserve_dma_writes(Tick now, const Request &request);
     std::array<bool, 3> mesh_grants(Tick now, const MeshReadSet &reads);
     bool store_read_blocked(Tick now, const StoreRead &read, const StoreOccupancy &held) const;
@@ -39,7 +41,8 @@ private:
 
     Tick period_;
     uint64_t spad_rows_;
-    uint32_t spad_bank_rows_, acc_bank_rows_;
+    uint32_t spad_banks_, spad_run_; /* rows in a bank before the next one's */
+    uint32_t acc_bank_rows_;
     runtime::PortClass spad_ports_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     runtime::Reservations acc_writes_, sp_writes_;
