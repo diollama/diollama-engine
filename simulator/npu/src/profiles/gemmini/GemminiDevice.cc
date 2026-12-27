@@ -49,6 +49,12 @@ NpuConfig validated_config(const NpuConfig &config)
     return config;
 }
 
+/* The passes the array holds at once. */
+uint32_t in_flight(const GemminiTiming &timing, const GeneratedProfile *additions)
+{
+    return additions && additions->pe && additions->pe->in_flight ? additions->pe->in_flight : timing.ex_in_flight;
+}
+
 } /* anonymous namespace */
 
 GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
@@ -71,7 +77,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
-      issue_(timing.serial, timing.ex_in_flight, additions_ && additions_->memory),
+      issue_(timing.serial, in_flight(timing, additions_.get()), additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
       local_ports_(timing.clock, config_, additions_ && additions_->spad_split_ports)
 {
@@ -123,7 +129,7 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         {Queue::Load,    timing.load_commands_in_flight ? timing.load_commands_in_flight : dma_commands},
         // MeshWithDelays counts matmul tags, not the two command records
         // (COMPUTE and its PRELOAD) making up a mul_pre pass.
-        {Queue::Execute, 2 * timing.ex_in_flight},
+        {Queue::Execute, 2 * in_flight(timing, additions_.get())},
         {Queue::Store,   timing.store_commands_in_flight ? timing.store_commands_in_flight : dma_commands},
         {Queue::Memory,  additions_ && additions_->memory ? additions_->memory->slots : 0},
     };

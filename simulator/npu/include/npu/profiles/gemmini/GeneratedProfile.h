@@ -158,6 +158,9 @@ struct PeStage
     /* WS: a sum goes on to the PE this many rows down. That many run in a column, the
      * first from the bias and the rest from zero, and are added under the array. */
     uint32_t chains = 1;
+    /* Passes in the array at once; 0 keeps the base's. MeshWithDelays has five for each register
+     * a row meets in a PE, tile_latency + 1 over the PEs of a tile, and never fewer than five. */
+    uint32_t in_flight = 0;
 };
 
 /* A row in a block of the base, for the duration of the call. */
@@ -249,6 +252,8 @@ struct GeneratedProfile
     std::array<Stages, 3> spad_to_mesh;             // SPAD rows to A, B and D
     std::optional<MemoryUnit> memory;
     std::optional<PeStage> pe;
+    /* Bits of spatialArrayOutputType, the sums between PEs; 0 keeps the base's. No program sees them. */
+    uint32_t array_output_bits = 0;
     /* Rows of the input width that a load reads: scaled and clipped, before dma_to_local. */
     std::optional<Block> load_scale;
     /* Rows of the accumulator on their way out at the input width: activation, scale, clip. */

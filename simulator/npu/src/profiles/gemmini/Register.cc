@@ -218,7 +218,11 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
     profile.construct = [data](DeviceHost &host, const NpuConfig &config, const ProfileTiming &timing) {
         if (data->check)
             data->check(config);
-        return std::make_unique<GemminiDevice>(host, config, gemmini_timing(timing), data);
+        NpuConfig own = config;
+        if (data->array_output_bits)
+            own.array_output_bits = data->array_output_bits;
+        own.validate_gemmini();
+        return std::make_unique<GemminiDevice>(host, own, gemmini_timing(timing), data);
     };
     factory.add("gemmini@" + digest, std::move(profile));
 }

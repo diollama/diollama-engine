@@ -6,10 +6,12 @@
 
 constexpr unsigned OUTPUT = 32768;
 
-static int64_t wrap20(int64_t v)
+static int64_t wrap(int64_t v, unsigned bits)
 {
-    return int64_t(uint64_t(v) << 44) >> 44;
+    return int64_t(uint64_t(v) << (64 - bits)) >> (64 - bits);
 }
+
+static int64_t wrap20(int64_t v) { return wrap(v, 20); }
 
 /* The reference of one PE: 1 the base operation, 2 a saturating sum,
  * 3 a maximum of products too wide for the register behind the PE. */
@@ -63,7 +65,7 @@ struct Case
     bool ws = true, functional = false, stage = true, always = false;
     unsigned operation = 1, latency = 0;
     int extra = 0;
-    unsigned chains = 1;
+    unsigned chains = 1, in_flight = 0, bits = 0, passes = 1;
 };
 
 struct Result
@@ -87,10 +89,13 @@ static Result run(const Case &c)
 {
     GeneratedProfile design;
     design.units = {"Pe"};
-    design.pe = PeStage{"Pe", c.latency, operation, c.always, c.extra, c.chains};
+    design.pe = PeStage{"Pe", c.latency, operation, c.always, c.extra, c.chains, c.in_flight};
+    design.array_output_bits = c.bits;
     StandaloneHost host(65536, 5);
+    auto times = timing(0, c.functional);
+    times.rs_entries_execute = c.passes > 1 ? 32 : times.rs_entries_execute;   /* the array's tags are the limit */
     auto device = DeviceFactory::instance().create(c.stage ? registered(design) : "gemmini", HostInterface::RoCC,
-                                                   host, geometry(c.dim), timing(0, c.functional));
+                                                   host, geometry(c.dim), times);
     host.attach(*device);
     Result r;
     device->set_trace(&r.trace);
@@ -107,8 +112,10 @@ static Result run(const Case &c)
     /* OS has one transposer, on A: its product is the transpose of A by B. */
     issue(0, ONE | 1 << 16 | c.operation << 10 | (c.ws ? 4 : 1 << 8), 1ull << 48);
     const uint32_t a = 0, b = dim, d = 2 * dim;
-    issue(6, tile(c.ws ? b : d), tile(ACC));
-    issue(4, tile(a), tile(c.ws ? d : b));
+    for (unsigned i = 0; i < c.passes; ++i) {
+        issue(6, tile(c.ws ? b : d), tile(ACC + i * dim));
+        issue(4, tile(a), tile(c.ws ? d : b));
+    }
     r.compute = issue.id;
     issue(0, 2, ONE | dim * 4);
     issue(3, OUTPUT, tile(ACC | FULL));
@@ -207,6 +214,36 @@ int main()
                     }
                 CHECK(r.trace.events == stock.trace.events);
             }
+            /* The sums between PEs are as wide as the design says, with an operation of its own or without. */
+            for (const unsigned bits : {12u, 18u, 32u})
+                for (const unsigned op : {0u, 1u}) {
+                    Case c = base;
+                    c.stage = true;
+                    c.operation = op;
+                    c.bits = bits;
+                    const auto r = run(c);
+                    for (uint32_t i = 0; i < dim; ++i)
+                        for (uint32_t j = 0; j < dim; ++j) {
+                            int64_t sum = d[i * dim + j];
+                            for (uint32_t k = 0; k < dim; ++k)
+                                sum = wrap(sum + int64_t(ws ? a[i * dim + k] : a[k * dim + i]) * b[k * dim + j], bits);
+                            CHECK(r.out[i * dim + j] == sum);
+                        }
+                    CHECK(r.trace.events == stock.trace.events);
+                }
+            /* More passes at once: a deep array waits less for its tags. */
+            if (dim == 16 && ws) {
+                Case deep = base;
+                deep.stage = true;
+                deep.extra = 200;
+                deep.passes = 12;
+                const auto few = run(deep);
+                deep.in_flight = 5;
+                CHECK(run(deep).trace.events == few.trace.events);   /* what the base has */
+                deep.in_flight = 10;
+                const auto more = run(deep);
+                CHECK(more.out == few.out && more.trace.retired.at(more.compute) < few.trace.retired.at(few.compute));
+            }
             /* A depth of its own is added once, whatever the size, and may be less than the base's. */
             for (int extra : {-1, 5}) {
                 Case c = base;
@@ -216,6 +253,13 @@ int main()
                 CHECK(r.trace.retired.at(r.compute) == stock.trace.retired.at(stock.compute) + extra);
             }
         }
+
+    Case wide;
+    wide.bits = 40;   /* the accumulator has 32 */
+    try {
+        run(wide);
+        CHECK(false && "accepted sums wider than the accumulator");
+    } catch (const std::invalid_argument &) {}
 
     GeneratedProfile unnamed;
     unnamed.pe = PeStage{"Pe", 0, operation};

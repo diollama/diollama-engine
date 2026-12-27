@@ -439,7 +439,8 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
             /* Garbage in: defined only where the operation gives one result whatever it holds,
              * as the base's product with zeros does. Try the ends of the input type and zero. */
             Tile known;
-            for (const int64_t guess : {int64_t(0), int64_t(-128), int64_t(127)}) {
+            const int64_t most = (int64_t(1) << (config_.input_bits - 1)) - 1;
+            for (const int64_t guess : {int64_t(0), -most - 1, most}) {
                 const Tile any(std::size_t(dim) * dim, guess);
                 Tile found = mesh_product(a.empty() ? any : a, b.empty() ? any : b, d, output_rows);
                 if (!known.empty() && found != known)
