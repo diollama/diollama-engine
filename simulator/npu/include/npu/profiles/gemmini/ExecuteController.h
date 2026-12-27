@@ -32,13 +32,14 @@ public:
                       const Station &rs, uint32_t min_rows, bool serial, const GeneratedProfile *profile)
         : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial),
           pe_(profile && profile->pe ? &*profile->pe : nullptr),
-          scale_(profile && profile->output_scale ? &*profile->output_scale : nullptr)
+          scale_(profile && profile->output_scale ? &*profile->output_scale : nullptr),
+          transposer_(profile && profile->transposer ? &*profile->transposer : nullptr)
     {
         if (!profile)
             return;
         outputs_ = {profile->mesh_to_acc, config.dim};
         for (unsigned port = 0; port < 3; ++port)
-            inputs_[port] = {profile->spad_to_mesh[port], config.dim};
+            inputs_[port] = timed_[port] = {profile->spad_to_mesh[port], config.dim};
     }
 
     bool weight_stationary() const noexcept { return exec_.weight_stationary; }
@@ -56,7 +57,9 @@ public:
     /* Advance one nonempty mesh pass by one edge; true on the last input. */
     bool mesh_edge(Current &x, Tick now, LocalPorts &ports) const;
     /* The stages on the way to A, B, D and from the array to the accumulator. */
-    const StageChain &inputs(unsigned port) const { return inputs_[port]; }
+    StageChain &inputs(unsigned port) { return inputs_[port]; }
+    /* The cycles row @index of a tile, in the order they enter, occupies the stages at @port. */
+    std::vector<uint32_t> input_busy(unsigned port, const isa::MatrixOperand &tile, uint32_t index);
     const StageChain &outputs() const { return outputs_; }
     StageChain::Taken input_stages(unsigned port, const isa::MatrixOperand &tile) const;
 
@@ -143,7 +146,9 @@ private:
     bool serial_;
     const PeStage *pe_;
     const Block *scale_;    /* the design's own output scaler, or null */
+    const Block *transposer_;
     StageChain outputs_, inputs_[3];
+    StageChain timed_[3];   /* the inputs' again, with state of their own: a pass is timed before it is done */
 
     ExecState                exec_;
     std::optional<isa::MatrixOperand> preload_;   /* PRELOAD output tag */

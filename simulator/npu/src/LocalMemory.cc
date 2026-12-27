@@ -141,12 +141,20 @@ void LocalMemory::read_spad(uint64_t row, int64_t *out, bool count) const
     accesses_.spad_reads += count;
     unpack_elements(&spad_[row * spad_row_bytes_], out, dim_, input_bits_,
                     precision_ == Precision::Int8);
+    if (count && paths_.spad_read)
+        paths_.spad_read(row, out, dim_);
 }
 
-void LocalMemory::write_spad(uint64_t row, const int64_t *values, uint32_t count)
+void LocalMemory::write_spad(uint64_t row, const int64_t *values, uint32_t count, bool port)
 {
     check_row(row, spad_rows_);
     check_count(count);
+    std::vector<int64_t> passed;
+    if (port && paths_.spad_write) {
+        passed.assign(values, values + count);
+        enter_spad(row, passed.data(), count);
+        values = passed.data();
+    }
     for (uint32_t i = 0; i < count; ++i)
         if (!fits_element(values[i], input_bits_))
             throw std::logic_error("SPAD value exceeds input width");
@@ -160,6 +168,8 @@ void LocalMemory::read_acc(uint64_t row, int64_t *out, bool count) const
     check_row(row, acc_rows_);
     accesses_.acc_reads += count;
     std::copy_n(&acc_[row * dim_], dim_, out);
+    if (count && paths_.acc_read)
+        paths_.acc_read(row, out, dim_);
 }
 
 void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
@@ -171,11 +181,15 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
     ++accesses_.acc_writes;
 
     int64_t *stored = &acc_[row * dim_];
-    if (accumulate && accumulate_) {
-        accumulate_(stored, values, count);
+    const auto keep = [&] {
+        if (paths_.acc_write)
+            paths_.acc_write(row, stored, count);
         if (!std::all_of(stored, stored + count, [this](int64_t v) { return fits_element(v, acc_bits_); }))
             throw std::logic_error("ACC value exceeds accumulator width");
-        return;
+    };
+    if (accumulate && accumulate_) {
+        accumulate_(stored, values, count);
+        return keep();
     }
     for (uint32_t i = 0; i < count; ++i) {
         if (!fits_element(values[i], acc_bits_))
@@ -201,6 +215,8 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
                                       acc_bits_)
                         : saturate_signed(sum, acc_bits_);
     }
+    if (paths_.acc_write)
+        keep();
 }
 
 } /* namespace diollama::npu */

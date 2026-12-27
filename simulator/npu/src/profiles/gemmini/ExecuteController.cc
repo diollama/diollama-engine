@@ -161,6 +161,19 @@ StageChain::Taken ExecuteController::input_stages(unsigned port, const MatrixOpe
     return inputs_[port].taken(0, false, exec_.weight_stationary);
 }
 
+std::vector<uint32_t> ExecuteController::input_busy(unsigned port, const MatrixOperand &tile, uint32_t index)
+{
+    const auto taken = input_stages(port, tile);
+    if (!taken || !timed_[port].by_value())
+        return {};
+    std::vector<int64_t> row(config_.dim);
+    const uint32_t i = port == 2 ? tile.rows - 1 - index : index;
+    mem_.read_spad((tile.address.row + uint64_t(i) * (port ? 1 : exec_.a_stride)) % mem_.spad_rows(), row.data(), false);
+    std::vector<uint32_t> busy;
+    timed_[port].apply(taken, {row.data(), tile.cols, false, 0, 0, index}, &busy);
+    return busy;
+}
+
 /* Command dimensions are logical. EX swaps the physical read dimensions
  * before zero-padding; the OS array consumes A down columns by default. */
 bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool transpose, uint16_t stride, Tile &tile,
@@ -178,6 +191,18 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
     }
     const auto stages = inserted ? 0 : input_stages(port, m);
     std::vector<int64_t> row(dim);
+    const bool ws = exec_.weight_stationary;
+    const bool turned = transposer_ && (port == 0 ? exec_.a_transpose == ws : port == 1 ? !ws && exec_.b_transpose
+                                                                                       : ws && exec_.b_transpose);
+    /* Padding is zeros in front of the transposer, and passes it. */
+    const auto through = [&](uint32_t i) {
+        const char *reason = transposer_->apply({row.data(), nullptr, dim, 0, false});
+        for (uint32_t j = 0; !reason && j < dim; ++j)
+            tile[transpose ? j * dim + i : i * dim + j] = row[j];
+        if (reason)
+            fault(reason);
+        return !reason;
+    };
     for (uint32_t index = 0; index < m.rows; ++index) {
         // D feeds bottom first. Transform physical SPAD rows after deciding
         // the transpose, before scattering into the zero-padded PE tile.
@@ -203,13 +228,24 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
             }
         } else {
             mem_.read_spad(address % mem_.spad_rows(), row.data());
-            if (const char *reason = inputs_[port].apply(stages, {row.data(), m.cols, false, 0, 0})) {
+            if (const char *reason = inputs_[port].apply(stages, {row.data(), m.cols, false, 0, 0, index})) {
                 fault(reason);
                 return false;
             }
         }
+        if (turned) {
+            std::fill(row.begin() + m.cols, row.end(), 0);
+            if (!through(i))
+                return false;
+            continue;
+        }
         for (uint32_t j = 0; j < m.cols; ++j)
             tile[transpose ? j * dim + i : i * dim + j] = row[j];
+    }
+    for (uint32_t i = m.rows; turned && i < dim; ++i) {
+        std::fill(row.begin(), row.end(), 0);
+        if (!through(i))
+            return false;
     }
     return true;
 }
@@ -288,11 +324,11 @@ void ExecuteController::produce(const Fault &fault, Writeback *out,
         repeated_acc(c, rows, exec_.c_stride, mem_.acc_rows()))
         return write_tile(fault, c, tile, rows, shift);
 
-    for (uint32_t counter = 0; counter < rows; ++counter) {
+    for (uint32_t counter = 0, index = 0; counter < rows; ++counter) {
         const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
         if (i >= c.rows)
             continue;   /* a masked row: it only takes its time */
-        if (const char *reason = outputs_.apply(stages, {tile.data() + i * config_.dim, c.cols, true, 0, 0}))
+        if (const char *reason = outputs_.apply(stages, {tile.data() + i * config_.dim, c.cols, true, 0, 0, index++}))
             return fault(reason);
     }
     if (out) {
@@ -413,7 +449,7 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
             for (uint32_t k = 0; k < dim; ++k) {
                 int64_t *partial = k % chains ? others.data() + (k % chains - 1) * dim : first;
                 pe_->apply({a[i * dim + k], b.data() + k * dim, partial, dim, exec_.pe_setting,
-                            exec_.weight_stationary});
+                            exec_.weight_stationary, k});
                 for (uint32_t j = 0; j < dim; ++j)
                     partial[j] = wrap_signed(partial[j], config_.array_output_bits);
             }

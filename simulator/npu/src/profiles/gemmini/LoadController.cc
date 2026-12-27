@@ -86,7 +86,7 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
 
 /* Write the staged MVIN rows into SPAD/ACC, block by block. A row the user's
  * stage refuses faults the command before anything is written. */
-const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem) const
+const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem)
 {
     const auto &dst = unit.cur.dst;
     const uint32_t dim = config.dim;
@@ -115,7 +115,7 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
         for (uint32_t at = 0; at < dst.cols; at += dim)
             if (const char *reason = stages_.apply(unit.cur.stages, {elems.data() + at, std::min(dim, dst.cols - at),
                     unit.cur.elem_bits == config.accumulator_bits, unit.cur.stage_scale_bits,
-                    unit.cur.stage_setting}))
+                    unit.cur.stage_setting, r * ((dst.cols + dim - 1) / dim) + at / dim}))
                 return reason;
         return nullptr;
     };
@@ -143,7 +143,8 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
                         continue;
                     mem.read_spad(row - p, packed.data(), false);   /* staging, not a port read */
                     std::copy_n(src, count, packed.data() + p * count);
-                    mem.write_spad(row - p, packed.data(), dim);
+                    mem.enter_spad(row - p, packed.data() + p * count, count);
+                    mem.write_spad(row - p, packed.data(), dim, false);
                 }
             }
         }

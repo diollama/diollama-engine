@@ -150,14 +150,23 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
 
     if (additions.pe && (!additions.pe->apply || !additions.pe->chains || !additions.units.count(additions.pe->unit)))
         throw std::invalid_argument("invalid PE operation: " + additions.pe->unit);
-    for (const auto *block : {&additions.load_scale, &additions.output_scale, &additions.accumulate})
+    for (const auto *block : {&additions.load_scale, &additions.output_scale, &additions.accumulate, &additions.pool,
+                              &additions.transposer})
         if (*block && (!(*block)->apply || !additions.units.count((*block)->unit) ||
                        ((*block)->latency && block != &additions.output_scale)))
             throw std::invalid_argument("invalid block: " + (*block)->unit);
+    for (const auto *path : {&additions.spad_read, &additions.spad_write, &additions.acc_read, &additions.acc_write})
+        for (const auto &stage : *path)
+            if (!stage.apply || !stage.banks || !additions.units.count(stage.unit))
+                throw std::invalid_argument("invalid bank stage: " + stage.unit);
     additions.for_each_row_stage([&](const RowStage &stage) {
         if (!stage.apply || !additions.units.count(stage.unit))
             throw std::invalid_argument("invalid row stage: " + stage.unit);
     });
+    for (const auto *stages : {&additions.mesh_to_acc, &additions.dma_to_local})
+        for (const auto &stage : *stages)
+            if (stage.busy)
+                throw std::invalid_argument(stage.unit + ": time by value is for the array's inputs and stores");
     const auto refuse = [](const Stages &stages, bool array) {
         if (stages.size() > 32)
             throw std::invalid_argument("more than 32 stages at one place");

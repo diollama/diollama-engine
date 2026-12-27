@@ -21,7 +21,11 @@ inline std::set<ProfileEdge> insertion_edges()
             /* pe: from the partial sum of the PE above to the one below. */
             {"pe.partial", "pe.sum"},
             /* Inside blocks of the base: load_scale, output_scale and accumulate. */
-            {"load.row", "load.scaled"}, {"output.row", "output.scaled"}, {"sum.row", "sum.out"}};
+            {"load.row", "load.scaled"}, {"output.row", "output.scaled"}, {"sum.row", "sum.out"},
+            {"pool.row", "pool.out"}, {"transposer.row", "transposer.out"},
+            /* Between the cells of a bank and its ports: spad_read, spad_write, acc_read, acc_write. */
+            {"spad.cells", "spad.out"}, {"spad.in", "spad.kept"},
+            {"acc.cells", "acc.out"}, {"acc.in", "acc.kept"}};
 }
 
 /* Bits of a command's two operands. */
@@ -86,6 +90,8 @@ struct StageRow
     bool     wide;         /* accumulator-width elements, else input-width   */
     uint32_t scale_bits;   /* the scale the base commands set at this place  */
     uint32_t setting;      /* the stage's own field; 0 only if it is `always` */
+    uint32_t index = 0;    /* rows of this command that went before          */
+    int64_t *state = nullptr;   /* the stage's words, as the row before left them; not cleared at index 0 */
 };
 
 /* What a user adds at a place: a row function and its timing. The function
@@ -104,6 +110,10 @@ struct RowStage
     /* Loads and stores whose rows it takes: bit n is base funct7 n, bit 31 + n the design's
      * n-th copy of a command. 0 takes all. */
     uint64_t commands = 0;
+    uint32_t state = 0;    /* words it keeps from a row to the next, of one command */
+    /* The cycles a row occupies the stage, 1 or more, by its values as it arrives; replaces
+     * @rate. Only where they are known in time: on the array's inputs and on stores. */
+    uint32_t (*busy)(const StageRow &) = nullptr;
 
     bool takes(uint32_t setting, bool wide, bool weight_stationary) const
     {
@@ -127,6 +137,7 @@ struct PeRow
     uint32_t       lanes;     /* always DIM: padding is zeros, and is computed */
     uint32_t       setting;   /* 0 only if the operation is `always` */
     bool           ws;        /* b holds weights and partial moves; under OS partial stays */
+    uint32_t       row = 0;   /* of the PEs, from the top; lane j is column j */
 };
 
 /* The operation of every PE, instead of partial + a * b, and whatever sits
@@ -150,7 +161,7 @@ struct PeStage
 struct BlockRow
 {
     int64_t       *payload;     /* the row that enters, and what leaves          */
-    const int64_t *stored;      /* accumulate: the row that is there, else null  */
+    const int64_t *stored;      /* accumulate: the row that is there; pool: the result so far; else null */
     uint32_t       lanes;
     uint32_t       scale_bits;  /* the scale the command set, 1.0 by default     */
     bool           relu;        /* output_scale: CONFIG asks for the activation  */
@@ -164,6 +175,17 @@ struct Block
     std::string unit;
     uint32_t latency = 0;
     const char *(*apply)(const BlockRow &) = nullptr;
+};
+
+/* What a row passes between the cells of a bank and its port. The sum of an accumulating write
+ * is made of the cells and is in front of @acc_write, so it passes neither path twice. */
+struct BankStage
+{
+    std::string unit;
+    const char *(*apply)(const BlockRow &) = nullptr;   /* may not refuse a row */
+    uint64_t banks = ~uint64_t{0};                      /* bit n: bank n; all ones: every bank */
+
+    bool serves(uint64_t bank) const { return !~banks || (bank < 64 && banks >> bank & 1); }
 };
 
 /* Cycles a row of @dim elements occupies something that takes @rate a cycle. */
@@ -230,6 +252,16 @@ struct GeneratedProfile
     std::optional<Block> output_scale;
     /* An accumulating write: the row that comes and the one that is there. No latency. */
     std::optional<Block> accumulate;
+    /* MVOUT with pooling: a further sample of a window and the result so far, which the first
+     * sample starts. No latency. */
+    std::optional<Block> pool;
+    /* Rows of DIM elements, padding too, where the transposer takes them. WS: A or D when they are
+     * transposed; OS: A unless it is, and a transposed B. No latency: it holds a tile anyway. */
+    std::optional<Block> transposer;
+    std::vector<BankStage> spad_read, spad_write, acc_read, acc_write;
+    /* Registers behind the banks' read ports, on a store's way; on the array's they are stages. */
+    uint32_t spad_read_latency = 0;
+    bool spad_split_ports = false;                  /* a bank reads and writes in one cycle */
     /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
     Stages dma_to_local;
     /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[17:12]. */

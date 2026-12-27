@@ -62,16 +62,18 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       mem_(config, AccumulatePolicy::Wrap),
       load_(additions_ ? StageChain(additions_->dma_to_local, config_.dim) : StageChain(),
             additions_ && additions_->load_scale ? &*additions_->load_scale : nullptr),
-      store_(timing.clock, config_.dim, timing.sp_read_delay, timing.acc_scale_latency, timing.acc_scale_units,
+      store_(timing.clock, config_.dim, timing.sp_read_delay + (additions_ ? additions_->spad_read_latency : 0),
+             timing.acc_scale_latency, timing.acc_scale_units,
              additions_ ? StageChain(additions_->acc_to_store, config_.dim) : StageChain(),
              additions_ ? StageChain(additions_->store_to_dma, config_.dim) : StageChain(),
-             additions_ && additions_->output_scale ? &*additions_->output_scale : nullptr),
+             additions_ && additions_->output_scale ? &*additions_->output_scale : nullptr,
+             additions_ && additions_->pool ? &*additions_->pool : nullptr),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
       issue_(timing.serial, timing.ex_in_flight, additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
-      local_ports_(timing.clock, config_)
+      local_ports_(timing.clock, config_, additions_ && additions_->spad_split_ports)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
         timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
@@ -100,6 +102,21 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
                 throw std::logic_error(reason);
             std::copy_n(row.begin(), count, stored);
         });
+
+    if (additions_) {
+        const auto path = [](const std::vector<BankStage> &stages, uint32_t bank_rows) -> LocalMemory::Path {
+            if (stages.empty())
+                return {};
+            return [&stages, bank_rows](uint64_t row, int64_t *values, uint32_t count) {
+                for (const auto &stage : stages)
+                    if (stage.serves(row / bank_rows))
+                        if (const char *reason = stage.apply({values, nullptr, count, 0, false}))
+                            throw std::logic_error(reason);
+            };
+        };
+        mem_.set_paths({path(additions_->spad_read, config_.spad_bank_rows), path(additions_->spad_write, config_.spad_bank_rows),
+                        path(additions_->acc_read, config_.acc_bank_rows()), path(additions_->acc_write, config_.acc_bank_rows())});
+    }
 
     const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;
     const std::pair<Queue, uint32_t> slots[] = {
@@ -1088,13 +1105,13 @@ void GemminiDevice::advance_mesh(Slot &unit)
             const auto row = i == 2 ? config_.dim - 1 - before[i] : before[i];
             if (row >= input.tile.rows)
                 continue;
-            Tick at = now();
-            execute_.inputs(i).each(execute_.input_stages(i, input.tile), [&](const RowStage &stage, unsigned) {
-                const Tick end = at + stage.latency * timing_.clock.period;
-                trace(UnitSpan{stage.unit, at, end, unit.q.command.command_id, unit.q.parent});
-                at = end;
-            });
-            ready = std::max(ready, at);
+            const uint32_t index = i == 2 ? input.tile.rows - 1 - row : row;
+            execute_.inputs(i).pass(execute_.input_stages(i, input.tile), now(), timing_.clock.period,
+                [&](Tick at) { ready = std::max(ready, at); return at; },
+                [&](const RowStage &stage, Tick begin, Tick end) {
+                    trace(UnitSpan{stage.unit, begin, end, unit.q.command.command_id, unit.q.parent});
+                },
+                execute_.input_busy(i, input.tile, index));
         }
         if (advanced)
             next_input_ = std::max(ready, next_input_) + timing_.clock.period;

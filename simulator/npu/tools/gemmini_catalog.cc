@@ -50,6 +50,18 @@ constexpr Port ports[] = {
     {"output.scaled",  "in",  "input",       "input_bits"},
     {"sum.row",        "out", "accumulator", "accumulator_bits"},
     {"sum.out",        "in",  "accumulator", "accumulator_bits"},
+    {"pool.row",       "out", "input",       "input_bits"},
+    {"pool.out",       "in",  "input",       "input_bits"},
+    {"transposer.row", "out", "input",       "input_bits"},
+    {"transposer.out", "in",  "input",       "input_bits"},
+    {"spad.cells",     "out", "input",       "input_bits"},
+    {"spad.out",       "in",  "input",       "input_bits"},
+    {"spad.in",        "out", "input",       "input_bits"},
+    {"spad.kept",      "in",  "input",       "input_bits"},
+    {"acc.cells",      "out", "accumulator", "accumulator_bits"},
+    {"acc.out",        "in",  "accumulator", "accumulator_bits"},
+    {"acc.in",         "out", "accumulator", "accumulator_bits"},
+    {"acc.kept",       "in",  "accumulator", "accumulator_bits"},
 };
 
 const char *unit_name(Unit unit)

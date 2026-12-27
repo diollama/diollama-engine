@@ -81,7 +81,7 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
     foreach(test_name memory_port_smoke npu_config_smoke npu_decoder_smoke
                      npu_time_smoke npu_local_memory_smoke npu_float_smoke npu_float_helpers
                      npu_gemmini_smoke npu_refactor_guards npu_generated_profile npu_stream
-                     npu_row_stage npu_pe_stage npu_block npu_command_encoding
+                     npu_row_stage npu_pe_stage npu_block npu_bank npu_stage_time npu_command_encoding
                      npu_stage_chain npu_memory_unit)
         add_executable(${test_name} tests/${test_name}.cc)
         target_link_libraries(${test_name} PRIVATE diollama_npu)

@@ -8,7 +8,6 @@ using PortAccess = runtime::Access;
 
 namespace
 {
-runtime::Resource spad(uint32_t bank) { return {0, bank, runtime::PortClass::Shared}; }
 runtime::Resource acc(uint32_t bank) { return {1, bank, runtime::PortClass::Split}; }
 }
 

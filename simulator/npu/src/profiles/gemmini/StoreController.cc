@@ -31,7 +31,7 @@ void StoreController::configure(const RawCommand &cmd)
  * goes through the store activation/scale path and is clipped to the
  * input width. The writer can outlive the issuing RS entry.
  */
-const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx) const
+const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx)
 {
     constexpr uint32_t FP32_ONE = 0x3f800000u;
     const auto &cmd = unit.q.command;
@@ -77,6 +77,12 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
         return "full-width pooling with a stage before the DMA";
     const char *reason = nullptr;
     std::vector<int64_t> block(dim), values(std::size_t(blocks) * dim);
+    uint32_t reads = 0, sent = 0;
+    unit.cur.busy.clear();
+    unit.cur.busy_out.clear();
+    const auto busy_of = [](const StageChain &chain, std::deque<std::vector<uint32_t>> &busy) {
+        return chain.by_value() ? &busy.emplace_back() : nullptr;
+    };
     auto read_block = [&](uint64_t offset, uint32_t lanes) {
         const uint64_t row = src.address.row + offset;
         if (!from_acc)
@@ -99,7 +105,9 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
                         v = saturate_signed(v, ctx.config.input_bits);
             }
             if (!reason)
-                reason = stages_.apply(stages, {block.data(), lanes, full, scale_bits, store_.setting});
+                reason = stages_.apply(stages, {block.data(), lanes, full, scale_bits, store_.setting, reads},
+                                       busy_of(stages_, unit.cur.busy));
+            ++reads;
         }
     };
     const uint32_t rows = pool ? st.porows * st.pocols : local_rows;
@@ -107,7 +115,7 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
     const auto pass_out = [&](uint32_t cols) {
         for (uint32_t at = 0; stages_out && !reason && at < cols; at += dim)
             reason = out_stages_.apply(stages_out, {values.data() + at, std::min(dim, cols - at), full, scale_bits,
-                                                    store_.out_setting});
+                                                    store_.out_setting, sent++}, busy_of(out_stages_, unit.cur.busy_out));
     };
     std::vector<uint8_t> sample(pool && full ? packed_bytes(dim, elem_bits) : 0);
     for (uint32_t r = 0; r < rows; ++r) {
@@ -141,6 +149,12 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
                                     !ctx.config.is_float());
                     if (pad && wy + 1 == st.pool_size && wx + 1 == st.pool_size)
                         out.resize(packed_bytes(src.cols, ctx.config.input_bits));
+                }
+                if (pool_ && (wy || wx)) {
+                    if (const char *refused = pool_->apply({block.data(), values.data(), dim, 0, false}))
+                        reason = reason ? reason : refused;
+                    std::copy_n(block.begin(), dim, values.begin());
+                    continue;
                 }
                 for (uint32_t i = 0; i < dim; ++i) {
                     if (ctx.config.is_float()) {
@@ -191,7 +205,17 @@ void StoreController::enqueue(Slot &unit, Tick now, int acc_bank, int sp_bank, b
     if (!pending())
         store_edge_ = edge + clock_.period;
     store_norm_.push_back({unit.q, ready, acc_bank, sp_bank, {}, {}, acc_bank >= 0 ? x.stages : 0,
-                           !x.pooled || last_block ? x.stages_out : 0});
+                           !x.pooled || last_block ? x.stages_out : 0, {}, {}});
+    const auto take = [](std::deque<std::vector<uint32_t>> &from, std::vector<uint32_t> &to) {
+        if (from.empty())
+            return;
+        to = std::move(from.front());
+        from.pop_front();
+    };
+    if (store_norm_.back().stages)
+        take(x.busy, store_norm_.back().busy);
+    if (store_norm_.back().stages_out)
+        take(x.busy_out, store_norm_.back().busy_out);
     if (last_block) {
         const auto row = x.requests_sent / x.requests_per_row - 1;
         auto &out = store_norm_.back();
@@ -238,9 +262,9 @@ void StoreController::advance_pipeline(Tick now, const std::function<void(const 
         const auto span = [&](const RowStage &stage, Tick in, Tick out) {
             trace({stage, in, out, row.q.command.command_id, row.q.parent});
         };
-        stages_.pass(row.stages, row.ready, clock_.period, leave, span);
+        stages_.pass(row.stages, row.ready, clock_.period, leave, span, row.busy);
         /* Rows queue in front of these in store_pipe_, in order. */
-        out_stages_.pass(row.stages_out, row.ready, clock_.period, leave, span);
+        out_stages_.pass(row.stages_out, row.ready, clock_.period, leave, span, row.busy_out);
         store_pipe_.push_back(std::move(row));
         store_scale_.pop_front();
     }

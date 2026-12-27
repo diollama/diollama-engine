@@ -32,7 +32,7 @@ public:
     /* Return a fault reason or nullptr; only the device reports faults. */
     const char *configure(const RawCommand &cmd, const FootprintContext &ctx);
     const char *start_mvin(Slot &unit, const LoadState &ld, const FootprintContext &ctx) const;
-    const char *apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem) const;
+    const char *apply_mvin(const Slot &unit, const NpuConfig &config, LocalMemory &mem);
 
     /* Each reservation updates local_done before the next scaler tag is issued. */
     template<class Reserve>

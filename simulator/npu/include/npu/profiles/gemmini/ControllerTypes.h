@@ -61,6 +61,7 @@ struct Current
     bool from_acc = false, pooled = false;
     uint32_t stages = 0;               /* StageChain::Taken of its rows */
     uint32_t stages_out = 0;           /* MVOUT: and before the DMA     */
+    std::deque<std::vector<uint32_t>> busy, busy_out;   /* MVOUT: by read, cycles in each stage */
     uint32_t stage_setting = 0, stage_scale_bits = 0;   /* MVIN, latched */
     bool     zero_fill = false, broadcast = false;
 };

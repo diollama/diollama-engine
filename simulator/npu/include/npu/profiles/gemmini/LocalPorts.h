@@ -12,9 +12,10 @@ namespace diollama::npu::gemmini
 class LocalPorts
 {
 public:
-    LocalPorts(Clock clock, const NpuConfig &config)
+    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split)
         : period_(clock.period), spad_rows_(config.spad_rows()),
-          spad_bank_rows_(config.spad_bank_rows), acc_bank_rows_(config.acc_bank_rows()) {}
+          spad_bank_rows_(config.spad_bank_rows), acc_bank_rows_(config.acc_bank_rows()),
+          spad_ports_(spad_split ? runtime::PortClass::Split : runtime::PortClass::Shared) {}
 
     struct Request {
         const Current &load;
@@ -34,9 +35,12 @@ public:
     bool write_spad(Tick now, uint32_t row);
 
 private:
+    runtime::Resource spad(uint32_t bank) const { return {0, bank, spad_ports_}; }
+
     Tick period_;
     uint64_t spad_rows_;
     uint32_t spad_bank_rows_, acc_bank_rows_;
+    runtime::PortClass spad_ports_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     runtime::Reservations acc_writes_, sp_writes_;
     bool shared_ = false;

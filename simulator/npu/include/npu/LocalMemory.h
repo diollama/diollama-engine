@@ -97,8 +97,9 @@ public:
     /* Read all dim() elements of SPAD @row into @out. */
     void read_spad(uint64_t row, int64_t *out, bool count = true) const;
 
-    /* Write columns [0, @count) of SPAD @row; other columns keep their value. */
-    void write_spad(uint64_t row, const int64_t *values, uint32_t count);
+    /* Write columns [0, @count) of SPAD @row; other columns keep their value. @port = false:
+     * what is new in it has passed the write path already. */
+    void write_spad(uint64_t row, const int64_t *values, uint32_t count, bool port = true);
 
     /* Read all dim() elements of ACC @row into @out. */
     void read_acc(uint64_t row, int64_t *out, bool count = true) const;
@@ -114,6 +115,21 @@ public:
     using Accumulate = std::function<void(int64_t *stored, const int64_t *values, uint32_t count)>;
     void set_accumulate(Accumulate accumulate) { accumulate_ = std::move(accumulate); }
 
+    /* What rows pass between the ports and the cells. Model-only accesses pass nothing. */
+    using Path = std::function<void(uint64_t row, int64_t *values, uint32_t count)>;
+    struct Paths
+    {
+        Path spad_read, spad_write, acc_read, acc_write;
+    };
+    void set_paths(Paths paths) { paths_ = std::move(paths); }
+    /* Take @values through the write path to SPAD @row, for a caller that merges them into the
+     * row that is there and writes it with @port = false. */
+    void enter_spad(uint64_t row, int64_t *values, uint32_t count) const
+    {
+        if (paths_.spad_write)
+            paths_.spad_write(row, values, count);
+    }
+
 private:
     void check_row(uint64_t row, uint64_t rows) const;
     void check_count(uint32_t count) const;
@@ -128,6 +144,7 @@ private:
     std::size_t          spad_row_bytes_;
     AccumulatePolicy     policy_;
     Accumulate           accumulate_;
+    Paths                paths_;
     std::vector<uint8_t> spad_;   /* spad_rows_ * spad_row_bytes_ bytes */
     std::vector<int64_t> acc_;    /* acc_rows_ * dim_ values            */
     mutable Accesses     accesses_;

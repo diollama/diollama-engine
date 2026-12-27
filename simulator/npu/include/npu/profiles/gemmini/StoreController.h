@@ -22,15 +22,16 @@ public:
     };
 
     StoreController(Clock clock, uint32_t dim, uint32_t sp_read_delay, uint32_t acc_scale_latency,
-                    uint32_t acc_scale_units, StageChain stages, StageChain out_stages, const Block *scale)
+                    uint32_t acc_scale_units, StageChain stages, StageChain out_stages, const Block *scale,
+                    const Block *pool)
         : clock_(clock), sp_read_delay_(sp_read_delay),
-          acc_scale_latency_(acc_scale_latency + (scale ? scale->latency : 0)), scale_(scale),
+          acc_scale_latency_(acc_scale_latency + (scale ? scale->latency : 0)), scale_(scale), pool_(pool),
           scaler_cycles_(row_cycles(dim, acc_scale_units)),
           stages_(std::move(stages)), out_stages_(std::move(out_stages)) {}
 
     const isa::ConfigStFields &config() const { return store_.config; }
     void configure(const RawCommand &cmd);
-    const char *start_mvout(Slot &unit, const FootprintContext &ctx) const;
+    const char *start_mvout(Slot &unit, const FootprintContext &ctx);
 
     StoreOccupancy occupancy(const StoreRead &read) const;
     void enqueue(Slot &unit, Tick now, int acc_bank, int sp_bank, bool last_block);
@@ -73,6 +74,7 @@ private:
     Clock clock_;
     uint32_t sp_read_delay_, acc_scale_latency_;
     const Block *scale_;                    /* the design's own scaler, or null */
+    const Block *pool_;                     /* its own way to join the samples of a window, or null */
     uint32_t scaler_cycles_;                /* cycles one row occupies it */
     StageChain stages_, out_stages_;        /* before and behind pooling  */
     Tick scaler_free_ = 0;
@@ -93,6 +95,7 @@ private:
         std::deque<Chunk> packets;
         std::vector<uint8_t> data;
         StageChain::Taken stages, stages_out;
+        std::vector<uint32_t> busy, busy_out;   /* the cycles it occupies them, if by its values */
     };
     std::deque<StoreRow> store_norm_, store_scale_, store_pipe_;
     std::optional<StoreRow> writer_row_;
