@@ -28,7 +28,7 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
         bank[i] = a.garbage ? -1 : a.is_acc ? int(reads.spad_banks) :
             int((a.row + uint64_t(row) * (i ? 1 : reads.a_stride)) /
                 spad_bank_rows_ % reads.spad_banks);
-        fire[i] = s.sent < reads.rows &&
+        fire[i] = s.sent < reads.rows && !(reads.held[i] && row < s.tile.rows) &&
             (row >= s.tile.rows || a.garbage || a.is_acc ||
              sp_writes_.probe({now, spad(bank[i]), PortAccess::Read, a.row}));
     }

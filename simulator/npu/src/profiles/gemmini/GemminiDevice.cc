@@ -1110,6 +1110,8 @@ void GemminiDevice::advance_mesh(Slot &unit)
                 [&](Tick at) { ready = std::max(ready, at); return at; },
                 [&](const RowStage &stage, Tick begin, Tick end) {
                     trace(UnitSpan{stage.unit, begin, end, unit.q.command.command_id, unit.q.parent});
+                    if (stage.queue)
+                        execute_.queued(i, begin);
                 },
                 execute_.input_busy(i, input.tile, index));
         }

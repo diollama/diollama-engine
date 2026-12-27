@@ -114,6 +114,9 @@ struct RowStage
     /* The cycles a row occupies the stage, 1 or more, by its values as it arrives; replaces
      * @rate. Only where they are known in time: on the array's inputs and on stores. */
     uint32_t (*busy)(const StageRow &) = nullptr;
+    /* On the array's inputs: the rows a FIFO in front of the stage holds. When it is full the
+     * scratchpad is not read for it. 0: any number. */
+    uint32_t queue = 0;
 
     bool takes(uint32_t setting, bool wide, bool weight_stationary) const
     {

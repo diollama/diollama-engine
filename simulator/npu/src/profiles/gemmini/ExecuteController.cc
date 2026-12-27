@@ -108,10 +108,18 @@ void ExecuteController::start_compute(Slot &unit)
     unit.cur.mesh_rows = rows;
 }
 
-bool ExecuteController::mesh_edge(Current &x, Tick now, LocalPorts &ports) const
+bool ExecuteController::mesh_edge(Current &x, Tick now, LocalPorts &ports)
 {
+    std::array<bool, 3> held{};
+    for (unsigned i = 0; i < 3; ++i) {
+        while (!waiting_[i].empty() && waiting_[i].front() <= now)
+            waiting_[i].pop_front();
+        inputs_[i].each(input_stages(i, x.mesh[i].tile), [&](const RowStage &stage, unsigned) {
+            held[i] = held[i] || (stage.queue && waiting_[i].size() >= stage.queue);
+        });
+    }
     const auto fire = ports.mesh_grants(now,
-        {x.mesh, x.mesh_rows, config_.dim, config_.spad_banks, exec_.a_stride});
+        {x.mesh, x.mesh_rows, config_.dim, config_.spad_banks, exec_.a_stride, held});
     bool done = true;
     for (unsigned i = 0; i < 3; ++i) {
         x.mesh[i].sent += fire[i];

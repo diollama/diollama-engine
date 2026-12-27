@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "npu/profiles/gemmini/ControllerTypes.h"
 
 namespace diollama::npu::gemmini
@@ -9,6 +11,7 @@ struct MeshReadSet {
     const Current::Input (&inputs)[3]; // A, B, D before any grant takes effect
     uint32_t rows, dim, spad_banks;
     uint16_t a_stride;
+    std::array<bool, 3> held{};   /* inputs whose FIFO is full */
 };
 
 struct StoreRead {

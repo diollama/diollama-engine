@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <functional>
 
 #include "npu/profiles/gemmini/IssuePolicy.h"
@@ -55,7 +56,9 @@ public:
     void start_preload(Slot &unit) const;
     void start_compute(Slot &unit);
     /* Advance one nonempty mesh pass by one edge; true on the last input. */
-    bool mesh_edge(Current &x, Tick now, LocalPorts &ports) const;
+    bool mesh_edge(Current &x, Tick now, LocalPorts &ports);
+    /* A row sent to @port enters the stage with a FIFO at @at; until then it is in the FIFO. */
+    void queued(unsigned port, Tick at) { waiting_[port].push_back(at); }
     /* The stages on the way to A, B, D and from the array to the accumulator. */
     StageChain &inputs(unsigned port) { return inputs_[port]; }
     /* The cycles row @index of a tile, in the order they enter, occupies the stages at @port. */
@@ -148,6 +151,7 @@ private:
     const Block *scale_;    /* the design's own output scaler, or null */
     const Block *transposer_;
     StageChain outputs_, inputs_[3];
+    std::deque<Tick> waiting_[3];
     StageChain timed_[3];   /* the inputs' again, with state of their own: a pass is timed before it is done */
 
     ExecState                exec_;

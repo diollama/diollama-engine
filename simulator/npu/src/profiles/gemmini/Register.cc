@@ -167,6 +167,13 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
         for (const auto &stage : *stages)
             if (stage.busy)
                 throw std::invalid_argument(stage.unit + ": time by value is for the array's inputs and stores");
+    for (const auto *stages : {&additions.mesh_to_acc, &additions.dma_to_local, &additions.acc_to_store, &additions.store_to_dma})
+        for (const auto &stage : *stages)
+            if (stage.queue)
+                throw std::invalid_argument(stage.unit + ": only a stage on an input of the array has a FIFO");
+    for (const auto &stages : additions.spad_to_mesh)
+        if (std::count_if(stages.begin(), stages.end(), [](const RowStage &stage) { return stage.queue != 0; }) > 1)
+            throw std::invalid_argument("one FIFO at each input of the array");
     const auto refuse = [](const Stages &stages, bool array) {
         if (stages.size() > 32)
             throw std::invalid_argument("more than 32 stages at one place");

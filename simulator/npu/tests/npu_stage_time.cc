@@ -50,8 +50,8 @@ struct Result
     }
 };
 
-/* A of @dense nonzero values a row, weights, a pass, and stores of the sums and of A. */
-static Result run(const GeneratedProfile *design, unsigned dense, bool functional = false)
+/* A of @dense nonzero values a row, weights, @passes one after the other, and stores of the sums and of A. */
+static Result run(const GeneratedProfile *design, unsigned dense, bool functional = false, unsigned passes = 1)
 {
     StandaloneHost host(65536, 5);
     auto device = DeviceFactory::instance().create(design ? registered(*design) : "gemmini", HostInterface::RoCC,
@@ -72,9 +72,11 @@ static Result run(const GeneratedProfile *design, unsigned dense, bool functiona
     issue(2, 4096, tile(0));
     issue(2, 4096 + DIM * DIM, tile(DIM));
     issue(0, ONE | 1 << 16 | 4, 1ull << 48);
-    issue(6, tile(DIM), tile(ACC));
-    issue(4, tile(0), tile(0xffffffffu));
-    CHECK(issue.id == COMPUTE);
+    for (unsigned i = 0; i < passes; ++i) {
+        issue(6, tile(DIM), tile(ACC));
+        issue(4, tile(0), tile(0xffffffffu));
+        CHECK(i || issue.id == COMPUTE);
+    }
     issue(0, 2, 0x3b800000ull << 32 | DIM);
     issue(3, OUTPUT, tile(ACC));
     issue(3, OUTPUT + DIM * DIM, tile(0));
@@ -121,6 +123,20 @@ int main()
         CHECK(now.of(COMPUTE) == usual.of(COMPUTE) + DIM * (cycles - 1));
     }
 
+    /* A FIFO with room for every row that waits changes nothing. A shallower one holds the reads
+     * back: one pass ends when it did, for its rows still enter one after the other, but the
+     * passes behind it read later. */
+    for (const unsigned depth : {1u, 3u, 64u}) {
+        auto design = skipping;
+        design.spad_to_mesh[0].back().queue = depth;
+        const auto now = run(&design, 16), open = run(&skipping, 16);
+        CHECK(now.bytes == open.bytes);
+        CHECK(now.of(COMPUTE) == open.of(COMPUTE));
+        const auto queued = run(&design, 16, false, 4), endless = run(&skipping, 16, false, 4);
+        CHECK(queued.bytes == endless.bytes);
+        CHECK((queued.trace.events == endless.trace.events) == (depth == 64));
+    }
+
     /* A store's rows, on either side of pooling. */
     for (const bool out : {false, true}) {
         GeneratedProfile design;
@@ -136,6 +152,22 @@ int main()
         CHECK(slow.trace.events.back()[0] > base.trace.events.back()[0]);
     }
 
+    for (const bool twice : {false, true}) {
+        GeneratedProfile wrong;
+        wrong.units = {"Own"};
+        for (unsigned n = 0; n < 1u + twice; ++n) {
+            auto &stages = twice ? wrong.spad_to_mesh[0] : wrong.store_to_dma;
+            stages.push_back({"Own", 0, 0, held, true});
+            stages.back().queue = 2;
+        }
+        bool thrown = false;
+        try {
+            registered(wrong);
+        } catch (const std::invalid_argument &) {
+            thrown = true;
+        }
+        CHECK(thrown);
+    }
     for (const bool load : {false, true}) {
         GeneratedProfile wrong;
         wrong.units = {"Own"};
