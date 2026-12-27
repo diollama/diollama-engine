@@ -124,8 +124,16 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         };
         const auto spad = [this](uint64_t row) { return local_ports_.spad_bank(row); };
         const auto acc = [rows = config_.acc_bank_rows()](uint64_t row) { return row / rows; };
+        auto keep = path(additions_->acc_write, acc);
+        if (const auto bits = additions_->accumulator_bits)
+            keep = [bits, before = std::move(keep)](uint64_t row, int64_t *values, uint32_t count) {
+                if (before)
+                    before(row, values, count);
+                for (uint32_t i = 0; i < count; ++i)
+                    values[i] = wrap_signed(values[i], bits);
+            };
         mem_.set_paths({path(additions_->spad_read, spad), path(additions_->spad_write, spad),
-                        path(additions_->acc_read, acc), path(additions_->acc_write, acc)});
+                        path(additions_->acc_read, acc), keep});
     }
 
     const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;

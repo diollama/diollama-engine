@@ -222,6 +222,9 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
         if (data->array_output_bits)
             own.array_output_bits = data->array_output_bits;
         own.validate_gemmini();
+        if (data->accumulator_bits && (data->accumulator_bits < own.array_output_bits ||
+                                       data->accumulator_bits > own.accumulator_bits || own.is_float()))
+            throw std::invalid_argument("an accumulator holds the sums of an int8 array, in the base's bits at most");
         return std::make_unique<GemminiDevice>(host, own, gemmini_timing(timing), data);
     };
     factory.add("gemmini@" + digest, std::move(profile));

@@ -254,6 +254,8 @@ struct GeneratedProfile
     std::optional<PeStage> pe;
     /* Bits of spatialArrayOutputType, the sums between PEs; 0 keeps the base's. No program sees them. */
     uint32_t array_output_bits = 0;
+    /* Bits of accType that an accumulator bank keeps; 0 is all of the base's. Main memory has the base's. */
+    uint32_t accumulator_bits = 0;
     /* Rows of the input width that a load reads: scaled and clipped, before dma_to_local. */
     std::optional<Block> load_scale;
     /* Rows of the accumulator on their way out at the input width: activation, scale, clip. */
