@@ -35,8 +35,10 @@ static void operation(const PeRow &row)
             row.partial[j] += product;
         else if (chosen == 2)
             row.partial[j] = std::min<int64_t>(std::max<int64_t>(row.partial[j] + product, -3000), 3000);
-        else
+        else if (chosen == 3)
             row.partial[j] = std::max(row.partial[j], 64 * product);
+        else
+            row.partial[j] += (row.row + j) % 2 ? -product : product;   /* a checkerboard of PEs */
     }
 }
 
@@ -157,6 +159,21 @@ int main()
             asked.stage = unasked.stage = unasked.always = true;
             asked.operation = 2;
             CHECK(run(asked).out == run(unasked).out && run(unasked).trace.events == stock.trace.events);
+
+            /* Each PE knows its place: under WS a sum passes the rows, under OS it stays in one. */
+            Case placed = base;
+            placed.stage = true;
+            placed.operation = 4;
+            const auto board = run(placed);
+            for (uint32_t i = 0; i < dim; ++i)
+                for (uint32_t j = 0; j < dim; ++j) {
+                    int64_t sum = d[i * dim + j];
+                    for (uint32_t k = 0; k < dim; ++k) {
+                        const int64_t product = int64_t(ws ? a[i * dim + k] : a[k * dim + i]) * b[k * dim + j];
+                        sum = wrap20(sum + (((ws ? k : i) + j) % 2 ? -product : product));
+                    }
+                    CHECK(board.out[i * dim + j] == sum);
+                }
 
             /* Registers between PEs delay the result by the hops a pass crosses. */
             for (unsigned latency : {1u, 3u})

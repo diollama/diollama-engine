@@ -137,7 +137,7 @@ struct PeRow
     uint32_t       lanes;     /* always DIM: padding is zeros, and is computed */
     uint32_t       setting;   /* 0 only if the operation is `always` */
     bool           ws;        /* b holds weights and partial moves; under OS partial stays */
-    uint32_t       row = 0;   /* of the PEs, from the top; lane j is column j */
+    uint32_t       row = 0;   /* the PEs' row in the array, from the top; lane j is column j */
 };
 
 /* The operation of every PE, instead of partial + a * b, and whatever sits

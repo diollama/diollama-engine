@@ -449,7 +449,7 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
             for (uint32_t k = 0; k < dim; ++k) {
                 int64_t *partial = k % chains ? others.data() + (k % chains - 1) * dim : first;
                 pe_->apply({a[i * dim + k], b.data() + k * dim, partial, dim, exec_.pe_setting,
-                            exec_.weight_stationary, k});
+                            exec_.weight_stationary, exec_.weight_stationary ? k : i});   /* OS: the sum stays in its row */
                 for (uint32_t j = 0; j < dim; ++j)
                     partial[j] = wrap_signed(partial[j], config_.array_output_bits);
             }
