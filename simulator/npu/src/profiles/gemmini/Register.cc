@@ -150,6 +150,10 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
 
     if (additions.pe && (!additions.pe->apply || !additions.pe->chains || !additions.units.count(additions.pe->unit)))
         throw std::invalid_argument("invalid PE operation: " + additions.pe->unit);
+    for (const auto *block : {&additions.load_scale, &additions.output_scale, &additions.accumulate})
+        if (*block && (!(*block)->apply || !additions.units.count((*block)->unit) ||
+                       ((*block)->latency && block != &additions.output_scale)))
+            throw std::invalid_argument("invalid block: " + (*block)->unit);
     additions.for_each_row_stage([&](const RowStage &stage) {
         if (!stage.apply || !additions.units.count(stage.unit))
             throw std::invalid_argument("invalid row stage: " + stage.unit);

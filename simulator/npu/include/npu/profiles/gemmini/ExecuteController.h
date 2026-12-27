@@ -31,7 +31,8 @@ public:
     ExecuteController(const NpuConfig &config, LocalMemory &mem, const isa::LocalAddressLayout &layout,
                       const Station &rs, uint32_t min_rows, bool serial, const GeneratedProfile *profile)
         : config_(config), mem_(mem), layout_(layout), rs_(rs), min_rows_(min_rows), serial_(serial),
-          pe_(profile && profile->pe ? &*profile->pe : nullptr)
+          pe_(profile && profile->pe ? &*profile->pe : nullptr),
+          scale_(profile && profile->output_scale ? &*profile->output_scale : nullptr)
     {
         if (!profile)
             return;
@@ -141,6 +142,7 @@ private:
     uint32_t min_rows_;
     bool serial_;
     const PeStage *pe_;
+    const Block *scale_;    /* the design's own output scaler, or null */
     StageChain outputs_, inputs_[3];
 
     ExecState                exec_;

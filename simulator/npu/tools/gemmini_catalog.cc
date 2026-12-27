@@ -44,6 +44,12 @@ constexpr Port ports[] = {
     {"dram_full.write", "in",  "accumulator", "accumulator_bits"},
     {"pe.partial",     "out", "partial",     "array_output_bits"},
     {"pe.sum",         "in",  "partial",     "array_output_bits"},
+    {"load.row",       "out", "input",       "input_bits"},
+    {"load.scaled",    "in",  "input",       "input_bits"},
+    {"output.row",     "out", "accumulator", "accumulator_bits"},
+    {"output.scaled",  "in",  "input",       "input_bits"},
+    {"sum.row",        "out", "accumulator", "accumulator_bits"},
+    {"sum.out",        "in",  "accumulator", "accumulator_bits"},
 };
 
 const char *unit_name(Unit unit)

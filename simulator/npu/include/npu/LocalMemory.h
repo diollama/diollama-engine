@@ -23,6 +23,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include "npu/NpuConfig.h"
@@ -108,6 +110,10 @@ public:
     void write_acc(uint64_t row, const int64_t *values, uint32_t count,
                    bool accumulate);
 
+    /* What an accumulating write makes of @values and the row that is there, instead of their sum. */
+    using Accumulate = std::function<void(int64_t *stored, const int64_t *values, uint32_t count)>;
+    void set_accumulate(Accumulate accumulate) { accumulate_ = std::move(accumulate); }
+
 private:
     void check_row(uint64_t row, uint64_t rows) const;
     void check_count(uint32_t count) const;
@@ -121,6 +127,7 @@ private:
     uint64_t             acc_rows_;
     std::size_t          spad_row_bytes_;
     AccumulatePolicy     policy_;
+    Accumulate           accumulate_;
     std::vector<uint8_t> spad_;   /* spad_rows_ * spad_row_bytes_ bytes */
     std::vector<int64_t> acc_;    /* acc_rows_ * dim_ values            */
     mutable Accesses     accesses_;

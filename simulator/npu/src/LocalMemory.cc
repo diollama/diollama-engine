@@ -171,6 +171,12 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
     ++accesses_.acc_writes;
 
     int64_t *stored = &acc_[row * dim_];
+    if (accumulate && accumulate_) {
+        accumulate_(stored, values, count);
+        if (!std::all_of(stored, stored + count, [this](int64_t v) { return fits_element(v, acc_bits_); }))
+            throw std::logic_error("ACC value exceeds accumulator width");
+        return;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         if (!fits_element(values[i], acc_bits_))
             throw std::logic_error("ACC value exceeds accumulator width");

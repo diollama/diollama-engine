@@ -60,10 +60,12 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       timing_(timing),
       layout_(isa::LocalAddressLayout::from(config)),
       mem_(config, AccumulatePolicy::Wrap),
-      load_(additions_ ? StageChain(additions_->dma_to_local, config_.dim) : StageChain()),
+      load_(additions_ ? StageChain(additions_->dma_to_local, config_.dim) : StageChain(),
+            additions_ && additions_->load_scale ? &*additions_->load_scale : nullptr),
       store_(timing.clock, config_.dim, timing.sp_read_delay, timing.acc_scale_latency, timing.acc_scale_units,
              additions_ ? StageChain(additions_->acc_to_store, config_.dim) : StageChain(),
-             additions_ ? StageChain(additions_->store_to_dma, config_.dim) : StageChain()),
+             additions_ ? StageChain(additions_->store_to_dma, config_.dim) : StageChain(),
+             additions_ && additions_->output_scale ? &*additions_->output_scale : nullptr),
       rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
@@ -89,6 +91,15 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         if (timing_.ex_latency_cycles + mesh_extra_cycles_ < 0)
             throw std::invalid_argument(additions_->pe->unit + ": a pass cannot end before it starts");
     }
+
+    if (additions_ && additions_->accumulate)
+        mem_.set_accumulate([block = &*additions_->accumulate, row = std::vector<int64_t>(config_.dim)](
+                                int64_t *stored, const int64_t *values, uint32_t count) mutable {
+            std::copy_n(values, count, row.begin());
+            if (const char *reason = block->apply({row.data(), stored, count, 0, false}))
+                throw std::logic_error(reason);
+            std::copy_n(row.begin(), count, stored);
+        });
 
     const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;
     const std::pair<Queue, uint32_t> slots[] = {

@@ -187,7 +187,13 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
             /* EX always requests the small result, even with read_full set.
              * AccumulatorScale: activation, EX fp32 scale/RNE, input clip. */
             mem_.read_acc(address % mem_.acc_rows(), row.data());
-            if (config_.is_float())
+            if (scale_) {
+                if (const char *reason = scale_->apply({row.data(), nullptr, dim, exec_.scale_bits,
+                                                        exec_.activation == 1})) {
+                    fault(reason);
+                    return false;
+                }
+            } else if (config_.is_float())
                 narrow_fp_acc(row, config_.precision, exec_.activation, exec_.scale_bits);
             else {
                 if (exec_.activation == 1)

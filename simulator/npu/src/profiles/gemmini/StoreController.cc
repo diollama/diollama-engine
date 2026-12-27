@@ -83,7 +83,10 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
             ctx.mem.read_spad(row, block.data());
         else {
             ctx.mem.read_acc(row, block.data());
-            if (!full && ctx.config.is_float())
+            if (!full && scale_) {
+                const char *refused = scale_->apply({block.data(), nullptr, dim, scale_bits, st.activation == 1});
+                reason = reason ? reason : refused;
+            } else if (!full && ctx.config.is_float())
                 narrow_fp_acc(block, ctx.config.precision, st.activation, scale_bits);
             else if (!full) {
                 for (auto &v : block)

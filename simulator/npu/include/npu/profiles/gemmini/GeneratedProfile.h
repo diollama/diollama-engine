@@ -19,7 +19,9 @@ inline std::set<ProfileEdge> insertion_edges()
             {"dma.read", "spad.write"}, {"dma.read_full", "acc.write"},
             {"acc.read", "dma.write_full"}, {"store.out", "dma.write"},
             /* pe: from the partial sum of the PE above to the one below. */
-            {"pe.partial", "pe.sum"}};
+            {"pe.partial", "pe.sum"},
+            /* Inside blocks of the base: load_scale, output_scale and accumulate. */
+            {"load.row", "load.scaled"}, {"output.row", "output.scaled"}, {"sum.row", "sum.out"}};
 }
 
 /* Bits of a command's two operands. */
@@ -144,6 +146,26 @@ struct PeStage
     uint32_t chains = 1;
 };
 
+/* A row in a block of the base, for the duration of the call. */
+struct BlockRow
+{
+    int64_t       *payload;     /* the row that enters, and what leaves          */
+    const int64_t *stored;      /* accumulate: the row that is there, else null  */
+    uint32_t       lanes;
+    uint32_t       scale_bits;  /* the scale the command set, 1.0 by default     */
+    bool           relu;        /* output_scale: CONFIG asks for the activation  */
+};
+
+/* What a block of the base computes, instead of its own function. The block keeps its place and
+ * its timing; only the scaler of the output can be made deeper. The function returns nullptr, or
+ * why the command faults. */
+struct Block
+{
+    std::string unit;
+    uint32_t latency = 0;
+    const char *(*apply)(const BlockRow &) = nullptr;
+};
+
 /* Cycles a row of @dim elements occupies something that takes @rate a cycle. */
 inline uint32_t row_cycles(uint32_t dim, uint32_t rate)
 {
@@ -202,6 +224,12 @@ struct GeneratedProfile
     std::array<Stages, 3> spad_to_mesh;             // SPAD rows to A, B and D
     std::optional<MemoryUnit> memory;
     std::optional<PeStage> pe;
+    /* Rows of the input width that a load reads: scaled and clipped, before dma_to_local. */
+    std::optional<Block> load_scale;
+    /* Rows of the accumulator on their way out at the input width: activation, scale, clip. */
+    std::optional<Block> output_scale;
+    /* An accumulating write: the row that comes and the one that is there. No latency. */
+    std::optional<Block> accumulate;
     /* MVIN rows, behind the scaler and before the local write. Setting: CONFIG_LD rs1[7:5]. */
     Stages dma_to_local;
     /* MVOUT rows from ACC, behind the scaler and before pooling. Setting: CONFIG_ST rs1[17:12]. */

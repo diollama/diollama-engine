@@ -74,6 +74,8 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
     unit.cur.pixel_repeats = pixel_repeats;
     if (scaled)
         unit.cur.mvin_scale_bits = ld.scale_bits;
+    if (scale_ && cmd.rs1 != 0 && (!to_acc || ld.shrink))
+        unit.cur.block_scale_bits = ld.scale_bits;
     unit.cur.rows.assign(dst.rows, std::vector<uint8_t>(packed_bytes(dst.cols, elem_bits), 0));
 
     unit.cur.zero_fill = cmd.rs1 == 0;
@@ -93,7 +95,12 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
     const auto load_row = [&](uint32_t r) -> const char * {
         unpack_elements(unit.cur.rows[unit.cur.broadcast ? 0 : r].data(), elems.data(), dst.cols,
                         unit.cur.elem_bits, !config.is_float());
-        if (unit.cur.mvin_scale_bits && config.is_float()) {
+        if (unit.cur.block_scale_bits) {
+            for (uint32_t at = 0; at < dst.cols; at += dim)
+                if (const char *reason = scale_->apply({elems.data() + at, nullptr, std::min(dim, dst.cols - at),
+                                                        *unit.cur.block_scale_bits, false}))
+                    return reason;
+        } else if (unit.cur.mvin_scale_bits && config.is_float()) {
             const auto fmt = config.precision;
             const auto scale_fmt = fmt == Precision::Fp16 ? fmt : Precision::Fp32;
             const auto bits = *unit.cur.mvin_scale_bits;
@@ -112,7 +119,7 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
                 return reason;
         return nullptr;
     };
-    if (unit.cur.stages)
+    if (unit.cur.stages || unit.cur.block_scale_bits)
         for (uint32_t r = 0; r < dst.rows; ++r)
             if (const char *reason = load_row(r))
                 return reason;

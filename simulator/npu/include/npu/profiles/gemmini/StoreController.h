@@ -22,8 +22,9 @@ public:
     };
 
     StoreController(Clock clock, uint32_t dim, uint32_t sp_read_delay, uint32_t acc_scale_latency,
-                    uint32_t acc_scale_units, StageChain stages, StageChain out_stages)
-        : clock_(clock), sp_read_delay_(sp_read_delay), acc_scale_latency_(acc_scale_latency),
+                    uint32_t acc_scale_units, StageChain stages, StageChain out_stages, const Block *scale)
+        : clock_(clock), sp_read_delay_(sp_read_delay),
+          acc_scale_latency_(acc_scale_latency + (scale ? scale->latency : 0)), scale_(scale),
           scaler_cycles_(row_cycles(dim, acc_scale_units)),
           stages_(std::move(stages)), out_stages_(std::move(out_stages)) {}
 
@@ -71,6 +72,7 @@ private:
 
     Clock clock_;
     uint32_t sp_read_delay_, acc_scale_latency_;
+    const Block *scale_;                    /* the design's own scaler, or null */
     uint32_t scaler_cycles_;                /* cycles one row occupies it */
     StageChain stages_, out_stages_;        /* before and behind pooling  */
     Tick scaler_free_ = 0;

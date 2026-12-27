@@ -24,7 +24,7 @@ public:
         uint32_t setting       = 0;        /* the stages', 0 without one   */
     };
 
-    explicit LoadController(StageChain stages) : stages_(std::move(stages)) {}
+    explicit LoadController(StageChain stages, const Block *scale) : stages_(std::move(stages)), scale_(scale) {}
 
     StageChain &stages() { return stages_; }
 
@@ -97,6 +97,7 @@ public:
 private:
     LoadState load_[3];
     StageChain stages_;
+    const Block *scale_;    /* the design's own scaler, or null */
     // Independent input-width and full ACC pipelines, including write backpressure.
     struct FpScaler {
         Tick input_free = 0;

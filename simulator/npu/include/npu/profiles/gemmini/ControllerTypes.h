@@ -42,6 +42,7 @@ struct Current
     uint16_t           block_stride = 0;
     uint8_t            pixel_repeats = 1;
     std::optional<uint32_t> mvin_scale_bits;
+    std::optional<uint32_t> block_scale_bits; // a design's own load_scale takes the rows
 
     std::vector<std::vector<uint8_t>>    rows;       /* staging buffers */
     std::deque<Chunk>                    to_submit;
