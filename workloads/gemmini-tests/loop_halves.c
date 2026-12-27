@@ -1,6 +1,6 @@
 // LOOP_WS with A and B of a loop in the same half of the scratchpad, as the loops choose when a program
 // names none, and in opposite halves, which a program can name (a_spad_id, b_spad_id).
-// The tile is that of a token of an LLM: B is larger than a bank, so in the base it reaches into A's.
+// Tiles of J x K blocks: in the base a B larger than a bank reaches into A's, and a smaller one does not.
 // "CALIB <name>_<n> <cycles>" as calib_micro prints them; VALUE is a hash of C.
 #include <stdint.h>
 #include <stdio.h>
@@ -11,12 +11,11 @@
 #include "include/gemmini_testutils.h"
 
 #define I 1
-#define J 8
-#define K 56
+#define MOST 448 /* blocks of B: 1 3/4 banks */
 
-static elem_t A[I * DIM][K * DIM] row_align(1);
-static elem_t B[K * DIM][J * DIM] row_align(1);
-static acc_t C[I * DIM][J * DIM] row_align_acc(1);
+static elem_t A[I * DIM * 56 * DIM] row_align(1);
+static elem_t B[MOST * DIM * DIM] row_align(1);
+static acc_t C[I * DIM * 16 * DIM] row_align_acc(1);
 
 static void fill(elem_t *to, unsigned bytes, uint64_t x)
 {
@@ -28,7 +27,7 @@ static void fill(elem_t *to, unsigned bytes, uint64_t x)
     }
 }
 
-static void loops(int n, int apart)
+static void loops(int n, int apart, int J, int K)
 {
     for (int i = 0; i < n; i++) {
         const int a = apart ? 1 + i % 2 : 0, b = apart ? 2 - i % 2 : 0;
@@ -37,22 +36,21 @@ static void loops(int n, int apart)
     }
 }
 
-static void measure(const char *name, int apart, int n)
+static void measure(const char *name, int apart, int n, int J, int K)
 {
     uint64_t cycles = 0;
     for (int rep = 0; rep < 2; rep++) {
         gemmini_fence();
         const uint64_t start = read_cycles();
-        loops(n, apart);
+        loops(n, apart, J, K);
         gemmini_fence();
         cycles = read_cycles() - start;
     }
     uint32_t hash = 2166136261u;
-    for (int i = 0; i < I * DIM; i++)
-        for (int j = 0; j < J * DIM; j++)
-            hash = (hash ^ (uint32_t)C[i][j]) * 16777619u;
-    printf("CALIB %s_%d %llu\n", name, n, (unsigned long long)cycles);
-    printf("VALUE %s_%d %u\n", name, n, (unsigned)hash);
+    for (int i = 0; i < I * DIM * J * DIM; i++)
+        hash = (hash ^ (uint32_t)C[i]) * 16777619u;
+    printf("CALIB %s_%dx%d_%d %llu\n", name, J, K, n, (unsigned long long)cycles);
+    printf("VALUE %s_%dx%d_%d %u\n", name, J, K, n, (unsigned)hash);
 }
 
 int main(void)
@@ -63,19 +61,21 @@ int main(void)
         exit(1);
     }
 #endif
-    fill(A[0], sizeof A, 88172645463325252u);
-    fill(B[0], sizeof B, 1181783497276652981u);
+    fill(A, sizeof A, 88172645463325252u);
+    fill(B, sizeof B, 1181783497276652981u);
 
     gemmini_flush(0);
     gemmini_config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, 0);
-    gemmini_config_st(J * DIM * sizeof(acc_t));
-    gemmini_extended3_config_ld(K * DIM * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 0);
-    gemmini_extended3_config_ld(J * DIM * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 1);
-    gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);
-
-    for (int n = 1; n <= 4; n *= 2) {
-        measure("same_half", 0, n);
-        measure("opposite", 1, n);
+    static const int shapes[][2] = {{8, 56}, {4, 56}, {16, 28}};
+    for (int s = 0; s < 3; s++) {
+        const int J = shapes[s][0], K = shapes[s][1];
+        gemmini_fence();
+        gemmini_config_st(J * DIM * sizeof(acc_t));
+        gemmini_extended3_config_ld(K * DIM * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 0);
+        gemmini_extended3_config_ld(J * DIM * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 1);
+        gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);
+        measure("same_half", 0, 4, J, K);
+        measure("opposite", 1, 4, J, K);
     }
     printf("CALIB done 0\n");
     exit(0);
