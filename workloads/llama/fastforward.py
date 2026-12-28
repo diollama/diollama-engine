@@ -59,6 +59,17 @@ OPEN_FLAGS = ((0x40, "O_CREAT"), (0x80, "O_EXCL"), (0x100, "O_NOCTTY"), (0x200, 
               (0x101000, "O_SYNC"))
 
 
+
+def precision_code(name):
+    """ffgemmini.cc's number for the element types; the usual names have one of their own."""
+    usual = {"int8": 0, "fp32": 1, "fp16": 2, "bf16": 3}
+    if name in usual:
+        return usual[name]
+    bits = {"fp32": (8, 24), "fp16": (5, 11), "bf16": (8, 8)}
+    types = [bits.get(part) or tuple(map(int, part[2:].split("."))) for part in name.split(":")]
+    return sum((exponent << 8 | significand) << 16 * at for at, (exponent, significand) in enumerate(types))
+
+
 def parse_cpt(path):
     sections, cur = OrderedDict(), None
     with open(path, errors="replace") as lines:
@@ -343,7 +354,7 @@ class Machine:
                  "ex_latency_cycles"]
         vals = [int(g[k]) for k in names] + [{"both": 0, "ws": 1, "os": 2}[g["dataflow"]], period]
         vals += [int(g[k]) for k in later]
-        vals += [{"int8": 0, "fp32": 1, "fp16": 2, "bf16": 3}[g.get("precision", "int8")],
+        vals += [precision_code(g.get("precision", "int8")),
                  int(g.get("mesh_hop_cycles", 0)), int(g.get("mesh_output_delay", -1)),
                  int(g.get("acc_scale_units", 0))]
         name = "libffgemmini.dylib" if sys.platform == "darwin" else "libffgemmini.so"

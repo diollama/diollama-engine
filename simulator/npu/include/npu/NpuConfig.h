@@ -12,7 +12,32 @@ namespace diollama::npu
     // CONFIG_EX sets; a fixed dataflow ignores the CONFIG_EX bit
     // (ExecuteController.scala:77,559).
     enum class Dataflow : uint8_t { Both, WeightStationary, OutputStationary };
-    enum class Precision : uint8_t { Int8, Fp32, Fp16, Bf16 };
+
+    // Gemmini's element type: SInt, whose bits are a width of the geometry, or
+    // Float(expWidth, sigWidth), the leading one counted in sigWidth.
+    struct Precision
+    {
+        uint8_t exponent = 0, significand = 0;
+
+        static const Precision Int8, Fp32, Fp16, Bf16;
+
+        constexpr bool is_float() const { return exponent != 0; }
+        constexpr uint32_t bits() const { return uint32_t(exponent) + significand; }
+        // What fits the arithmetic of FloatFormat.cc: sums and products exact but for one rounding.
+        constexpr bool supported() const
+        {
+            return exponent >= 2 && exponent <= 8 && significand >= 2 && significand <= 24;
+        }
+        constexpr bool operator==(const Precision &other) const
+        {
+            return exponent == other.exponent && significand == other.significand;
+        }
+        constexpr bool operator!=(const Precision &other) const { return !(*this == other); }
+    };
+    inline constexpr Precision Precision::Int8{};
+    inline constexpr Precision Precision::Fp32{8, 24};
+    inline constexpr Precision Precision::Fp16{5, 11};
+    inline constexpr Precision Precision::Bf16{8, 8};
 
     struct PoTALMetadataConfig
     {
@@ -40,12 +65,18 @@ namespace diollama::npu
         uint32_t acc_banks = 0, acc_rows = 0; // acc_rows = TOTAL
         uint32_t dma_max_bytes = 0, dma_bus_bits = 0;
         Dataflow dataflow = Dataflow::Both;
-        Precision precision = Precision::Int8;
+        // inputType, and with a float spatialArrayOutputType, as the inputs where it is left out, and accType.
+        Precision precision = Precision::Int8, array_output = Precision::Int8, accumulator = Precision::Fp32;
         std::optional<PoTALMetadataConfig> potal;
+
+        Precision output_type() const
+        {
+            return array_output.is_float() ? array_output : precision;
+        }
 
         bool is_float() const
         {
-            return precision != Precision::Int8;
+            return precision.is_float();
         }
 
         uint32_t element_bytes() const
@@ -100,20 +131,15 @@ namespace diollama::npu
 
             if (is_float())
             {
-                const bool valid_widths =
-                    (precision == Precision::Fp32 &&
-                     input_bits == 32 && array_output_bits == 32 &&
-                     accumulator_bits == 32) ||
-                    ((precision == Precision::Fp16 ||
-                      precision == Precision::Bf16) &&
-                     input_bits == 16 && array_output_bits == 16 &&
-                     accumulator_bits == 32);
-                if (!valid_widths)
+                if (!precision.supported() || !output_type().supported() || !accumulator.supported())
+                    throw std::invalid_argument(
+                        "A float has 2 to 8 exponent bits and 2 to 24 significand bits");
+                if (input_bits != precision.bits() || array_output_bits != output_type().bits() ||
+                    accumulator_bits != accumulator.bits())
                     throw std::invalid_argument(
                         "Floating-point precision fixes the element widths");
 
-                if ((precision == Precision::Fp16 ||
-                     precision == Precision::Bf16) &&
+                if ((precision != accumulator || output_type() != accumulator) &&
                     dataflow != Dataflow::WeightStationary)
                     throw std::invalid_argument(
                         "FP16 and BF16 need the WS dataflow");

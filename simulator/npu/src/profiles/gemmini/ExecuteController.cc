@@ -227,7 +227,7 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
                     return false;
                 }
             } else if (config_.is_float())
-                narrow_fp_acc(row, config_.precision, exec_.activation, exec_.scale_bits);
+                narrow_fp_acc(row, config_, exec_.activation, exec_.scale_bits);
             else {
                 if (exec_.activation == 1)
                     for (auto &v : row)
@@ -305,15 +305,18 @@ void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, c
         }
         for (uint32_t j = 0; j < c.cols; ++j) {
             if (config_.is_float()) {
-                const auto fmt = config_.precision;
+                const auto fmt = config_.output_type();
                 uint32_t bits = tile[i * config_.dim + j];
-                // OS is FP32; Arithmetic.scala shifts by multiplying by 2^-shift.
+                // OS has one type; Arithmetic.scala shifts by multiplying by 2^-shift.
                 if (!exec_.weight_stationary)
                     bits = scale(fmt, bits, Precision::Fp32, (127u - shift) << 23);
                 if (c.address.is_acc)
-                    bits = to_format(Precision::Fp32, fmt, bits);
-                else if (exec_.activation == 1)
-                    bits = relu(fmt, bits);
+                    bits = to_format(config_.accumulator, fmt, bits);
+                else {
+                    bits = to_format(config_.precision, fmt, bits);
+                    if (exec_.activation == 1)
+                        bits = relu(config_.precision, bits);
+                }
                 row[j] = bits;
                 continue;
             }
@@ -480,13 +483,26 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
         return d;
     }
     Tile result(std::size_t(output_rows) * dim);
+    /* Arithmetic.scala mac: both factors come to the type of the sum first. */
+    Tile left, right;
+    if (config_.is_float() && config_.precision != config_.output_type()) {
+        const auto summed = [&](const Tile &from) {
+            Tile to(from.size());
+            std::transform(from.begin(), from.end(), to.begin(),
+                           [&](int64_t v) { return to_format(config_.output_type(), config_.precision, uint32_t(v)); });
+            return to;
+        };
+        left = summed(a);
+        right = summed(b);
+    }
+    const Tile &in_a = left.empty() ? a : left, &in_b = right.empty() ? b : right;
     for (uint32_t i = 0; i < output_rows; ++i)
         for (uint32_t j = 0; j < dim; ++j) {
             if (config_.is_float()) {
                 // D enters the top PE. Each hop rounds before the next MAC.
-                uint32_t p = d[i * dim + j];
+                uint32_t p = to_format(config_.output_type(), config_.precision, uint32_t(d[i * dim + j]));
                 for (uint32_t k = 0; k < dim; ++k)
-                    p = mac(config_.precision, p, a[i * dim + k], b[k * dim + j]);
+                    p = mac(config_.output_type(), p, in_a[i * dim + k], in_b[k * dim + j]);
                 result[i * dim + j] = p;
                 continue;
             }

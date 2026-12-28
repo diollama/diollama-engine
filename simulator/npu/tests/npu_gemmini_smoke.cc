@@ -2915,6 +2915,95 @@ static void fp_mvin_broadcast_retirement()
     }
 }
 
+/* GemminiArrayConfig takes any inputType, spatialArrayOutputType and accType of one kind: a product
+ * goes through the array, twice into the accumulator and out, at full width and as the input type. */
+static void any_element_types()
+{
+    constexpr unsigned DIM = 4;
+    struct Types { uint32_t input, output, accumulator; Precision in, out, acc; };
+    const Types cases[] = {
+        {16, 36, 64, {}, {}, {}}, {8, 16, 16, {}, {}, {}}, {32, 64, 64, {}, {}, {}},
+        {16, 24, 32, {5, 11}, {8, 16}, {8, 24}}, {16, 16, 16, {6, 10}, {6, 10}, {6, 10}},
+        {8, 16, 32, {4, 4}, {5, 11}, {8, 24}}, {8, 8, 16, {5, 3}, {5, 3}, {8, 8}},
+    };
+    for (const auto &t : cases) {
+        const bool fp = t.in.is_float();
+        auto config = gemmini_d16();
+        config.dataflow = Dataflow::WeightStationary;
+        config.dim = DIM;
+        config.input_bits = t.input;
+        config.array_output_bits = t.output;
+        config.accumulator_bits = t.accumulator;
+        config.precision = t.in;
+        if (fp) {
+            config.array_output = t.out;
+            config.accumulator = t.acc;
+        }
+        Rig r(16, config);
+        const int64_t most = t.input == 8 ? 40 : 30000;
+        const uint32_t in = t.input / 8, full = t.accumulator / 8;
+        Matrix sides[2];
+        for (unsigned n = 0; n < 2; ++n) {
+            sides[n] = random_matrix(DIM, DIM, 11 + n, -most, most);
+            for (auto &row : sides[n])
+                for (auto &v : row)
+                    if (fp)
+                        v = to_format(t.in, Precision::Fp32, int32_to_fp32(int32_t(v % 64)));
+            store(r.host, 0x1000 + 0x1000 * n, DIM * in, sides[n], in);
+        }
+        const uint64_t one = t.in == Precision::Fp16 ? 0x3c00 : FP32_ONE;
+        r.config_ex();
+        r.cmd(0, one << 32 | 0x101, DIM * in);
+        r.config_st(DIM * full);
+        r.mvin(0x1000, spad(0), DIM, DIM);
+        r.mvin(0x2000, spad(DIM), DIM, DIM);
+        for (const uint32_t accumulate : {0u, 1u << 30}) {
+            r.preload(spad(DIM), DIM, DIM, acc(0) | accumulate, DIM, DIM);
+            r.compute(true, spad(0), DIM, DIM);
+        }
+        r.mvout(0x3000, acc(0) | 1u << 29, DIM, DIM);
+        r.mvout(0x4000, acc(0), DIM, DIM);
+        r.run_clean();
+        const auto wide = load(r.host, 0x3000, DIM * full, DIM, DIM, full);
+        const auto narrow = load(r.host, 0x4000, DIM * full, DIM, DIM, in);
+        for (unsigned i = 0; i < DIM; ++i)
+            for (unsigned j = 0; j < DIM; ++j) {
+                int64_t sum = 0, small = 0;
+                if (fp) {
+                    uint32_t p = 0;
+                    for (unsigned k = 0; k < DIM; ++k)
+                        p = mac(t.out, p, to_format(t.out, t.in, uint32_t(sides[0][i][k])),
+                                to_format(t.out, t.in, uint32_t(sides[1][k][j])));
+                    const uint32_t result = to_format(t.acc, t.out, p), twice = add(t.acc, result, result);
+                    sum = twice;
+                    small = to_format(t.in, t.acc, twice);
+                } else {
+                    uint64_t p = 0;
+                    for (unsigned k = 0; k < DIM; ++k)
+                        p += uint64_t(sides[0][i][k]) * uint64_t(sides[1][k][j]);
+                    const uint64_t result = uint64_t(wrap_signed(int64_t(p), t.output));
+                    sum = wrap_signed(int64_t(2 * result), t.accumulator);
+                    small = saturate_signed(sum, t.input);
+                }
+                CHECK(wide[i][j] == wrap_signed(sum, t.accumulator));
+                CHECK(narrow[i][j] == wrap_signed(small, t.input));
+            }
+    }
+
+    /* A load scales whatever integers the scratchpad has. */
+    auto config = gemmini_d16();
+    config.dim = DIM;
+    config.input_bits = 16;
+    Rig r(16, config);
+    store(r.host, 0x1000, 2 * DIM, {{30001, -7, 1000, 3}}, 2);
+    r.cmd(0, uint64_t(0x3f000000) << 32 | 0x101, 2 * DIM);
+    r.config_st(2 * DIM);
+    r.mvin(0x1000, spad(0), DIM, 1);
+    r.mvout(0x2000, spad(0), DIM, 1);
+    r.run_clean();
+    CHECK(load(r.host, 0x2000, 2 * DIM, 1, DIM, 2) == (Matrix{{15000, -4, 500, 2}}));
+}
+
 static void int8_equal_width_mvin_retirement()
 {
     auto config = gemmini_d16();
@@ -3381,6 +3470,7 @@ int main(int argc, char **argv)
         trace_path = argv[1];
     run_case("mesh_compute_retirement", mesh_compute_retirement);
     run_case("fp_mvin_broadcast_retirement", fp_mvin_broadcast_retirement);
+    run_case("any_element_types", any_element_types);
     run_case("int8_equal_width_mvin_retirement", int8_equal_width_mvin_retirement);
     run_case("functional_fp32_loop_ws_output_backing", functional_fp32_loop_ws_output_backing);
     run_case("bf16_ws_16x16", [] { fp_ws(Precision::Bf16, 16); });

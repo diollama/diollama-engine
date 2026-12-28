@@ -48,7 +48,7 @@ std::unique_ptr<Device> DeviceFactory::create(const std::string &name, HostInter
     if (caps.interface != interface)
         throw std::invalid_argument("incompatible host interface for NPU profile: " + name);
     const auto geometry = selected.configure(config);
-    if (!caps.precisions.empty() && !caps.precisions.count(geometry.precision))
+    if (geometry.is_float() && !caps.floats)
         throw std::invalid_argument("unsupported precision for NPU profile: " + name);
     return selected.construct(host, geometry, timing);
 }

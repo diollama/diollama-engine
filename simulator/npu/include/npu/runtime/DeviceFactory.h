@@ -23,7 +23,7 @@ struct ProfileCapabilities
 {
     HostInterface interface;
     std::set<ProfileEdge> edges{};
-    std::set<Precision> precisions{};
+    bool floats = false; // and not integers alone
     bool command_extensions = false;
     // A command-only addition leaves every legacy event unchanged; its
     // idle trace still declares a track. The base gate compares both.

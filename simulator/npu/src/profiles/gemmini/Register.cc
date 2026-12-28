@@ -4,31 +4,59 @@
 #include "npu/profiles/gemmini/GeneratedProfile.h"
 #include "npu/profiles/potal/Isa.h"
 
+#include <cstdio>
 #include <stdexcept>
+#include <string_view>
 
 namespace diollama::npu::gemmini
 {
 namespace
 {
 
+/* fp32, fp16, bf16, or fp<exponent bits>.<significand bits> as Chisel's Float(e, s) has them. */
+Precision float_type(std::string_view name)
+{
+    if (name == "fp32")
+        return Precision::Fp32;
+    if (name == "fp16")
+        return Precision::Fp16;
+    if (name == "bf16")
+        return Precision::Bf16;
+    const std::string text(name);
+    unsigned exponent = 0, significand = 0;
+    int read = 0;
+    if (std::sscanf(text.c_str(), "fp%2u.%2u%n", &exponent, &significand, &read) == 2 &&
+        std::size_t(read) == text.size())
+        return {uint8_t(exponent), uint8_t(significand)};
+    throw std::invalid_argument("precision must be int8, fp32, fp16, bf16 or fp<exponent>.<significand>, not '" +
+                                text + "'");
+}
+
+/* int8, or the types of the inputs, the array's results and the accumulator, a colon between them.
+ * The results are as the inputs and the accumulator is fp32 where they are left out. */
+void set_types(NpuConfig &c, std::string_view value)
+{
+    if (value == "int8")
+        return;
+    std::string_view names[3] = {value, {}, {}};
+    for (int i = 0; i < 2; ++i)
+        if (const auto at = names[i].find(':'); at != std::string_view::npos) {
+            names[i + 1] = names[i].substr(at + 1);
+            names[i] = names[i].substr(0, at);
+        }
+    c.precision = float_type(names[0]);
+    if (!names[1].empty())
+        c.array_output = float_type(names[1]);
+    if (!names[2].empty())
+        c.accumulator = float_type(names[2]);
+}
+
 NpuConfig configure(const ProfileConfig &options)
 {
     NpuConfig c = options.geometry;
     c.isa_revision = IsaRevision::GemminiAisaV1;
-    if (options.precision) {
-        const auto value = *options.precision;
-        if (value == "int8")
-            c.precision = Precision::Int8;
-        else if (value == "fp32")
-            c.precision = Precision::Fp32;
-        else if (value == "fp16")
-            c.precision = Precision::Fp16;
-        else if (value == "bf16")
-            c.precision = Precision::Bf16;
-        else
-            throw std::invalid_argument("precision must be int8, fp32, fp16 or bf16, not '" +
-                                        std::string(value) + "'");
-    }
+    if (options.precision)
+        set_types(c, *options.precision);
     if (options.dataflow) {
         const auto value = *options.dataflow;
         if (value == "both")
@@ -66,7 +94,7 @@ void register_profile(DeviceFactory &factory)
     ProfileCapabilities caps{
         HostInterface::RoCC,
         insertion_edges(),
-        {Precision::Int8, Precision::Fp32, Precision::Fp16, Precision::Bf16},
+        true,
         true};
     factory.add("gemmini", {caps, configure, construct});
 }

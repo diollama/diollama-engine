@@ -76,14 +76,14 @@ void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits)
     std::fesetenv(&env);
 }
 
-void narrow_fp_acc(std::vector<int64_t> &row, Precision precision, uint32_t activation,
+void narrow_fp_acc(std::vector<int64_t> &row, const NpuConfig &config, uint32_t activation,
                    uint32_t scale_bits)
 {
+    const auto from = config.accumulator;
     for (auto &v : row) {
         if (activation == 1)
-            v = relu(Precision::Fp32, v);
-        const auto scaled = scale(Precision::Fp32, v, Precision::Fp32, scale_bits);
-        v = to_format(precision, Precision::Fp32, scaled);
+            v = relu(from, v);
+        v = to_format(config.precision, from, scale(from, v, Precision::Fp32, scale_bits));
     }
 }
 

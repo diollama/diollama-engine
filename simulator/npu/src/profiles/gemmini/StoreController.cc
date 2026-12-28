@@ -93,7 +93,7 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
                 const char *refused = scale_->apply({block.data(), nullptr, dim, scale_bits, st.activation == 1});
                 reason = reason ? reason : refused;
             } else if (!full && ctx.config.is_float())
-                narrow_fp_acc(block, ctx.config.precision, st.activation, scale_bits);
+                narrow_fp_acc(block, ctx.config, st.activation, scale_bits);
             else if (!full) {
                 for (auto &v : block)
                     if (st.activation == 1)

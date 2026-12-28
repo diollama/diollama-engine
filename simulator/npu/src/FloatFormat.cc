@@ -39,15 +39,51 @@ namespace
         return {static_cast<uint16_t>(bits)};
     }
 
-    float32_t widen(Precision src, uint32_t bits)
+    // Any supported format is exact in fp64, subnormals included.
+    float64_t widen(Precision src, uint32_t bits)
     {
-        switch (src) {
-          case Precision::Fp32: return {bits};
-          case Precision::Fp16: return f16_to_f32(half(bits));
-          case Precision::Bf16: return {bits << 16};
-          case Precision::Int8: throw std::invalid_argument("Expected FP source");
-        }
-        throw std::invalid_argument("Unknown FP source");
+        if (!src.supported())
+            throw std::invalid_argument("Expected FP source");
+        const unsigned kept = src.significand - 1u;
+        const uint64_t sign = uint64_t(bits >> (src.bits() - 1) & 1) << 63;
+        const uint32_t fraction = bits & ((1u << kept) - 1), top = (1u << src.exponent) - 1;
+        const uint32_t exponent = bits >> kept & top;
+        const int bias = int(top >> 1);
+        if (exponent == top)
+            return {sign | 0x7ffull << 52 | (fraction ? 1ull << 51 : 0)};
+        if (exponent)
+            return {sign | uint64_t(int(exponent) - bias + 1023) << 52 | uint64_t(fraction) << (52 - kept)};
+        if (!fraction)
+            return {sign};
+        const unsigned lead = 31u - unsigned(__builtin_clz(fraction));
+        return {sign | uint64_t(1 - bias - int(kept) + int(lead) + 1023) << 52 |
+                ((uint64_t(fraction) << (52 - lead)) & ((1ull << 52) - 1))};
+    }
+
+    // Round once to nearest even. @value may itself be rounded to odd.
+    uint32_t narrow(Precision dst, uint64_t value)
+    {
+        if (!dst.supported())
+            throw std::invalid_argument("Expected FP destination");
+        const unsigned kept = dst.significand - 1u;
+        const uint32_t top = (1u << dst.exponent) - 1, infinite = top << kept;
+        const uint32_t sign = uint32_t(value >> 63) << (dst.bits() - 1);
+        const int exponent = int(value >> 52 & 0x7ff), bias = int(top >> 1);
+        const uint64_t fraction = value & ((1ull << 52) - 1);
+        if (exponent == 0x7ff)
+            return fraction ? infinite | 1u << (kept - 1) : sign | infinite;
+        if (!exponent)
+            return sign; // only a zero: the least product of a supported format is a normal fp64
+        const int scale = exponent - 1023, least = 1 - bias;
+        if (scale > bias)
+            return sign | infinite;
+        const uint64_t whole = 1ull << 52 | fraction;
+        const unsigned drop = unsigned(std::min(52 - int(kept) + std::max(least - scale, 0), 62));
+        const uint64_t rest = whole & ((1ull << drop) - 1), half = 1ull << (drop - 1);
+        uint32_t rounded = uint32_t(whole >> drop);
+        rounded += rest > half || (rest == half && (rounded & 1));
+        // A carry goes on into the exponent, from subnormal to normal and up to infinity.
+        return sign | (scale >= least ? (uint32_t(scale + bias) << kept) + (rounded - (1u << kept)) : rounded);
     }
 
     uint32_t bf16(uint32_t bits)
@@ -60,35 +96,26 @@ namespace
 
 uint32_t to_format(Precision dst, Precision src, uint32_t bits)
 {
-    FloatScope scope;
-    if (dst == src)
-        return bits;
-    const auto value = widen(src, bits);
-    switch (dst) {
-      case Precision::Fp32: return value.v;
-      case Precision::Fp16: return f32_to_f16(value).v;
-      case Precision::Bf16: return bf16(value.v);
-      case Precision::Int8: break;
-    }
-    throw std::invalid_argument("Expected FP destination");
+    // With the same exponent it is the same number, a NaN's payload included.
+    if (dst.exponent == src.exponent && dst.significand >= src.significand)
+        return bits << (dst.significand - src.significand);
+    return narrow(dst, widen(src, bits).v);
 }
 
 uint32_t mac(Precision fmt, uint32_t c, uint32_t a, uint32_t b)
 {
     FloatScope scope;
-    switch (fmt) {
-      case Precision::Fp32:
+    // The usual formats have an operation of their own, which is faster.
+    if (fmt == Precision::Fp32)
         return f32_mulAdd({a}, {b}, {c}).v;
-      case Precision::Fp16:
+    if (fmt == Precision::Fp16)
         return f16_mulAdd(half(a), half(b), half(c)).v;
-      case Precision::Bf16:
-        // Preserve which side of a BF16 midpoint an inexact FP32 result
-        // lies on. Nearest-even here would manufacture exact ties.
-        softfloat_roundingMode = softfloat_round_odd;
+    // Preserve which side of a midpoint an inexact result lies on.
+    // Nearest-even here would manufacture exact ties.
+    softfloat_roundingMode = softfloat_round_odd;
+    if (fmt == Precision::Bf16)
         return bf16(f32_mulAdd({a << 16}, {b << 16}, {c << 16}).v);
-      case Precision::Int8: break;
-    }
-    throw std::invalid_argument("Expected FP MAC format");
+    return narrow(fmt, f64_mulAdd(widen(fmt, a), widen(fmt, b), widen(fmt, c)).v);
 }
 
 uint32_t scale(Precision fmt, uint32_t x, Precision scale_fmt, uint32_t s)
@@ -99,21 +126,20 @@ uint32_t scale(Precision fmt, uint32_t x, Precision scale_fmt, uint32_t s)
 
 uint32_t relu(Precision fmt, uint32_t x)
 {
-    FloatScope scope;
-    const uint32_t sign = fmt == Precision::Fp32 ? 0x80000000u : 0x8000u;
+    const uint32_t sign = 1u << (fmt.bits() - 1);
     return (x & sign) && (x & (sign - 1)) ? 0 : x;
 }
 
-uint32_t acc_add(uint32_t acc, uint32_t incoming)
+uint32_t add(Precision fmt, uint32_t a, uint32_t b)
 {
-    FloatScope scope;
-    return f32_mulAdd({incoming}, {0x3f800000}, {acc}).v;
+    const uint32_t one = ((1u << (fmt.exponent - 1)) - 1) << (fmt.significand - 1);
+    return mac(fmt, a, b, one);
 }
 
 bool greater(Precision fmt, uint32_t a, uint32_t b)
 {
     FloatScope scope;
-    return f32_lt_quiet(widen(fmt, b), widen(fmt, a));
+    return f64_lt_quiet(widen(fmt, b), widen(fmt, a));
 }
 
 uint32_t int32_to_fp32(int32_t x)

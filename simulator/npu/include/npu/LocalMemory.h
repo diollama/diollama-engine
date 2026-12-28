@@ -4,7 +4,7 @@
  * Sizes come only from a validated NpuConfig; nothing is fixed in source.
  *
  * int64_t carries signed integers in integer modes. In floating-point modes
- * it carries unsigned raw bits: input precision in SPAD and FP32 in ACC.
+ * it carries unsigned raw bits: the input type in SPAD and the accumulator's in ACC.
  *
  *   SPAD  bit-packed rows: element i of a row occupies bits
  *         [i*input_bits, (i+1)*input_bits), little-endian within the row.

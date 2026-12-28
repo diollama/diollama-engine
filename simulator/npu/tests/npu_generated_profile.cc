@@ -106,7 +106,12 @@ int main()
     c.dim = 16;
 
     auto restricted = factory.profile("gemmini@example");
-    restricted.capabilities.precisions = {Precision::Fp32};
-    factory.add("fp32-only", restricted);
-    rejects("precision", [&] { make("fp32-only"); });
+    restricted.capabilities.floats = false;
+    restricted.configure = [](const ProfileConfig &options) {
+        NpuConfig fp = options.geometry;
+        fp.precision = Precision::Fp32;
+        return fp;
+    };
+    factory.add("integers-only", restricted);
+    rejects("precision", [&] { make("integers-only"); });
 }

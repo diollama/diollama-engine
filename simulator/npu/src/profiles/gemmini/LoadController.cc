@@ -41,8 +41,6 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
      * zero writer skips the multiplier (including its +0 addend). */
     const bool scaled = cmd.rs1 != 0 && (ctx.config.is_float() ||
         ((!to_acc || ld.shrink) && ld.scale_bits != FP32_ONE));
-    if (!ctx.config.is_float() && scaled && elem_bits != 8)
-        return "MVIN scaling only modeled for INT8 inputs";
     const uint32_t blocks    = blocks_for(dst.cols, ctx.config.dim);
     const uint64_t available = to_acc ? ctx.mem.acc_rows() : ctx.mem.spad_rows();
 
@@ -104,11 +102,11 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
             const auto fmt = config.precision;
             const auto scale_fmt = fmt == Precision::Fp16 ? fmt : Precision::Fp32;
             const auto bits = *unit.cur.mvin_scale_bits;
-            const auto src = unit.cur.elem_bits == 32 ? Precision::Fp32 : fmt;
+            const auto src = unit.cur.wide_mvin ? config.accumulator : fmt;
             for (auto &v : elems)
                 v = scale(src, v, scale_fmt, bits);
         } else if (unit.cur.mvin_scale_bits)
-            scale_row(elems, *unit.cur.mvin_scale_bits, 8);
+            scale_row(elems, *unit.cur.mvin_scale_bits, config.input_bits);
         for (uint32_t at = 0; at < dst.cols; at += dim)
             if (const char *reason = stages_.apply(unit.cur.stages, {elems.data() + at, std::min(dim, dst.cols - at),
                     unit.cur.wide_mvin, unit.cur.stage_scale_bits,
@@ -117,7 +115,7 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
         /* A row of the input type widens where the accumulator takes it. The zero writer's is zeros. */
         if (config.is_float() && dst.address.is_acc && !unit.cur.wide_mvin && !unit.cur.zero_fill)
             for (auto &v : elems)
-                v = to_format(Precision::Fp32, config.precision, v);
+                v = to_format(config.accumulator, config.precision, v);
         return nullptr;
     };
     if (unit.cur.stages || unit.cur.block_scale_bits)

@@ -25,7 +25,8 @@ class NpuBridge(ClockedObject):
 
     # Gemmini baselineInferenceConfig (RTL 185293e, gemmini_params.h).
     dim = Param.Unsigned(16, "Systolic array rows and columns")
-    precision = Param.String("int8", "Element precision: int8, fp32, fp16 or bf16 (fp fixes the widths)")
+    precision = Param.String("int8", "Element types: int8 (integers of the widths below), or fp32, fp16, bf16 or fp<exponent>.<significand> "
+        "for the inputs, the array's results and the accumulator, a colon between them")
     input_bits = Param.Unsigned(8, "Scratchpad element width (int8; fixed by precision otherwise)")
     array_output_bits = Param.Unsigned(20, "Array result width (int8; fixed by precision otherwise)")
     accumulator_bits = Param.Unsigned(32, "Accumulator element width (int8; fixed by precision otherwise)")

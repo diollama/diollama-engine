@@ -20,7 +20,7 @@ uint32_t dma_max_blocks(const NpuConfig &config, uint32_t elem_bits);
 void scale_row(std::vector<int64_t> &elems, uint32_t scale_bits, uint32_t bits);
 
 /* EX and ST have separate controls but share the small ACC read path. */
-void narrow_fp_acc(std::vector<int64_t> &row, Precision precision, uint32_t activation,
+void narrow_fp_acc(std::vector<int64_t> &row, const NpuConfig &config, uint32_t activation,
                    uint32_t scale_bits);
 
 /* Read-only geometry shared by allocation and execution, not their registers. */

@@ -102,7 +102,7 @@ void unpack_elements(const uint8_t *row, int64_t *out, std::size_t count,
 /* ---- storage -------------------------------------------------------------- */
 
 LocalMemory::LocalMemory(const NpuConfig &config, AccumulatePolicy policy)
-    : precision_(config.precision),
+    : precision_(config.is_float() ? config.accumulator : Precision::Int8),
       dim_(config.dim),
       input_bits_(config.input_bits),
       acc_bits_(config.accumulator_bits),
@@ -198,9 +198,9 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
             stored[i] = values[i];
             continue;
         }
-        if (precision_ != Precision::Int8) {
-            stored[i] = acc_add(static_cast<uint32_t>(stored[i]),
-                                static_cast<uint32_t>(values[i]));
+        if (precision_.is_float()) {
+            stored[i] = add(precision_, static_cast<uint32_t>(stored[i]),
+                            static_cast<uint32_t>(values[i]));
             continue;
         }
 

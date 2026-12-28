@@ -1,14 +1,65 @@
 #include "npu/FloatFormat.h"
 #include "softfloat.h"
 
+#include <cmath>
 #include <iostream>
+#include <vector>
+#include <cstring>
 
 using namespace diollama::npu;
 
+/* Every sum and product of a small format against its definition: the nearest of all its numbers,
+ * an even one between two. They are exact in a double. */
+static int exhaustive(Precision fmt)
+{
+  const uint32_t kept = fmt.significand - 1u, top = (1u << fmt.exponent) - 1, sign = 1u << (fmt.bits() - 1);
+  const int bias = int(top >> 1);
+  std::vector<double> numbers;
+  for (uint32_t bits = 0; bits < top << kept; ++bits) {
+    const int exponent = int(bits >> kept), fraction = int(bits & ((1u << kept) - 1));
+    numbers.push_back(std::ldexp(exponent ? fraction + (1 << kept) : fraction, std::max(exponent, 1) - bias - int(kept)));
+  }
+  const double beyond = std::ldexp(1.0, bias + 1);
+  const auto value = [&](uint32_t bits) { return bits & sign ? -numbers[bits & ~sign] : numbers[bits]; };
+  const auto nearest = [&](double x) {
+    const uint32_t minus = std::signbit(x) ? sign : 0;
+    x = std::fabs(x);
+    uint32_t best = 0;
+    for (uint32_t at = 1; at <= numbers.size(); ++at) {
+      const double next = at < numbers.size() ? numbers[at] : beyond, had = x - numbers[best];
+      if (next - x < had || (next - x == had && !(at & 1)))
+        best = at;
+      if (best != at || at == numbers.size())
+        break;
+    }
+    return minus | best;
+  };
+  int failures = 0;
+  const uint32_t count = uint32_t(numbers.size());
+  for (uint32_t i = 0; i < 2 * count; ++i)
+    for (uint32_t j = 0; j < 2 * count; ++j)
+      for (uint32_t k = 0; k < 2 * count; k += 3) {
+        const auto of = [&](uint32_t n) { return n < count ? n : sign | (n - count); };
+        const double exact = value(of(i)) + value(of(j)) * value(of(k));
+        failures += mac(fmt, of(i), of(j), of(k)) != nearest(exact);
+      }
+  for (uint32_t bits = 0; bits < count; ++bits) {
+    failures += to_format(fmt, Precision::Fp32, to_format(Precision::Fp32, fmt, bits)) != bits;
+    failures += to_format(Precision::Fp32, fmt, bits) != f64_to_f32({[&] {
+      uint64_t raw;
+      std::memcpy(&raw, &numbers[bits], sizeof raw);
+      return raw;
+    }()}).v;
+  }
+  if (failures)
+    std::cerr << "FLOAT_FAIL Float(" << +fmt.exponent << ", " << +fmt.significand << "): " << failures << '\n';
+  return failures;
+}
+
 int main() {
-  constexpr auto F = Precision::Fp32;
-  constexpr auto H = Precision::Fp16;
-  constexpr auto B = Precision::Bf16;
+  static constexpr auto F = Precision::Fp32;
+  static constexpr auto H = Precision::Fp16;
+  static constexpr auto B = Precision::Bf16;
   int failures = 0;
   auto check = [&](const char* name, uint32_t expected, auto operation) {
     softfloat_roundingMode = softfloat_round_max;
@@ -63,7 +114,7 @@ int main() {
   check("H greater negative", true, [] { return greater(H, 0xbc00, 0xc000); });
   check("B unordered", false, [] { return greater(B, 0xff81, 0x3f80); });
   check("F equal zeros", false, [] { return greater(F, 0, 0x80000000); });
-  check("F accumulator tie", 0x3f800002, [] { return acc_add(0x3f800001, 0x33800000); });
+  check("F accumulator tie", 0x3f800002, [] { return add(Precision::Fp32, 0x3f800001, 0x33800000); });
 
   constexpr uint32_t one = 0x3f800000;
   uint32_t d = one;
@@ -71,5 +122,16 @@ int main() {
   d = check("D minus 2^24", 0, [&] { return mac(F, d, 0xcb800000, one); });
   d = check("D plus one", one, [&] { return mac(F, d, one, one); });
   check("D ordered result", one, [&] { return mac(F, d, 0, one); });
+  for (const Precision fmt : {Precision{3, 4}, Precision{4, 4}, Precision{2, 5}})
+    failures += exhaustive(fmt);
+  // The arithmetic for any format agrees with that of the usual ones.
+  softfloat_roundingMode = softfloat_round_near_even;
+  softfloat_detectTininess = softfloat_tininess_afterRounding;
+  uint32_t bits = 1;
+  for (int i = 0; i < 2000000 && failures < 20; ++i) {
+    bits = bits * 1664525 + 1013904223;
+    const uint32_t x = bits ^ bits >> 15;
+    failures += to_format(H, F, x) != f32_to_f16({x}).v;
+  }
   return failures ? 1 : 0;
 }

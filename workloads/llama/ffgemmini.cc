@@ -194,7 +194,8 @@ extern "C" {
 // rs_entries_execute, rs_entries_store, serial, dma_requests_in_flight, xacts_per_stream,
 // sp_read_delay, acc_scale_latency, config_cycles, load_commands_in_flight,
 // store_commands_in_flight, ex_in_flight, ex_min_rows, ex_latency_cycles,
-// precision (0 int8, 1 fp32, 2 fp16, 3 bf16), mesh_hop_cycles (0 auto), mesh_output_delay (-1 auto),
+// precision (0 int8, 1 fp32, 2 fp16, 3 bf16, or for the inputs, the results and the accumulator, 16 bits
+// each from the lowest: exponent bits << 8 | significand bits, 0 where it is left out), mesh_hop_cycles (0 auto), mesh_output_delay (-1 auto),
 // acc_scale_units (0 one per lane)
 void *ffg_create_profile(const char *profile, const int64_t *p, uint8_t *phys,
                          uint64_t phys_size, ffg_translate tr, char *err, int err_len)
@@ -229,7 +230,17 @@ void *ffg_create_profile(const char *profile, const int64_t *p, uint8_t *phys,
     t.ex_in_flight = p[23];
     t.ex_min_rows = p[24];
     t.ex_latency_cycles = p[25];
-    c.precision = static_cast<npu::Precision>(p[26]);
+    using npu::Precision;
+    constexpr Precision usual[] = {Precision::Int8, Precision::Fp32, Precision::Fp16, Precision::Bf16};
+    if (p[26] >= 0 && p[26] < 4) {
+        c.precision = usual[p[26]];
+    } else {
+        const auto type = [&](int at) { return Precision{uint8_t(p[26] >> (at * 16 + 8)), uint8_t(p[26] >> at * 16)}; };
+        c.precision = type(0);
+        c.array_output = type(1);
+        if (type(2).is_float())
+            c.accumulator = type(2);
+    }
     const char *timed = std::getenv("DIOLLAMA_FFG_TIMED");
     t.functional = !timed || std::strcmp(timed, "1") != 0;
     try {

@@ -36,6 +36,11 @@ softfloat=(
         s_countLeadingZeros8.c s_countLeadingZeros16.c
         s_countLeadingZeros32.c s_countLeadingZeros64.c
         s_shiftRightJam32.c s_shiftRightJam64.c s_shortShiftRightJam64.c
+        f64_mulAdd.c f64_lt_quiet.c f64_to_f32.c s_mulAddF64.c s_commonNaNToF64UI.c
+        s_propagateNaNF64UI.c s_normSubnormalF64Sig.c s_roundPackToF64.c s_normRoundPackToF64.c
+        s_mul64To128.c s_add128.c s_sub128.c s_shiftRightJam128.c s_shortShiftLeft128.c
+        s_shortShiftRightJam128.c s_shortShiftRightJam128Extra.c s_shiftRightJam64Extra.c
+        s_f64UIToCommonNaN.c s_commonNaNToF32UI.c
         softfloat_raiseFlags.c softfloat_state.c
 )
 fast_sources=(
