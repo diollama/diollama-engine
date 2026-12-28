@@ -163,4 +163,37 @@ FpResult<int32_t> fp32_to_int_sat(uint32_t bits, uint32_t width)
     const int64_t rounded = f32_to_i32({bits}, softfloat_round_near_even, false);
     return {int32_t(std::clamp(rounded, -most - 1, most)), non_finite(bits)};
 }
+
+uint32_t int_to_fp(Precision dst, int64_t x)
+{
+    if (!x)
+        return 0;
+    const uint64_t size = x < 0 ? -uint64_t(x) : uint64_t(x);
+    const unsigned lead = 63u - unsigned(__builtin_clzll(size)), drop = lead > 52 ? lead - 52 : 0;
+    // What does not fit an fp64 is rounded to odd, so that narrow is the one rounding.
+    const uint64_t whole = lead > 52 ? size >> drop | ((size & ((1ull << drop) - 1)) != 0) : size << (52 - lead);
+    return narrow(dst, uint64_t(x < 0) << 63 | uint64_t(lead + 1023) << 52 | (whole & ((1ull << 52) - 1)));
+}
+
+int64_t fp_to_int_sat(Precision src, uint32_t bits, uint32_t width)
+{
+    const uint64_t value = widen(src, bits).v, fraction = value & ((1ull << 52) - 1);
+    const int exponent = int(value >> 52 & 0x7ff) - 1023;
+    const uint64_t most = (1ull << (width - 1)) - 1 + (value >> 63);
+    if (exponent == 1024 && fraction)
+        return 0;
+    uint64_t size = 0;
+    if (exponent >= int(width) - 1) {
+        size = most;
+    } else if (exponent >= 52) {
+        size = (1ull << 52 | fraction) << (exponent - 52);
+    } else if (exponent >= -1) {
+        const uint64_t whole = 1ull << 52 | fraction;
+        const unsigned drop = unsigned(52 - exponent);
+        const uint64_t rest = whole & ((1ull << drop) - 1), half = 1ull << (drop - 1);
+        size = whole >> drop;
+        size = std::min(size + (rest > half || (rest == half && (size & 1))), most);
+    }
+    return int64_t(value >> 63 ? -size : size);
+}
 }

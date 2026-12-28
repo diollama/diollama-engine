@@ -26,4 +26,7 @@ namespace diollama::npu
     [[nodiscard]] FpResult<uint32_t> fp32_mul(uint32_t a, uint32_t b);
     // Round to nearest even, then saturate to a signed integer of up to 32 bits. Infinities saturate; NaN yields 0.
     [[nodiscard]] FpResult<int32_t> fp32_to_int_sat(uint32_t bits, uint32_t width);
+    // The same between any format and signed integers of up to 64 bits.
+    uint32_t int_to_fp(Precision dst, int64_t x);
+    int64_t fp_to_int_sat(Precision src, uint32_t bits, uint32_t width);
 }
