@@ -180,18 +180,14 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         writebacks_.resize(units_.size());
     if (additions_ && additions_->memory) {
         const auto &stage = *additions_->memory;
-        if (fp || stage.dim != config_.dim)
-            throw std::invalid_argument("a memory unit requires its compiled DIM and int8");
+        if (stage.dim != config_.dim)
+            throw std::invalid_argument("a memory unit requires its compiled DIM");
         const auto &name = additions_->descriptors.at(stage.funct).name;
         bad_operands_ = name + " invalid operands";
         not_finite_ = name + " non-finite scale";
         local_ports_.enable_memory_unit();
         pipes_.resize(stage.slots);
     }
-    if (additions_ && fp)
-        additions_->for_each_row_stage([](const RowStage &stage) {
-            throw std::invalid_argument(stage.unit + ": a row stage requires an int8 base");
-        });
 }
 
 /* ---- Device hooks -------------------------------------------------------- */

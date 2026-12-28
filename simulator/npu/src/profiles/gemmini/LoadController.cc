@@ -60,7 +60,7 @@ const char *LoadController::start_mvin(Slot &unit, const LoadState &ld,
 
     /* The zero writer passes the stages by. */
     const auto stages = cmd.rs1 == 0 ? 0 : stages_.serving(
-        stages_.taken(ld.setting, elem_bits == ctx.config.accumulator_bits), unit.q.funct, unit.q.copy);
+        stages_.taken(ld.setting, to_acc && !ld.shrink), unit.q.funct, unit.q.copy);
     if (stages && pixel_repeats > 1)
         return "MVIN pixel packing with a stage on the load path";
 
@@ -105,18 +105,19 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
             const auto scale_fmt = fmt == Precision::Fp16 ? fmt : Precision::Fp32;
             const auto bits = *unit.cur.mvin_scale_bits;
             const auto src = unit.cur.elem_bits == 32 ? Precision::Fp32 : fmt;
-            for (auto &v : elems) {
+            for (auto &v : elems)
                 v = scale(src, v, scale_fmt, bits);
-                if (dst.address.is_acc && src != Precision::Fp32)
-                    v = to_format(Precision::Fp32, src, v);
-            }
         } else if (unit.cur.mvin_scale_bits)
             scale_row(elems, *unit.cur.mvin_scale_bits, 8);
         for (uint32_t at = 0; at < dst.cols; at += dim)
             if (const char *reason = stages_.apply(unit.cur.stages, {elems.data() + at, std::min(dim, dst.cols - at),
-                    unit.cur.elem_bits == config.accumulator_bits, unit.cur.stage_scale_bits,
+                    unit.cur.wide_mvin, unit.cur.stage_scale_bits,
                     unit.cur.stage_setting, r * ((dst.cols + dim - 1) / dim) + at / dim}))
                 return reason;
+        /* A row of the input type widens where the accumulator takes it. The zero writer's is zeros. */
+        if (config.is_float() && dst.address.is_acc && !unit.cur.wide_mvin && !unit.cur.zero_fill)
+            for (auto &v : elems)
+                v = to_format(Precision::Fp32, config.precision, v);
         return nullptr;
     };
     if (unit.cur.stages || unit.cur.block_scale_bits)

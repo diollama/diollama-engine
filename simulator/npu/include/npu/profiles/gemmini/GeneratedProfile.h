@@ -46,9 +46,9 @@ struct UnitPort
     enum Rows { Each, Once } rows = Each;   /* Once: one row, read first and kept for the command */
     bool finite = false;                    /* read: fp32 values, and none may be inf or NaN      */
     bool accumulate = false;                /* write: add to the ACC row that is there            */
-    enum Element { I8, I32, Fp32 } element = I8;    /* of a row in main memory                   */
+    enum Element { I8, I32, Fp32, Fp16, Bf16 } element = I8;   /* of a row in main memory */
 
-    uint32_t bytes() const { return element == I8 ? 1 : 4; }
+    uint32_t bytes() const { return element == I8 ? 1 : element == Fp16 || element == Bf16 ? 2 : 4; }
 };
 
 /* One step of a unit's command, for the duration of the call. */
@@ -82,7 +82,7 @@ struct MemoryUnit
 };
 
 /* A row at a place in the data path, for the duration of the stage call.
- * Values are canonical lanes: sign-extended integers, or raw fp32 bits. */
+ * Values are canonical lanes: sign-extended integers, or raw fp bits of the element's type. */
 struct StageRow
 {
     int64_t *payload;
