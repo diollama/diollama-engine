@@ -24,15 +24,31 @@ public:
     {
         std::partial_sum(ends_.begin(), ends_.end(), ends_.begin());
     }
+    /* Runs of rows, each with where it starts and the bank it is in. */
+    explicit BankMap(const std::vector<std::pair<uint32_t, uint32_t>> &runs) : runs_(runs) {}
     uint32_t of(uint64_t row) const
     {
+        if (!runs_.empty())
+            return std::prev(after(row))->second;
         return ends_.empty() ? uint32_t(row / run_ % count_)
                              : uint32_t(std::upper_bound(ends_.begin(), ends_.end(), row) - ends_.begin());
     }
-    /* The first row after the bank that has @row, where banks are one after another. */
-    uint64_t end(uint64_t row) const { return ends_.empty() ? (row / run_ + 1) * run_ : ends_[of(row)]; }
+    /* The first row after @row that is in another bank. */
+    uint64_t end(uint64_t row) const
+    {
+        if (!runs_.empty())
+            return after(row) == runs_.end() ? UINT64_MAX : after(row)->first;
+        return ends_.empty() ? (row / run_ + 1) * run_ : ends_[of(row)];
+    }
 
 private:
+    std::vector<std::pair<uint32_t, uint32_t>>::const_iterator after(uint64_t row) const
+    {
+        return std::upper_bound(runs_.begin(), runs_.end(), row,
+                                [](uint64_t at, const auto &run) { return at < run.first; });
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> runs_;
     uint32_t run_ = 0, count_ = 0;
     std::vector<uint32_t> ends_;
 };
@@ -40,9 +56,12 @@ private:
 class LocalPorts
 {
 public:
-    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split, BankMap spad, BankMap acc)
+    /* @spad_ports: 1 or 2 for each bank; empty for @spad_split everywhere. */
+    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split, BankMap spad, BankMap acc,
+               std::vector<uint8_t> spad_ports = {})
         : period_(clock.period), spad_rows_(config.spad_rows()), spad_banks_(std::move(spad)), acc_banks_(std::move(acc)),
-          spad_ports_(spad_split ? runtime::PortClass::Split : runtime::PortClass::Shared) {}
+          spad_ports_(spad_split ? runtime::PortClass::Split : runtime::PortClass::Shared),
+          spad_each_(std::move(spad_ports)) {}
 
     struct Request {
         const Current &load;
@@ -64,12 +83,19 @@ public:
     bool write_spad(Tick now, uint32_t row);
 
 private:
-    runtime::Resource spad(uint32_t bank) const { return {0, bank, spad_ports_}; }
+    runtime::Resource spad(uint32_t bank) const
+    {
+        if (bank >= spad_each_.size())
+            return {0, bank, spad_ports_};
+        return {0, bank, spad_each_[bank] > 1 ? runtime::PortClass::Split : runtime::PortClass::Shared};
+    }
+    static runtime::Resource acc(uint32_t bank) { return {1, bank, runtime::PortClass::Split}; }
 
     Tick period_;
     uint64_t spad_rows_;
     BankMap spad_banks_, acc_banks_;
     runtime::PortClass spad_ports_;
+    std::vector<uint8_t> spad_each_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     runtime::Reservations acc_writes_, sp_writes_;
     bool shared_ = false;

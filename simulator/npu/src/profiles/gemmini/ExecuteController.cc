@@ -293,11 +293,16 @@ void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, c
     if (repeated_acc(c, rows, exec_.c_stride, mem_.acc_rows()))
         return fault("consecutive mesh rows accumulate to the same ACC address");
     std::vector<int64_t> row(c.cols);
+    const auto own = !exec_.weight_stationary && pe_active() ? pe_->result : nullptr;
     for (uint32_t counter = 0; counter < rows; ++counter) {
         const uint32_t i = exec_.weight_stationary ? counter : rows - 1 - counter;
         if (i >= c.rows)
             continue;
         const uint64_t addr = output_row(c, exec_.weight_stationary, rows, counter, exec_.c_stride);
+        if (own) {
+            std::copy_n(tile.begin() + i * config_.dim, c.cols, row.begin());
+            own(row.data(), c.cols, i, shift, exec_.pe_setting);
+        }
         for (uint32_t j = 0; j < c.cols; ++j) {
             if (config_.is_float()) {
                 const auto fmt = config_.precision;
@@ -312,7 +317,7 @@ void ExecuteController::write_tile(const Fault &fault, const MatrixOperand &c, c
                 row[j] = bits;
                 continue;
             }
-            const auto v = rounded_shift(tile[i * config_.dim + j], shift);
+            const auto v = own ? row[j] : rounded_shift(tile[i * config_.dim + j], shift);
             row[j] = saturate_signed(v, c.address.is_acc ? config_.array_output_bits : config_.input_bits);
             if (!c.address.is_acc && exec_.activation == 1)
                 row[j] = std::max<int64_t>(0, row[j]);

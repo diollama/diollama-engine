@@ -80,10 +80,13 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       issue_(timing.serial, in_flight(timing, additions_.get()), additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
       local_ports_(timing.clock, config_, additions_ && additions_->spad_split_ports,
-                   additions_ && !additions_->spad_banks.empty() ? BankMap(additions_->spad_banks)
+                   additions_ && !additions_->spad_rows.empty() ? BankMap(additions_->spad_rows)
+                   : additions_ && !additions_->spad_banks.empty() ? BankMap(additions_->spad_banks)
                    : BankMap(additions_ && additions_->spad_interleaved ? config_.dim : config_.spad_bank_rows, config_.spad_banks),
-                   additions_ && !additions_->acc_banks.empty() ? BankMap(additions_->acc_banks)
-                                                                : BankMap(config_.acc_bank_rows(), config_.acc_banks)),
+                   additions_ && !additions_->acc_rows.empty() ? BankMap(additions_->acc_rows)
+                   : additions_ && !additions_->acc_banks.empty() ? BankMap(additions_->acc_banks)
+                                                                  : BankMap(config_.acc_bank_rows(), config_.acc_banks),
+                   additions_ ? additions_->spad_ports : std::vector<uint8_t>{}),
       loop_ws_(additions_ && additions_->loop_ws_apart)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
@@ -91,6 +94,10 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         timing.xacts_per_stream == 0 || timing.ex_in_flight == 0)
         throw std::invalid_argument("GemminiTiming queue sizes must be positive");
 
+    if (additions_)
+        for (const auto *runs : {&additions_->spad_rows, &additions_->acc_rows})
+            if (!runs->empty() && (runs->front().first || !std::is_sorted(runs->begin(), runs->end())))
+                throw std::invalid_argument("the rows of a memory are in runs from its first on");
     if (additions_)
         for (const auto &[sizes, rows] : {std::pair{&additions_->spad_banks, mem_.spad_rows()}, std::pair{&additions_->acc_banks, mem_.acc_rows()}}) {
             const auto uneven = [this](uint32_t size) { return !size || size % config_.dim; };

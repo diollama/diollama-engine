@@ -7,11 +7,6 @@ namespace diollama::npu::gemmini
 {
 using PortAccess = runtime::Access;
 
-namespace
-{
-runtime::Resource acc(uint32_t bank) { return {1, bank, runtime::PortClass::Split}; }
-}
-
 std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
 {
     sp_writes_.expire(now);

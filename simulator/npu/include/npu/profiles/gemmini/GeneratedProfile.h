@@ -161,6 +161,9 @@ struct PeStage
     /* Passes in the array at once; 0 keeps the base's. MeshWithDelays has five for each register
      * a row meets in a PE, tile_latency + 1 over the PEs of a tile, and never fewer than five. */
     uint32_t in_flight = 0;
+    /* OS: what a sum of the PEs in row @row is once it has left the array, instead of a rounding shift and
+     * a clip to the sums' width. It passes the PEs below on its way, each of which does to it what it does. */
+    void (*result)(int64_t *sums, uint32_t lanes, uint32_t row, uint32_t shift, uint32_t setting) = nullptr;
 };
 
 /* A row in a block of the base, for the duration of the call. */
@@ -276,6 +279,10 @@ struct GeneratedProfile
     /* The rows of each bank, one after another, for banks that are not alike; empty for the base's. A memory
      * has as many rows as ever, so no program sees how they are divided. */
     std::vector<uint32_t> spad_banks, acc_banks;
+    /* Or the bank of every row, as runs of rows: where each starts, and its bank. */
+    std::vector<std::pair<uint32_t, uint32_t>> spad_rows, acc_rows;
+    /* The ports of each scratchpad bank: 1 to read or write in a cycle, 2 for both. Empty: spad_split_ports. */
+    std::vector<uint8_t> spad_ports;
     /* LOOP_WS puts B into the other half of the scratchpad than its A. Programs keep an operand from one
      * loop to the next by naming halves, so each still has two, and only which pair makes a loop changes. */
     bool loop_ws_apart = false;
