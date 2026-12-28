@@ -112,8 +112,6 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         timing_.mesh_output_delay = fp ? 0 : 1;
     mesh_extra_cycles_ = timing_.mesh_extra_cycles(config_.dim, fp);
     if (additions_ && additions_->pe) {
-        if (fp)
-            throw std::invalid_argument(additions_->pe->unit + ": a PE operation requires an int8 base");
         mesh_extra_cycles_ += (2 * int64_t(config_.dim) - 1) * additions_->pe->hop_latency + additions_->pe->extra_cycles;
         if (timing_.ex_latency_cycles + mesh_extra_cycles_ < 0)
             throw std::invalid_argument(additions_->pe->unit + ": a pass cannot end before it starts");
