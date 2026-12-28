@@ -56,12 +56,10 @@ private:
 class LocalPorts
 {
 public:
-    /* @spad_ports: 1 or 2 for each bank; empty for @spad_split everywhere. */
-    LocalPorts(Clock clock, const NpuConfig &config, bool spad_split, BankMap spad, BankMap acc,
-               std::vector<uint8_t> spad_ports = {})
+    /* @spad_wires: the port of each bank that each of its users is on; empty for one port that all share. */
+    LocalPorts(Clock clock, const NpuConfig &config, BankMap spad, BankMap acc, std::vector<SpadWires> spad_wires = {})
         : period_(clock.period), spad_rows_(config.spad_rows()), spad_banks_(std::move(spad)), acc_banks_(std::move(acc)),
-          spad_ports_(spad_split ? runtime::PortClass::Split : runtime::PortClass::Shared),
-          spad_each_(std::move(spad_ports)) {}
+          spad_wires_(std::move(spad_wires)) {}
 
     struct Request {
         const Current &load;
@@ -83,19 +81,17 @@ public:
     bool write_spad(Tick now, uint32_t row);
 
 private:
-    runtime::Resource spad(uint32_t bank) const
+    /* The port of a bank that @user is on: two that share one cannot have the bank in the same cycle. */
+    runtime::Resource spad(uint32_t bank, unsigned user) const
     {
-        if (bank >= spad_each_.size())
-            return {0, bank, spad_ports_};
-        return {0, bank, spad_each_[bank] > 1 ? runtime::PortClass::Split : runtime::PortClass::Shared};
+        return {0, bank, runtime::PortClass::Shared, bank < spad_wires_.size() ? spad_wires_[bank][user] : 0u};
     }
     static runtime::Resource acc(uint32_t bank) { return {1, bank, runtime::PortClass::Split}; }
 
     Tick period_;
     uint64_t spad_rows_;
     BankMap spad_banks_, acc_banks_;
-    runtime::PortClass spad_ports_;
-    std::vector<uint8_t> spad_each_;
+    std::vector<SpadWires> spad_wires_;
     Tick local_free_[2] = {}; // SPAD / ACC DMA writeback
     runtime::Reservations acc_writes_, sp_writes_;
     bool shared_ = false;

@@ -7,6 +7,9 @@ _FIELDS = (
     "dim", "input_bits", "array_output_bits", "accumulator_bits",
     "spad_banks", "spad_bank_rows", "acc_banks", "acc_rows",
     "dma_max_bytes", "dma_bus_bits",
+    # GemminiArrayConfig's queues and pipelines.
+    "rs_entries_load", "rs_entries_execute", "rs_entries_store",
+    "sp_read_delay", "acc_scale_latency", "xacts_per_stream",
 )
 
 

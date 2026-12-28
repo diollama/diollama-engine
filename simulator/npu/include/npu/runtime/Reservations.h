@@ -11,10 +11,11 @@ enum class Access : uint8_t { Read, Write, ReadModifyWrite };
 struct Resource {
     uint32_t memory, bank;
     PortClass ports;
+    uint32_t port = 0;   // of a bank with several, each for itself
 
     bool operator==(const Resource &other) const
     {
-        return memory == other.memory && bank == other.bank && ports == other.ports;
+        return memory == other.memory && bank == other.bank && ports == other.ports && port == other.port;
     }
 };
 

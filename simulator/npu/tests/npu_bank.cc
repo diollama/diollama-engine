@@ -162,11 +162,18 @@ int main()
 
     /* A second port lets a load in while the array reads; registers behind the port take their time. */
     design = {};
-    design.spad_split_ports = true;
+    design.spad_wires.assign(4, SpadWires{0, 0, 0, 1});
     const auto split = run(&design, true, false, false);
     CHECK(split.bytes == was.bytes);
     CHECK(split.trace.events != was.trace.events);
     CHECK(split.end() <= was.end());
+    /* Every user on a port of its own never waits longer; all on one port, whichever, is the base. */
+    design.spad_wires.assign(4, SpadWires{0, 1, 2, 3});
+    const auto apart = run(&design, true, false, false);
+    CHECK(apart.bytes == was.bytes);
+    CHECK(apart.end() <= split.end());
+    design.spad_wires.assign(4, SpadWires{2, 2, 2, 2});
+    CHECK(run(&design, true, false, false).trace.events == was.trace.events);
     design = {};
     design.units = {"Own"};
     design.spad_read_latency = 6;

@@ -7,6 +7,10 @@
 namespace diollama::npu::gemmini
 {
 
+/* The users of a scratchpad bank: the array's A, B and D, and whatever writes. */
+enum SpadUser : unsigned { ReadA, ReadB, ReadD, Writes };
+using SpadWires = std::array<uint8_t, 4>;   /* by user, its port */
+
 struct MeshReadSet {
     const Current::Input (&inputs)[3]; // A, B, D before any grant takes effect
     uint32_t rows, dim, spad_banks;

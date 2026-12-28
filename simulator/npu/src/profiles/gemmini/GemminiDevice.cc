@@ -79,14 +79,14 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
       execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
       issue_(timing.serial, in_flight(timing, additions_.get()), additions_ && additions_->memory),
       dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
-      local_ports_(timing.clock, config_, additions_ && additions_->spad_split_ports,
+      local_ports_(timing.clock, config_,
                    additions_ && !additions_->spad_rows.empty() ? BankMap(additions_->spad_rows)
                    : additions_ && !additions_->spad_banks.empty() ? BankMap(additions_->spad_banks)
                    : BankMap(additions_ && additions_->spad_interleaved ? config_.dim : config_.spad_bank_rows, config_.spad_banks),
                    additions_ && !additions_->acc_rows.empty() ? BankMap(additions_->acc_rows)
                    : additions_ && !additions_->acc_banks.empty() ? BankMap(additions_->acc_banks)
                                                                   : BankMap(config_.acc_bank_rows(), config_.acc_banks),
-                   additions_ ? additions_->spad_ports : std::vector<uint8_t>{}),
+                   additions_ ? additions_->spad_wires : std::vector<SpadWires>{}),
       loop_ws_(additions_ && additions_->loop_ws_apart)
 {
     if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||

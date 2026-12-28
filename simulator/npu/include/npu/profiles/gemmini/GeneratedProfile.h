@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "npu/profiles/gemmini/Isa.h"
+#include "npu/profiles/gemmini/LocalPortRequests.h"
 #include "npu/runtime/DeviceFactory.h"
 
 namespace diollama::npu::gemmini
@@ -274,15 +275,15 @@ struct GeneratedProfile
     std::vector<BankStage> spad_read, spad_write, acc_read, acc_write;
     /* Registers behind the banks' read ports, on a store's way; on the array's they are stages. */
     uint32_t spad_read_latency = 0;
-    bool spad_split_ports = false;                  /* a bank reads and writes in one cycle */
     bool spad_interleaved = false;                  /* DIM rows a bank, in turn, not one bank after another */
     /* The rows of each bank, one after another, for banks that are not alike; empty for the base's. A memory
      * has as many rows as ever, so no program sees how they are divided. */
     std::vector<uint32_t> spad_banks, acc_banks;
     /* Or the bank of every row, as runs of rows: where each starts, and its bank. */
     std::vector<std::pair<uint32_t, uint32_t>> spad_rows, acc_rows;
-    /* The ports of each scratchpad bank: 1 to read or write in a cycle, 2 for both. Empty: spad_split_ports. */
-    std::vector<uint8_t> spad_ports;
+    /* Of each scratchpad bank, the port that A, B, D and what writes are on. Those on one port wait for
+     * one another. Empty: a bank has one port, for all of them. */
+    std::vector<SpadWires> spad_wires;
     /* LOOP_WS puts B into the other half of the scratchpad than its A. Programs keep an operand from one
      * loop to the next by naming halves, so each still has two, and only which pair makes a loop changes. */
     bool loop_ws_apart = false;

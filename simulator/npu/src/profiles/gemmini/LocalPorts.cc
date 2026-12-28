@@ -25,12 +25,13 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
             int(spad_bank(a.row + uint64_t(row) * (i ? 1 : reads.a_stride)));
         fire[i] = s.sent < reads.rows && !(reads.held[i] && row < s.tile.rows) &&
             (row >= s.tile.rows || a.garbage || a.is_acc ||
-             sp_writes_.probe({now, spad(bank[i]), PortAccess::Read, a.row}));
+             sp_writes_.probe({now, spad(bank[i], i), PortAccess::Read, a.row}));
     }
     for (unsigned i = 0; i < 3; ++i)
         for (unsigned j = 0; j < 3; ++j)
             if (mesh[i].sent > mesh[j].sent ||
-                (j < i && bank[i] >= 0 && bank[i] == bank[j] && mesh[i].sent == mesh[j].sent))
+                (j < i && bank[i] >= 0 && bank[i] == bank[j] && mesh[i].sent == mesh[j].sent &&
+                 (bank[i] == INT_MAX || spad(bank[i], i) == spad(bank[j], j))))
                 fire[i] = false;
     if (shared_) {
         reads_.expire(now);
@@ -46,7 +47,7 @@ std::array<bool, 3> LocalPorts::mesh_grants(Tick now, const MeshReadSet &reads)
                 if (fire[i])
                     reads_.reserve({now, port, PortAccess::Read, addr});
             } else {
-                const runtime::Reservation request{now, spad(bank[i]), PortAccess::Read, uint32_t(addr)};
+                const runtime::Reservation request{now, spad(bank[i], i), PortAccess::Read, uint32_t(addr)};
                 fire[i] = memory_.probe(request);
                 if (fire[i])
                     reads_.reserve(request);
@@ -61,7 +62,7 @@ void LocalPorts::store_granted(Tick now, const StoreRead &read)
     if (read.acc_bank < 0 && read.sp_bank < 0)
         return;
     reads_.expire(now);
-    const auto port = read.acc_bank >= 0 ? acc(read.acc_bank) : spad(read.sp_bank);
+    const auto port = read.acc_bank >= 0 ? acc(read.acc_bank) : spad(read.sp_bank, ReadA);
     reads_.reserve({now, port, PortAccess::Read, read.row});
 }
 
@@ -78,7 +79,7 @@ bool LocalPorts::read_acc(Tick now, uint32_t row)
 
 bool LocalPorts::read_spad(Tick now, uint32_t row)
 {
-    const runtime::Reservation request{now, spad(spad_bank(row)), PortAccess::Read, row};
+    const runtime::Reservation request{now, spad(spad_bank(row), ReadA), PortAccess::Read, row};
     sp_writes_.expire(now);
     reads_.expire(now);
     memory_.expire(now);
@@ -102,7 +103,7 @@ bool LocalPorts::write_acc(Tick now, uint32_t row, bool accumulate)
 
 bool LocalPorts::write_spad(Tick now, uint32_t row)
 {
-    const runtime::Reservation request{now, spad(spad_bank(row)), PortAccess::Write, row};
+    const runtime::Reservation request{now, spad(spad_bank(row), Writes), PortAccess::Write, row};
     sp_writes_.expire(now);
     reads_.expire(now);
     memory_.expire(now);
@@ -121,7 +122,7 @@ bool LocalPorts::store_read_blocked(Tick now, const StoreRead &read, const Store
         held.acc_held || held.sp_held >= held.sp_read_delay + 1)
         return true;
     if (shared_ && read.sp_bank >= 0 &&
-        !memory_.probe({now, spad(read.sp_bank), PortAccess::Read, read.row}))
+        !memory_.probe({now, spad(read.sp_bank, ReadA), PortAccess::Read, read.row}))
         return true;
     if (read.acc_bank < 0)
         return false;
@@ -155,7 +156,7 @@ Tick LocalPorts::reserve_dma_writes(Tick now, const Request &request)
                     const uint32_t sub = x.pixel_repeats - 1 - j;
                     if (addr >= floor + sub)
                         sp_writes_.reserve({start + (b * repeats + i) * step + j * period_,
-                            spad(spad_bank(addr - sub)), PortAccess::Write, uint32_t(addr - sub)});
+                            spad(spad_bank(addr - sub), Writes), PortAccess::Write, uint32_t(addr - sub)});
                 }
             }
     } else {
