@@ -218,7 +218,7 @@ struct Oracle {
         };
         auto check = [&](const Transaction &out) {
             Row actual{};
-            r.dev().mem_.read_spad(out.destination, actual.data(), false);
+            r.dev().mem_.read_spad(out.destination, actual.data(), LocalMemory::Cells);
             CHECK(std::equal(actual.begin(), actual.end(), out.payload.begin()));
             CHECK(out.last == (r.memory_done == tick));
         };
@@ -242,7 +242,7 @@ struct Oracle {
                 CHECK(shifted == s.rows && r.mesh_done == done);
                 for (const auto &out : landing) {
                     Row actual{};
-                    r.dev().mem_.read_acc(out.destination, actual.data(), false);
+                    r.dev().mem_.read_acc(out.destination, actual.data(), LocalMemory::Cells);
                     CHECK(std::equal(actual.begin(), actual.end(), out.payload.begin()));
                 }
             }

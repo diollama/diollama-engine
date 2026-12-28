@@ -528,7 +528,7 @@ static std::string run(const Program &program, const char *mode, bool order,
         const unsigned width = program.config.input_bits / 8;
         std::vector<uint8_t> data(6 * 16 * 16 * width);
         for (std::size_t i = 0; i < data.size(); ++i)
-            data[i] = uint8_t(int64_t(i / width * 5 % 7) - 3 >> (8 * (i % width)));
+            data[i] = uint8_t((int64_t(i / width * 5 % 7) - 3) >> (8 * (i % width)));
         host.write_bytes(0x100000, data);
         host.write_bytes(0x200000, data);
     }

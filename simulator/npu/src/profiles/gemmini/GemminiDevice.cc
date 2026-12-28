@@ -117,38 +117,33 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
             throw std::invalid_argument(additions_->pe->unit + ": a pass cannot end before it starts");
     }
 
-    if (additions_ && additions_->accumulate)
-        mem_.set_accumulate([block = &*additions_->accumulate, row = std::vector<int64_t>(config_.dim)](
-                                int64_t *stored, const int64_t *values, uint32_t count) mutable {
-            std::copy_n(values, count, row.begin());
-            if (const char *reason = block->apply({row.data(), stored, count, 0, false}))
-                throw std::logic_error(reason);
-            std::copy_n(row.begin(), count, stored);
-        });
-
     if (additions_) {
         const auto path = [](const std::vector<BankStage> &stages, auto bank_of) -> LocalMemory::Path {
             if (stages.empty())
                 return {};
-            return [&stages, bank_of](uint64_t row, int64_t *values, uint32_t count) {
+            return [&stages, bank_of](uint64_t row, int64_t *values, uint32_t count, int user) {
                 for (const auto &stage : stages)
-                    if (stage.serves(bank_of(row)))
+                    if (stage.serves(bank_of(row), unsigned(user)))
                         if (const char *reason = stage.apply({values, nullptr, count, 0, false}))
                             throw std::logic_error(reason);
             };
         };
         const auto spad = [this](uint64_t row) { return local_ports_.spad_bank(row); };
         const auto acc = [this](uint64_t row) { return local_ports_.acc_banks().of(row); };
-        auto keep = path(additions_->acc_write, acc);
-        if (const auto bits = additions_->accumulator_bits)
-            keep = [bits, before = std::move(keep)](uint64_t row, int64_t *values, uint32_t count) {
-                if (before)
-                    before(row, values, count);
-                for (uint32_t i = 0; i < count; ++i)
-                    values[i] = wrap_signed(values[i], bits);
+        LocalMemory::Keep keep;
+        if (!additions_->acc_write.empty())
+            keep = [&stages = additions_->acc_write, acc](uint64_t row, int64_t *values, const int64_t *stored,
+                                                          uint32_t count, bool accumulate) {
+                const auto found = std::find_if(stages.begin(), stages.end(),
+                                                [bank = acc(row)](const auto &stage) { return stage.serves(bank, Writes); });
+                if (found == stages.end())
+                    return false;
+                if (const char *reason = found->apply({values, stored, count, 0, false, accumulate}))
+                    throw std::logic_error(reason);
+                return true;
             };
         mem_.set_paths({path(additions_->spad_read, spad), path(additions_->spad_write, spad),
-                        path(additions_->acc_read, acc), keep});
+                        path(additions_->acc_read, acc), std::move(keep), additions_->accumulator_bits});
     }
 
     const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;

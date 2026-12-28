@@ -33,14 +33,14 @@ static const char *output(const BlockRow &row)
 static const char *sum(const BlockRow &row)
 {
     CHECK(row.stored);
-    for (uint32_t i = 0; i < row.lanes; ++i)
+    for (uint32_t i = 0; row.accumulate && i < row.lanes; ++i)
         row.payload[i] = int32_t(uint32_t(row.payload[i]) + uint32_t(row.stored[i]));
     return nullptr;
 }
 
 static const char *largest(const BlockRow &row)
 {
-    for (uint32_t i = 0; i < row.lanes; ++i)
+    for (uint32_t i = 0; row.accumulate && i < row.lanes; ++i)
         row.payload[i] = std::max(row.payload[i], row.stored[i]);
     return nullptr;
 }
@@ -112,7 +112,7 @@ int main()
     same.units = {"Load_scale", "Output_scale", "Accumulate"};
     same.load_scale = Block{"Load_scale", 0, load};
     same.output_scale = Block{"Output_scale", 0, output};
-    same.accumulate = Block{"Accumulate", 0, sum};
+    same.acc_write.push_back({"Accumulate", sum});
     for (const uint32_t in : {HALF, ONE_F})
         for (const uint32_t out : {SMALL, ONE_F})
             for (const bool relu : {false, true}) {
@@ -134,7 +134,7 @@ int main()
 
     design = {};
     design.units = {"Own"};
-    design.accumulate = Block{"Own", 0, largest};
+    design.acc_write.push_back({"Own", largest});
     const auto kept = run(&design, ONE_F, SMALL, false);
     unsigned less = 0;
     for (unsigned i = 0; i < DIM * DIM; ++i)
@@ -153,7 +153,7 @@ int main()
     design.units = {"Own"};
     design.load_scale = Block{"Own", 0, refused};
     CHECK(run(&design, ONE_F, SMALL, false).faults);
-    for (auto change : {+[](GeneratedProfile &d) { d.accumulate = Block{"Own", 1, sum}; },
+    for (auto change : {+[](GeneratedProfile &d) { d.acc_write.push_back({"Nobody", sum}); },
                         +[](GeneratedProfile &d) { d.load_scale = Block{"Own", 2, load}; },
                         +[](GeneratedProfile &d) { d.output_scale = Block{"Nobody", 0, output}; }}) {
         GeneratedProfile wrong;

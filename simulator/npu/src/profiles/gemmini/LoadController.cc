@@ -140,7 +140,7 @@ const char *LoadController::apply_mvin(const Slot &unit, const NpuConfig &config
                 for (uint32_t p = unit.cur.pixel_repeats; p-- > 0;) {
                     if (p > row - floor)
                         continue;
-                    mem.read_spad(row - p, packed.data(), false);   /* staging, not a port read */
+                    mem.read_spad(row - p, packed.data(), LocalMemory::Cells);   /* staging, not a port read */
                     std::copy_n(src, count, packed.data() + p * count);
                     mem.enter_spad(row - p, packed.data() + p * count, count);
                     mem.write_spad(row - p, packed.data(), dim, false);

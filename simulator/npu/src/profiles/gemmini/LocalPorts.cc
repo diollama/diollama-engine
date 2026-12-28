@@ -62,7 +62,7 @@ void LocalPorts::store_granted(Tick now, const StoreRead &read)
     if (read.acc_bank < 0 && read.sp_bank < 0)
         return;
     reads_.expire(now);
-    const auto port = read.acc_bank >= 0 ? acc(read.acc_bank) : spad(read.sp_bank, ReadA);
+    const auto port = read.acc_bank >= 0 ? acc(read.acc_bank) : spad(read.sp_bank, Stores);
     reads_.reserve({now, port, PortAccess::Read, read.row});
 }
 
@@ -122,7 +122,7 @@ bool LocalPorts::store_read_blocked(Tick now, const StoreRead &read, const Store
         held.acc_held || held.sp_held >= held.sp_read_delay + 1)
         return true;
     if (shared_ && read.sp_bank >= 0 &&
-        !memory_.probe({now, spad(read.sp_bank, ReadA), PortAccess::Read, read.row}))
+        !memory_.probe({now, spad(read.sp_bank, Stores), PortAccess::Read, read.row}))
         return true;
     if (read.acc_bank < 0)
         return false;

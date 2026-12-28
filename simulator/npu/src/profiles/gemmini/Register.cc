@@ -181,7 +181,7 @@ void register_generated(DeviceFactory &factory, const std::string &digest,
 
     if (additions.pe && (!additions.pe->apply || !additions.pe->chains || !additions.units.count(additions.pe->unit)))
         throw std::invalid_argument("invalid PE operation: " + additions.pe->unit);
-    for (const auto *block : {&additions.load_scale, &additions.output_scale, &additions.accumulate, &additions.pool,
+    for (const auto *block : {&additions.load_scale, &additions.output_scale, &additions.pool,
                               &additions.transposer})
         if (*block && (!(*block)->apply || !additions.units.count((*block)->unit) ||
                        ((*block)->latency && block != &additions.output_scale)))

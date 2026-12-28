@@ -21,12 +21,13 @@ inline std::set<ProfileEdge> insertion_edges()
             {"acc.read", "dma.write_full"}, {"store.out", "dma.write"},
             /* pe: from the partial sum of the PE above to the one below. */
             {"pe.partial", "pe.sum"},
-            /* Inside blocks of the base: load_scale, output_scale and accumulate. */
-            {"load.row", "load.scaled"}, {"output.row", "output.scaled"}, {"sum.row", "sum.out"},
+            /* Inside blocks of the base: load_scale and output_scale. */
+            {"load.row", "load.scaled"}, {"output.row", "output.scaled"},
             {"pool.row", "pool.out"}, {"transposer.row", "transposer.out"},
-            /* Between the cells of a bank and its ports: spad_read, spad_write, acc_read, acc_write. */
-            {"spad.cells", "spad.out"}, {"spad.in", "spad.kept"},
-            {"acc.cells", "acc.out"}, {"acc.in", "acc.kept"}};
+            /* Between the cells of a bank and what uses it: spad_write and acc_write, spad_read and acc_read by user. */
+            {"spad.in", "spad.kept"}, {"spad.cells", "spad.a"}, {"spad.cells", "spad.b"},
+            {"spad.cells", "spad.d"}, {"spad.cells", "spad.store"},
+            {"acc.in", "acc.kept"}, {"acc.cells", "acc.array"}, {"acc.cells", "acc.store"}};
 }
 
 /* Bits of a command's two operands. */
@@ -171,10 +172,11 @@ struct PeStage
 struct BlockRow
 {
     int64_t       *payload;     /* the row that enters, and what leaves          */
-    const int64_t *stored;      /* accumulate: the row that is there; pool: the result so far; else null */
+    const int64_t *stored;      /* acc_write: the row that is there; pool: the result so far; else null */
     uint32_t       lanes;
     uint32_t       scale_bits;  /* the scale the command set, 1.0 by default     */
     bool           relu;        /* output_scale: CONFIG asks for the activation  */
+    bool           accumulate = false;   /* acc_write: the command adds to what is there */
 };
 
 /* What a block of the base computes, instead of its own function. The block keeps its place and
@@ -187,15 +189,18 @@ struct Block
     const char *(*apply)(const BlockRow &) = nullptr;
 };
 
-/* What a row passes between the cells of a bank and its port. The sum of an accumulating write
- * is made of the cells and is in front of @acc_write, so it passes neither path twice. */
+/* What a row passes between the cells of a bank and what uses it. */
 struct BankStage
 {
     std::string unit;
     const char *(*apply)(const BlockRow &) = nullptr;   /* may not refuse a row */
     uint64_t banks = ~uint64_t{0};                      /* bit n: bank n; all ones: every bank */
+    uint32_t users = ~uint32_t{0};                      /* bit n: BankUser n, of a read */
 
-    bool serves(uint64_t bank) const { return !~banks || (bank < 64 && banks >> bank & 1); }
+    bool serves(uint64_t bank, unsigned user) const
+    {
+        return (!~banks || (bank < 64 && banks >> bank & 1)) && (users >> user & 1);
+    }
 };
 
 /* Cycles a row of @dim elements occupies something that takes @rate a cycle. */
@@ -264,15 +269,16 @@ struct GeneratedProfile
     std::optional<Block> load_scale;
     /* Rows of the accumulator on their way out at the input width: activation, scale, clip. */
     std::optional<Block> output_scale;
-    /* An accumulating write: the row that comes and the one that is there. No latency. */
-    std::optional<Block> accumulate;
     /* MVOUT with pooling: a further sample of a window and the result so far, which the first
      * sample starts. No latency. */
     std::optional<Block> pool;
     /* Rows of DIM elements, padding too, where the transposer takes them. WS: A or D when they are
      * transposed; OS: A unless it is, and a transposed B. No latency: it holds a tile anyway. */
     std::optional<Block> transposer;
-    std::vector<BankStage> spad_read, spad_write, acc_read, acc_write;
+    std::vector<BankStage> spad_read, spad_write, acc_read;
+    /* What a bank of the accumulator keeps of the row that comes, of the one that is there and of whether the
+     * command accumulates: the first that serves a bank is all its writes do. */
+    std::vector<BankStage> acc_write;
     /* Registers behind the banks' read ports, on a store's way; on the array's they are stages. */
     uint32_t spad_read_latency = 0;
     bool spad_interleaved = false;                  /* DIM rows a bank, in turn, not one bank after another */

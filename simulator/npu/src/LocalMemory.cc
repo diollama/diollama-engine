@@ -135,14 +135,14 @@ bool LocalMemory::fits_element(int64_t value, uint32_t bits) const noexcept
     return value >= 0 && value < (int64_t{1} << bits);
 }
 
-void LocalMemory::read_spad(uint64_t row, int64_t *out, bool count) const
+void LocalMemory::read_spad(uint64_t row, int64_t *out, int user) const
 {
     check_row(row, spad_rows_);
-    accesses_.spad_reads += count;
+    accesses_.spad_reads += user != Cells;
     unpack_elements(&spad_[row * spad_row_bytes_], out, dim_, input_bits_,
                     precision_ == Precision::Int8);
-    if (count && paths_.spad_read)
-        paths_.spad_read(row, out, dim_);
+    if (user != Cells && paths_.spad_read)
+        paths_.spad_read(row, out, dim_, user);
 }
 
 void LocalMemory::write_spad(uint64_t row, const int64_t *values, uint32_t count, bool port)
@@ -163,13 +163,13 @@ void LocalMemory::write_spad(uint64_t row, const int64_t *values, uint32_t count
     ++accesses_.spad_writes;
 }
 
-void LocalMemory::read_acc(uint64_t row, int64_t *out, bool count) const
+void LocalMemory::read_acc(uint64_t row, int64_t *out, int user) const
 {
     check_row(row, acc_rows_);
-    accesses_.acc_reads += count;
+    accesses_.acc_reads += user != Cells;
     std::copy_n(&acc_[row * dim_], dim_, out);
-    if (count && paths_.acc_read)
-        paths_.acc_read(row, out, dim_);
+    if (user != Cells && paths_.acc_read)
+        paths_.acc_read(row, out, dim_, user);
 }
 
 void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
@@ -181,42 +181,33 @@ void LocalMemory::write_acc(uint64_t row, const int64_t *values, uint32_t count,
     ++accesses_.acc_writes;
 
     int64_t *stored = &acc_[row * dim_];
-    const auto keep = [&] {
-        if (paths_.acc_write)
-            paths_.acc_write(row, stored, count);
-        if (!std::all_of(stored, stored + count, [this](int64_t v) { return fits_element(v, acc_bits_); }))
+    const auto fits = [&](const int64_t *row_values) {
+        if (!std::all_of(row_values, row_values + count, [this](int64_t v) { return fits_element(v, acc_bits_); }))
             throw std::logic_error("ACC value exceeds accumulator width");
     };
-    if (accumulate && accumulate_) {
-        accumulate_(stored, values, count);
-        return keep();
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!fits_element(values[i], acc_bits_))
-            throw std::logic_error("ACC value exceeds accumulator width");
-        if (!accumulate) {
-            stored[i] = values[i];
-            continue;
+    fits(values);
+    kept_.assign(values, values + count);
+    if (!(paths_.acc_write && paths_.acc_write(row, kept_.data(), stored, count, accumulate)) && accumulate)
+        for (uint32_t i = 0; i < count; ++i) {
+            if (precision_.is_float()) {
+                kept_[i] = add(precision_, static_cast<uint32_t>(stored[i]), static_cast<uint32_t>(values[i]));
+                continue;
+            }
+            /* Both operands fit acc_bits_ <= 64; add without host overflow. */
+            int64_t sum;
+            if (__builtin_add_overflow(stored[i], values[i], &sum))
+                sum = values[i] < 0 ? INT64_MIN : INT64_MAX;   /* only at 64 bits */
+            kept_[i] = policy_ == AccumulatePolicy::Wrap
+                           ? wrap_signed(static_cast<int64_t>(static_cast<uint64_t>(stored[i]) +
+                                                              static_cast<uint64_t>(values[i])), acc_bits_)
+                           : saturate_signed(sum, acc_bits_);
         }
-        if (precision_.is_float()) {
-            stored[i] = add(precision_, static_cast<uint32_t>(stored[i]),
-                            static_cast<uint32_t>(values[i]));
-            continue;
-        }
-
-        /* Both operands fit acc_bits_ <= 64; add without host overflow. */
-        int64_t sum;
-        if (__builtin_add_overflow(stored[i], values[i], &sum))
-            sum = values[i] < 0 ? INT64_MIN : INT64_MAX;   /* only at 64 bits */
-
-        stored[i] = policy_ == AccumulatePolicy::Wrap
-                        ? wrap_signed(static_cast<int64_t>(static_cast<uint64_t>(stored[i]) +
-                                                           static_cast<uint64_t>(values[i])),
-                                      acc_bits_)
-                        : saturate_signed(sum, acc_bits_);
-    }
+    if (paths_.acc_bits)
+        for (auto &v : kept_)
+            v = wrap_signed(v, paths_.acc_bits);
     if (paths_.acc_write)
-        keep();
+        fits(kept_.data());
+    std::copy(kept_.begin(), kept_.end(), stored);
 }
 
 } /* namespace diollama::npu */

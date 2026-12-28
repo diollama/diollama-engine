@@ -138,7 +138,7 @@ static Tick exercise(const std::string &profile, int shift, Path path)
     const auto pass = trace.writes.size() / (add ? 2 : 1);   /* a short tile still takes the least pass */
     for (unsigned i = 0; i < rows; ++i) {
         int64_t row[16];
-        mem.read_acc(i, row, false);
+        mem.read_acc(i, row, LocalMemory::Cells);
         const auto expected = reference(values[i], active ? shift : 0);
         for (unsigned j = 0; j < 16; ++j)
             CHECK(row[j] == (i == j ? expected * (add ? 2 : 1) : 0));

@@ -31,6 +31,15 @@ static const char *pooled(const BlockRow &row)
     return nullptr;
 }
 
+/* What the base keeps: the row that comes, on top of the one that is there if the command says so. */
+static const char *kept(const BlockRow &row)
+{
+    CHECK(row.stored);
+    for (uint32_t i = 0; row.accumulate && i < row.lanes; ++i)
+        row.payload[i] = int32_t(uint32_t(row.payload[i]) + uint32_t(row.stored[i]));
+    return nullptr;
+}
+
 static const char *held(const StageRow &) { return nullptr; }
 
 struct Trace final : TraceSink
@@ -107,8 +116,9 @@ int main()
     base.units = {"Own"};
     base.pool = Block{"Own", 0, pooled<false>};
     base.transposer = Block{"Own", 0, same};
-    for (auto *path : {&base.spad_read, &base.spad_write, &base.acc_read, &base.acc_write})
+    for (auto *path : {&base.spad_read, &base.spad_write, &base.acc_read})
         path->push_back({"Own", same});
+    base.acc_write.push_back({"Own", kept});
     for (const auto &f : flows) {
         const auto was = run(nullptr, f.ws, f.a, f.b), now = run(&base, f.ws, f.a, f.b);
         CHECK(was.bytes == now.bytes);
@@ -129,6 +139,19 @@ int main()
         }
         CHECK(!std::equal(now.bytes.begin(), now.bytes.begin() + DIM * DIM, was.bytes.begin()));   /* the weights */
         CHECK(now.trace.events == was.trace.events);
+    }
+    /* Each user of a bank has a way of its own: what the store reads of bank 1 is changed, and the weights are not. */
+    {
+        GeneratedProfile design;
+        design.units = {"Own"};
+        design.spad_read.push_back({"Own", more, 1u << 1, 1u << Stores});
+        const auto now = run(&design, true, false, false);
+        CHECK(std::equal(now.bytes.begin(), now.bytes.begin() + DIM * DIM, was.bytes.begin()));
+        CHECK(!std::equal(now.bytes.begin() + 2 * DIM * DIM, now.bytes.begin() + 3 * DIM * DIM, was.bytes.begin() + 2 * DIM * DIM));
+        design.spad_read[0].users = 1u << ReadA | 1u << ReadB | 1u << ReadD;
+        const auto other = run(&design, true, false, false);
+        CHECK(!std::equal(other.bytes.begin(), other.bytes.begin() + DIM * DIM, was.bytes.begin()));
+        CHECK(std::equal(other.bytes.begin() + DIM * DIM, other.bytes.end(), was.bytes.begin() + DIM * DIM));
     }
     for (const bool write : {false, true}) {
         GeneratedProfile design;

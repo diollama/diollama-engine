@@ -176,7 +176,7 @@ std::vector<uint32_t> ExecuteController::input_busy(unsigned port, const MatrixO
         return {};
     std::vector<int64_t> row(config_.dim);
     const uint32_t i = port == 2 ? tile.rows - 1 - index : index;
-    mem_.read_spad((tile.address.row + uint64_t(i) * (port ? 1 : exec_.a_stride)) % mem_.spad_rows(), row.data(), false);
+    mem_.read_spad((tile.address.row + uint64_t(i) * (port ? 1 : exec_.a_stride)) % mem_.spad_rows(), row.data(), LocalMemory::Cells);
     std::vector<uint32_t> busy;
     timed_[port].apply(taken, {row.data(), tile.cols, false, 0, 0, index}, &busy);
     return busy;
@@ -219,7 +219,7 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
         if (m.address.is_acc) {
             /* EX always requests the small result, even with read_full set.
              * AccumulatorScale: activation, EX fp32 scale/RNE, input clip. */
-            mem_.read_acc(address % mem_.acc_rows(), row.data());
+            mem_.read_acc(address % mem_.acc_rows(), row.data(), int(port));
             if (scale_) {
                 if (const char *reason = scale_->apply({row.data(), nullptr, dim, exec_.scale_bits,
                                                         exec_.activation == 1})) {
@@ -235,7 +235,7 @@ bool ExecuteController::read_tile(const Fault &fault, MatrixOperand m, bool tran
                 scale_row(row, exec_.scale_bits, config_.input_bits);
             }
         } else {
-            mem_.read_spad(address % mem_.spad_rows(), row.data());
+            mem_.read_spad(address % mem_.spad_rows(), row.data(), int(port));
             if (const char *reason = inputs_[port].apply(stages, {row.data(), m.cols, false, 0, 0, index})) {
                 fault(reason);
                 return false;

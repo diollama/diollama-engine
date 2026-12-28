@@ -86,9 +86,9 @@ const char *StoreController::start_mvout(Slot &unit, const FootprintContext &ctx
     auto read_block = [&](uint64_t offset, uint32_t lanes) {
         const uint64_t row = src.address.row + offset;
         if (!from_acc)
-            ctx.mem.read_spad(row, block.data());
+            ctx.mem.read_spad(row, block.data(), Stores);
         else {
-            ctx.mem.read_acc(row, block.data());
+            ctx.mem.read_acc(row, block.data(), Stores);
             if (!full && scale_) {
                 const char *refused = scale_->apply({block.data(), nullptr, dim, scale_bits, st.activation == 1});
                 reason = reason ? reason : refused;

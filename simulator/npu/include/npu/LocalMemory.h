@@ -94,15 +94,18 @@ public:
     };
     const Accesses &accesses() const noexcept { return accesses_; }
 
-    /* Read all dim() elements of SPAD @row into @out. */
-    void read_spad(uint64_t row, int64_t *out, bool count = true) const;
+    /* The cells alone: no port is used, nothing is counted, and the row passes nothing. */
+    static constexpr int Cells = -1;
+
+    /* Read all dim() elements of SPAD @row into @out, for @user of the bank. */
+    void read_spad(uint64_t row, int64_t *out, int user = 0) const;
 
     /* Write columns [0, @count) of SPAD @row; other columns keep their value. @port = false:
      * what is new in it has passed the write path already. */
     void write_spad(uint64_t row, const int64_t *values, uint32_t count, bool port = true);
 
-    /* Read all dim() elements of ACC @row into @out. */
-    void read_acc(uint64_t row, int64_t *out, bool count = true) const;
+    /* Read all dim() elements of ACC @row into @out, for @user of the bank. */
+    void read_acc(uint64_t row, int64_t *out, int user = 0) const;
 
     /*
      * Write columns [0, @count) of ACC @row. With @accumulate, each value is
@@ -111,15 +114,15 @@ public:
     void write_acc(uint64_t row, const int64_t *values, uint32_t count,
                    bool accumulate);
 
-    /* What an accumulating write makes of @values and the row that is there, instead of their sum. */
-    using Accumulate = std::function<void(int64_t *stored, const int64_t *values, uint32_t count)>;
-    void set_accumulate(Accumulate accumulate) { accumulate_ = std::move(accumulate); }
-
     /* What rows pass between the ports and the cells. Model-only accesses pass nothing. */
-    using Path = std::function<void(uint64_t row, int64_t *values, uint32_t count)>;
+    using Path = std::function<void(uint64_t row, int64_t *values, uint32_t count, int user)>;
+    /* What the cells of ACC @row keep, in place of @values; false where it is what the base keeps. */
+    using Keep = std::function<bool(uint64_t row, int64_t *values, const int64_t *stored, uint32_t count, bool accumulate)>;
     struct Paths
     {
-        Path spad_read, spad_write, acc_read, acc_write;
+        Path spad_read, spad_write, acc_read;
+        Keep acc_write;
+        uint32_t acc_bits = 0;   /* ACC cells of fewer bits than the wires, or 0 */
     };
     void set_paths(Paths paths) { paths_ = std::move(paths); }
     /* Take @values through the write path to SPAD @row, for a caller that merges them into the
@@ -127,7 +130,7 @@ public:
     void enter_spad(uint64_t row, int64_t *values, uint32_t count) const
     {
         if (paths_.spad_write)
-            paths_.spad_write(row, values, count);
+            paths_.spad_write(row, values, count, 0);
     }
 
 private:
@@ -143,10 +146,10 @@ private:
     uint64_t             acc_rows_;
     std::size_t          spad_row_bytes_;
     AccumulatePolicy     policy_;
-    Accumulate           accumulate_;
     Paths                paths_;
     std::vector<uint8_t> spad_;   /* spad_rows_ * spad_row_bytes_ bytes */
     std::vector<int64_t> acc_;    /* acc_rows_ * dim_ values            */
+    std::vector<int64_t> kept_;   /* a row on its way into acc_         */
     mutable Accesses     accesses_;
 };
 

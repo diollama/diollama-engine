@@ -3113,7 +3113,7 @@ static void mesh_inputs()
             const bool bias = port == (ws ? 1u : 2u);
             for (unsigned i = 0; i < 2; ++i) {
                 int64_t result[16];
-                r.device.local_memory().read_acc(i, result, false);
+                r.device.local_memory().read_acc(i, result, LocalMemory::Cells);
                 for (unsigned j = 0; j < 4; ++j)
                     CHECK(result[j] == (negate && !bias ? -1 : 1) * product[i][j] +
                                        (negate && bias ? -1 : 1) * d[i][j]);
@@ -3226,7 +3226,7 @@ static void mesh_writeback()
                 CHECK(event_tick(rec, pre + 1, Stage::Retired) < tick);
                 CHECK(event_tick(rec, pre + 2, Stage::Retired) == tick);
                 int64_t row[16];
-                mem.read_acc(16, row, false);
+                mem.read_acc(16, row, LocalMemory::Cells);
                 CHECK(row[0] == 9);
             }
             CHECK(load(r.host, 0x2000, 4, 1, 1, 4) == Matrix{{os ? 12 : 9}});

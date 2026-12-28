@@ -89,7 +89,7 @@ const char *stage_0(const StageRow &row)
 
 void check(const NpuConfig &geometry)
 {
-    if (geometry.dim != DIM || geometry.precision != Precision::Int8)
+    if (geometry.dim != DIM || geometry.is_float() || geometry.input_bits != 8 || geometry.accumulator_bits != 32)
         throw std::invalid_argument("gemmini@c0ebb5d9a9ec83692c51a8c242225b3ae869f90942648e432ee1b462ecc4ada4 is compiled for DIM 16, int8");
 }
 
