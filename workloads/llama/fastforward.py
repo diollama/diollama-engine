@@ -66,7 +66,7 @@ def precision_code(name):
     if name in usual:
         return usual[name]
     bits = {"fp32": (8, 24), "fp16": (5, 11), "bf16": (8, 8)}
-    types = [bits.get(part) or tuple(map(int, part[2:].split("."))) for part in name.split(":")]
+    types = [bits.get(part) or tuple(map(int, part[2:].split("_"))) for part in name.split(":")]
     return sum((exponent << 8 | significand) << 16 * at for at, (exponent, significand) in enumerate(types))
 
 

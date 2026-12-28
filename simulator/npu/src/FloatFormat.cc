@@ -154,13 +154,13 @@ FpResult<uint32_t> fp32_mul(uint32_t a, uint32_t b)
     return {f32_mul({a}, {b}).v, non_finite(a) || non_finite(b)};
 }
 
-FpResult<int8_t> fp32_to_int8_sat(uint32_t bits)
+FpResult<int32_t> fp32_to_int_sat(uint32_t bits, uint32_t width)
 {
     FloatScope scope;
     if ((bits & 0x7fffffff) > 0x7f800000)
         return {0, true};
-    const auto rounded = f32_to_i32({bits}, softfloat_round_near_even, false);
-    return {static_cast<int8_t>(std::clamp<int_fast32_t>(rounded, -128, 127)),
-            non_finite(bits)};
+    const int64_t most = (int64_t(1) << (width - 1)) - 1;
+    const int64_t rounded = f32_to_i32({bits}, softfloat_round_near_even, false);
+    return {int32_t(std::clamp(rounded, -most - 1, most)), non_finite(bits)};
 }
 }

@@ -29,7 +29,7 @@ int main()
     };
 
     using F = FpResult<uint32_t>;
-    using I = FpResult<int8_t>;
+    using I = FpResult<int32_t>;
     auto convert = [&](const char *name, int32_t x, uint32_t expected) {
         check(name, F{expected, false}, [=] { return F{int32_to_fp32(x), false}; });
     };
@@ -46,14 +46,17 @@ int main()
     check("zero times infinity", F{0x7fc00000, true}, [] { return fp32_mul(0, 0x7f800000); });
     check("signaling NaN", F{0x7fc00000, true}, [] { return fp32_mul(0xff800001, 0x3f800000); });
 
-    check("2.5", I{2, false}, [] { return fp32_to_int8_sat(0x40200000); });
-    check("-3.5", I{-4, false}, [] { return fp32_to_int8_sat(0xc0600000); });
-    check("127.5", I{127, false}, [] { return fp32_to_int8_sat(0x42ff0000); });
-    check("-127.5", I{-128, false}, [] { return fp32_to_int8_sat(0xc2ff0000); });
-    check("maximum finite", I{127, false}, [] { return fp32_to_int8_sat(0x7f7fffff); });
-    check("minimum finite", I{-128, false}, [] { return fp32_to_int8_sat(0xff7fffff); });
-    check("+infinity", I{127, true}, [] { return fp32_to_int8_sat(0x7f800000); });
-    check("-infinity", I{-128, true}, [] { return fp32_to_int8_sat(0xff800000); });
-    check("quiet NaN", I{0, true}, [] { return fp32_to_int8_sat(0xffc00001); });
+    check("2.5", I{2, false}, [] { return fp32_to_int_sat(0x40200000, 8); });
+    check("-3.5", I{-4, false}, [] { return fp32_to_int_sat(0xc0600000, 8); });
+    check("127.5", I{127, false}, [] { return fp32_to_int_sat(0x42ff0000, 8); });
+    check("-127.5", I{-128, false}, [] { return fp32_to_int_sat(0xc2ff0000, 8); });
+    check("maximum finite", I{127, false}, [] { return fp32_to_int_sat(0x7f7fffff, 8); });
+    check("minimum finite", I{-128, false}, [] { return fp32_to_int_sat(0xff7fffff, 8); });
+    check("+infinity", I{127, true}, [] { return fp32_to_int_sat(0x7f800000, 8); });
+    check("-infinity", I{-128, true}, [] { return fp32_to_int_sat(0xff800000, 8); });
+    check("quiet NaN", I{0, true}, [] { return fp32_to_int_sat(0xffc00001, 8); });
+    check("16 bits", I{300, false}, [] { return fp32_to_int_sat(0x43960000, 16); });
+    check("16 bits at most", I{-32768, false}, [] { return fp32_to_int_sat(0xc7800100, 16); });
+    check("32 bits at most", I{INT32_MAX, false}, [] { return fp32_to_int_sat(0x4f000000, 32); });
     return failures ? 1 : 0;
 }

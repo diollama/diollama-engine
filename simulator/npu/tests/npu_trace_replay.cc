@@ -360,7 +360,26 @@ static std::vector<Program> golden_programs(const std::string &path)
 }
 
 /* Hand-written programs; addresses are in the low 8 MiB of memory. */
-static std::vector<Program> builtin_programs(bool order)
+/* A Gemmini with the element types after the last _ of builtin/tiles_ws_: fp16, fp5_11:fp8_16:fp32, or
+ * i16:i36:i64 for integers. */
+static NpuConfig with_types(const NpuConfig &base, const std::string &types)
+{
+    ProfileConfig options;
+    options.geometry = base;
+    options.geometry.dataflow = Dataflow::WeightStationary;
+    if (types[0] != 'i') {
+        options.precision = types;
+    } else if (unsigned in, out, acc; std::sscanf(types.c_str(), "i%u:i%u:i%u", &in, &out, &acc) == 3) {
+        options.geometry.input_bits = in;
+        options.geometry.array_output_bits = out;
+        options.geometry.accumulator_bits = acc;
+    }
+    options.geometry.dma_max_bytes = 128;   /* a row of the widest accumulator */
+    return DeviceFactory::instance().profile("gemmini").configure(options);
+}
+
+/* @types: of one more program of tiles, for a Gemmini that has them. */
+static std::vector<Program> builtin_programs(bool order, const std::string &types)
 {
     std::vector<Program> out;
     const NpuConfig d16 = int8_config(16, 4, 4096, 1024, 64);
@@ -377,27 +396,27 @@ static std::vector<Program> builtin_programs(bool order)
     };
 
     /* WS and OS tiles: A, B, D in SPAD, results to SPAD and ACC, both flips. */
-    auto tiles = [&](const char *name, bool ws, Precision fmt) {
-        Program p{name, d16, {}};
-        if (fmt != Precision::Int8) {
+    auto tiles = [&](const std::string &name, bool ws, Precision fmt, const NpuConfig *own = nullptr) {
+        Program p{name, own ? *own : d16, {}};
+        if (!own && fmt != Precision::Int8) {
             p.config.dataflow = Dataflow::WeightStationary;
             p.config.precision = fmt;
             p.config.input_bits = p.config.array_output_bits = fmt == Precision::Fp32 ? 32 : 16;
         }
-        const uint32_t stride = 16 * (p.config.input_bits / 8);
+        const uint32_t stride = 16 * (p.config.input_bits / 8), wide = 16 * (p.config.accumulator_bits / 8);
         const uint64_t one = fmt == Precision::Fp16 ? 0x3c00 : FP32_ONE;
         auto &c = p.commands;
         c.push_back(config_ex(ws));
         c.push_back(config_ld(0, stride, one));
         c.push_back(config_ld(1, stride, one));
-        c.push_back(config_ld(2, 64, one));
+        c.push_back(config_ld(2, wide, one));
         c.push_back(config_st(stride));
         for (uint32_t t = 0; t < 6; ++t) {
             const uint32_t a = 0x100 + 64 * t, b = 0x2000 + 64 * t, d = 0x4000 + 16 * t;
             const uint64_t offset = 16ull * stride * t;
             c.push_back({2, 0x100000 + offset, T(a, 16, 16)});
             c.push_back({1, 0x200000 + offset, T(b, 16, 16 - t)});
-            c.push_back({14, 0x300000 + 1024ull * t, T(acc_addr(16 * t), 16, 16)});
+            c.push_back({14, 0x300000 + 16ull * wide * t, T(acc_addr(16 * t), 16, 16)});
             c.push_back({6, T(b, 16, 16 - t), T(t % 2 ? d : acc_addr(16 * t, t % 3 == 0), 16, 16)});
             /* Nonzero FP inputs need defined weights on the first pass. */
             const bool flip = t % 2 || (t == 0 && p.config.is_float());
@@ -412,6 +431,10 @@ static std::vector<Program> builtin_programs(bool order)
         tiles("builtin/tiles_ws_fp16", true, Precision::Fp16);
         tiles("builtin/tiles_ws_bf16", true, Precision::Bf16);
         tiles("builtin/tiles_ws_fp32", true, Precision::Fp32);
+        if (!types.empty()) {
+            const NpuConfig own = with_types(d16, types);
+            tiles("builtin/tiles_ws_" + types, true, own.precision, &own);
+        }
         /* Select LD occupancy, then read it with a load outstanding. */
         out.push_back({"builtin/counter", d16,
                        {{126, 1ull << 31 | 1u << 12 | 8, 0, 5}, config_ld(0, 16),
@@ -492,12 +515,20 @@ static std::string run(const Program &program, const char *mode, bool order,
         /* The integer fill stops just before the tile operands. Seed both
          * inputs with 1.0 so the FP stores fingerprint nonzero results. */
         const auto fmt = program.config.precision;
-        const uint32_t bits = fmt == Precision::Fp16 ? 0x3c00 :
-                              fmt == Precision::Bf16 ? 0x3f80 : FP32_ONE;
+        const uint32_t bits = ((1u << (fmt.exponent - 1)) - 1) << (fmt.significand - 1);
         const unsigned width = program.config.input_bits / 8;
         std::vector<uint8_t> data(6 * 16 * 16 * width);
         for (std::size_t i = 0; i < data.size(); ++i)
             data[i] = uint8_t(bits >> (8 * (i % width)));
+        host.write_bytes(0x100000, data);
+        host.write_bytes(0x200000, data);
+    }
+    else if (program.config.input_bits != 8) {
+        /* As wide as the inputs are, and small: -3 to 3. */
+        const unsigned width = program.config.input_bits / 8;
+        std::vector<uint8_t> data(6 * 16 * 16 * width);
+        for (std::size_t i = 0; i < data.size(); ++i)
+            data[i] = uint8_t(int64_t(i / width * 5 % 7) - 3 >> (8 * (i % width)));
         host.write_bytes(0x100000, data);
         host.write_bytes(0x200000, data);
     }
@@ -574,7 +605,13 @@ int main(int argc, char **argv)
 
     try {
         register_generated(DeviceFactory::instance(), "empty", {});
-        std::vector<Program> programs = builtin_programs(order);
+        const std::string made = "builtin/tiles_ws_";
+        std::string types;
+        if (action == "--dump" && target.rfind(made, 0) == 0)
+            types = target.substr(made.size(), target.find('@') - made.size());
+        if (types == "fp16" || types == "bf16" || types == "fp32")
+            types.clear();   /* among the programs there are */
+        std::vector<Program> programs = builtin_programs(order, types);
         const bool with_golden = argc > 3;
         for (int i = 3; i < argc; ++i)
             for (auto &p : golden_programs(argv[i]))

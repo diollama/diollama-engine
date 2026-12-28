@@ -13,7 +13,7 @@ namespace diollama::npu::gemmini
 namespace
 {
 
-/* fp32, fp16, bf16, or fp<exponent bits>.<significand bits> as Chisel's Float(e, s) has them. */
+/* fp32, fp16, bf16, or fp<exponent bits>_<significand bits> as Chisel's Float(e, s) has them. */
 Precision float_type(std::string_view name)
 {
     if (name == "fp32")
@@ -25,15 +25,15 @@ Precision float_type(std::string_view name)
     const std::string text(name);
     unsigned exponent = 0, significand = 0;
     int read = 0;
-    if (std::sscanf(text.c_str(), "fp%2u.%2u%n", &exponent, &significand, &read) == 2 &&
+    if (std::sscanf(text.c_str(), "fp%2u_%2u%n", &exponent, &significand, &read) == 2 &&
         std::size_t(read) == text.size())
         return {uint8_t(exponent), uint8_t(significand)};
-    throw std::invalid_argument("precision must be int8, fp32, fp16, bf16 or fp<exponent>.<significand>, not '" +
+    throw std::invalid_argument("precision must be int8, fp32, fp16, bf16 or fp<exponent>_<significand>, not '" +
                                 text + "'");
 }
 
 /* int8, or the types of the inputs, the array's results and the accumulator, a colon between them.
- * The results are as the inputs and the accumulator is fp32 where they are left out. */
+ * The results are as the inputs and the accumulator is fp32 where they are left out. A float is as wide as it says. */
 void set_types(NpuConfig &c, std::string_view value)
 {
     if (value == "int8")
@@ -49,6 +49,9 @@ void set_types(NpuConfig &c, std::string_view value)
         c.array_output = float_type(names[1]);
     if (!names[2].empty())
         c.accumulator = float_type(names[2]);
+    c.input_bits = c.precision.bits();
+    c.array_output_bits = c.output_type().bits();
+    c.accumulator_bits = c.accumulator.bits();
 }
 
 NpuConfig configure(const ProfileConfig &options)

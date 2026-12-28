@@ -436,9 +436,21 @@ const Entry *ExecuteController::overlapping_preload(const Slot &unit, const Matr
         nullptr : &*p;
 }
 
-ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Tile &b, const Tile &d,
+ExecuteController::Tile ExecuteController::mesh_product(const Tile &given_a, const Tile &given_b, const Tile &given_d,
                                                 uint32_t output_rows) const
 {
+    /* Arithmetic.scala mac: both factors come to the type of the sum first, and what the sums start from is of it. */
+    const auto type = config_.output_type();
+    Tile typed[3];
+    const auto summed = [&](const Tile &from, Tile &to) -> const Tile & {
+        if (type == config_.precision)
+            return from;
+        to.resize(from.size());
+        std::transform(from.begin(), from.end(), to.begin(),
+                       [&](int64_t v) { return to_format(type, config_.precision, uint32_t(v)); });
+        return to;
+    };
+    const Tile &a = summed(given_a, typed[0]), &b = summed(given_b, typed[1]), &d = summed(given_d, typed[2]);
     const uint32_t dim = config_.dim;
     if (d.empty())
         return {};   /* adding to an uninitialized PE does not initialize it */
@@ -450,7 +462,7 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
             const int64_t most = (int64_t(1) << (config_.input_bits - 1)) - 1;
             for (const int64_t guess : {int64_t(0), -most - 1, most}) {
                 const Tile any(std::size_t(dim) * dim, guess);
-                Tile found = mesh_product(a.empty() ? any : a, b.empty() ? any : b, d, output_rows);
+                Tile found = mesh_product(given_a.empty() ? any : given_a, given_b.empty() ? any : given_b, given_d, output_rows);
                 if (!known.empty() && found != known)
                     return {};
                 known = std::move(found);
@@ -483,26 +495,13 @@ ExecuteController::Tile ExecuteController::mesh_product(const Tile &a, const Til
         return d;
     }
     Tile result(std::size_t(output_rows) * dim);
-    /* Arithmetic.scala mac: both factors come to the type of the sum first. */
-    Tile left, right;
-    if (config_.is_float() && config_.precision != config_.output_type()) {
-        const auto summed = [&](const Tile &from) {
-            Tile to(from.size());
-            std::transform(from.begin(), from.end(), to.begin(),
-                           [&](int64_t v) { return to_format(config_.output_type(), config_.precision, uint32_t(v)); });
-            return to;
-        };
-        left = summed(a);
-        right = summed(b);
-    }
-    const Tile &in_a = left.empty() ? a : left, &in_b = right.empty() ? b : right;
     for (uint32_t i = 0; i < output_rows; ++i)
         for (uint32_t j = 0; j < dim; ++j) {
             if (config_.is_float()) {
                 // D enters the top PE. Each hop rounds before the next MAC.
-                uint32_t p = to_format(config_.output_type(), config_.precision, uint32_t(d[i * dim + j]));
+                uint32_t p = d[i * dim + j];
                 for (uint32_t k = 0; k < dim; ++k)
-                    p = mac(config_.output_type(), p, in_a[i * dim + k], in_b[k * dim + j]);
+                    p = mac(type, p, a[i * dim + k], b[k * dim + j]);
                 result[i * dim + j] = p;
                 continue;
             }

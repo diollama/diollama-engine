@@ -65,7 +65,7 @@ struct Config
     }
     std::array<int64_t, 16> v4{};
     for (std::size_t i = 0; i < 16; ++i)
-        v4[i] = int64_t(::diollama::npu::fp32_to_int8_sat(uint32_t(v3[i])).value);
+        v4[i] = int64_t(::diollama::npu::fp32_to_int_sat(uint32_t(v3[i]), 8).value);
     const int64_t v5 = cfg.cfg0;
     const int64_t v6 = int64_t{0};
     std::array<int64_t, 16> v7{};
