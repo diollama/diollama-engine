@@ -24,3 +24,6 @@ if runner := os.environ.get("FFG_RUNNER", "").split():
     mains = [env.SharedObject(str(cache / f"runner-{index}-{Path(src).stem}"), src)
              for index, src in enumerate(runner)]
     Default(env.Program(str(cache / "npu_trace_replay"), model + mains))
+    if os.environ.get("DIOLLAMA_DESCRIBE"):
+        describe = env.SharedObject(str(cache / "describe"), "simulator/npu/tools/dio_describe.cc")
+        Default(env.Program(str(cache / "dio-describe"), model + [mains[0], describe]))
