@@ -65,6 +65,9 @@ namespace diollama::npu
         std::optional<uint64_t> try_submit(
             const MemoryRequest &request);
 
+        // Undo an unpublished submission, newest first, before host notification.
+        void withdraw_last(uint64_t id);
+
         // Called by the memory backend.
         std::optional<IssuedMemoryRequest> take_request();
 

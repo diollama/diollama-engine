@@ -3,9 +3,53 @@
 #include "softfloat.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace diollama::npu
 {
+    std::string float_name(Precision type)
+    {
+        if (type == Precision::Fp32)
+            return "fp32";
+        if (type == Precision::Fp16)
+            return "fp16";
+        if (type == Precision::Bf16)
+            return "bf16";
+        return "fp" + std::to_string(type.exponent) + "_" + std::to_string(type.significand);
+    }
+
+    Precision float_type(std::string_view name)
+    {
+        if (name == "fp32")
+            return Precision::Fp32;
+        if (name == "fp16")
+            return Precision::Fp16;
+        if (name == "bf16")
+            return Precision::Bf16;
+        // A custom type must fit a token lane. Gemmini checks its own
+        // narrower arithmetic limits separately in validate_gemmini().
+        const auto component = [](std::string_view digits) -> unsigned {
+            if (digits.empty() || digits.size() > 2)
+                return 0;
+            unsigned value = 0;
+            for (char c : digits) {
+                if (c < '0' || c > '9')
+                    return 0;
+                value = value * 10 + unsigned(c - '0');
+            }
+            return value;
+        };
+        const auto split = name.find('_');
+        if (name.substr(0, 2) == "fp" && split != std::string_view::npos) {
+            const unsigned exponent = component(name.substr(2, split - 2));
+            const unsigned significand = component(name.substr(split + 1));
+            if (exponent && significand && exponent + significand <= 64)
+                return {uint8_t(exponent), uint8_t(significand)};
+        }
+        throw std::invalid_argument("precision must be int8, fp32, fp16, bf16 or fp<exponent>_<significand>, not '" +
+                                    std::string(name) + "'");
+    }
+
 namespace
 {
     // gem5's RISC-V instructions use the same SoftFloat globals.

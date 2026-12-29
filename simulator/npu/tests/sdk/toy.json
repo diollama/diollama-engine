@@ -1,0 +1,8 @@
+{
+  "value_bits": 32,
+  "stages": 2,
+  "stage_latency": 1,
+  "stage_add": 1,
+  "fifo_depth": 1,
+  "feedback": false
+}

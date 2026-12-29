@@ -89,6 +89,14 @@ namespace diollama::npu
     return id;
   }
 
+  void MemoryPort::withdraw_last(uint64_t id)
+  {
+    if (_requests.empty() || _requests.back().id != id)
+      throw std::logic_error("Not the last queued memory request");
+    _requests.pop_back();
+    _pending.erase(id);
+  }
+
   std::optional<IssuedMemoryRequest>
   MemoryPort::take_request()
   {

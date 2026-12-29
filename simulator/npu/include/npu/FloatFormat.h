@@ -1,9 +1,17 @@
 #pragma once
 
+#include <string>
+#include <string_view>
+
 #include "npu/NpuConfig.h"
 
 namespace diollama::npu
 {
+    // One spelling for a float type: fp32, fp16, bf16, or fp<exponent bits>_<significand bits>
+    // as Chisel's Float(e, s) has them. float_type throws std::invalid_argument for anything else.
+    std::string float_name(Precision type);
+    Precision float_type(std::string_view name);
+
     // Raw FP encodings, in the low bits where a format has fewer than 32.
     uint32_t to_format(Precision dst, Precision src, uint32_t bits);
     // Gemmini self.mac(a, b): round c + a*b once in fmt.

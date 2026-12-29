@@ -1,4 +1,5 @@
 #include <set>
+#include "npu/FloatFormat.h"
 #include "npu/profiles/gemmini/Commands.h"
 #include "npu/profiles/gemmini/GemminiDevice.h"
 #include "npu/profiles/gemmini/GeneratedProfile.h"
@@ -12,25 +13,6 @@ namespace diollama::npu::gemmini
 {
 namespace
 {
-
-/* fp32, fp16, bf16, or fp<exponent bits>_<significand bits> as Chisel's Float(e, s) has them. */
-Precision float_type(std::string_view name)
-{
-    if (name == "fp32")
-        return Precision::Fp32;
-    if (name == "fp16")
-        return Precision::Fp16;
-    if (name == "bf16")
-        return Precision::Bf16;
-    const std::string text(name);
-    unsigned exponent = 0, significand = 0;
-    int read = 0;
-    if (std::sscanf(text.c_str(), "fp%2u_%2u%n", &exponent, &significand, &read) == 2 &&
-        std::size_t(read) == text.size())
-        return {uint8_t(exponent), uint8_t(significand)};
-    throw std::invalid_argument("precision must be int8, fp32, fp16, bf16 or fp<exponent>_<significand>, not '" +
-                                text + "'");
-}
 
 /* int8, or the types of the inputs, the array's results and the accumulator, a colon between them.
  * The results are as the inputs and the accumulator is fp32 where they are left out. A float is as wide as it says. */

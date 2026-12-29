@@ -36,5 +36,8 @@ for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
             'profiles/gemmini/DatapathHelpers.cc',
             'profiles/gemmini/Emitter.cc',
             'profiles/gemmini/LoopWsEmitter.cc',
-            'profiles/gemmini/Decoder.cc', 'profiles/potal/Decoder.cc']:
+            'profiles/gemmini/Decoder.cc', 'profiles/potal/Decoder.cc',
+            'sdk/Json.cc', 'sdk/Sha256.cc', 'sdk/Type.cc', 'sdk/Hardware.cc', 'sdk/Command.cc',
+            'sdk/Elaborate.cc', 'sdk/Memory.cc', 'sdk/Describe.cc',
+            'sdk/ModelDevice.cc', 'sdk/Registry.cc']:
     Source('src/' + src)

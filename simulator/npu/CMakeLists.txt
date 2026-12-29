@@ -53,11 +53,25 @@ add_library(diollama_npu STATIC
     src/profiles/gemmini/LoopWsEmitter.cc
     src/profiles/gemmini/Decoder.cc
     src/profiles/potal/Decoder.cc
+    src/sdk/Json.cc
+    src/sdk/Sha256.cc
+    src/sdk/Type.cc
+    src/sdk/Hardware.cc
+    src/sdk/Command.cc
+    src/sdk/Elaborate.cc
+    src/sdk/Memory.cc
+    src/sdk/Describe.cc
+    src/sdk/ModelDevice.cc
+    src/sdk/Registry.cc
 )
 
 target_include_directories(diollama_npu PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
+
+# Source locations in dio-describe output are relative to the engine root.
+get_filename_component(engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+target_compile_definitions(diollama_npu PRIVATE "DIOLLAMA_HW_SOURCE_ROOT=\"${engine_root}\"")
 
 target_link_libraries(diollama_npu PUBLIC diollama_softfloat)
 target_compile_features(diollama_npu PUBLIC cxx_std_17)
@@ -68,6 +82,18 @@ set_target_properties(diollama_npu PROPERTIES
 )
 
 option(DIOLLAMA_NPU_BUILD_TESTS "Build NPU smoke tests" ON)
+
+# dio-describe prints the structure of every SDK model linked into it. A
+# product build links the model translation units named here; a test build
+# also links the toy of tests/sdk, which is registered nowhere else.
+set(DIOLLAMA_SDK_MODELS "" CACHE STRING "SDK model translation units linked into dio-describe")
+set(describe_models ${DIOLLAMA_SDK_MODELS})
+if(DIOLLAMA_NPU_BUILD_TESTS)
+    list(APPEND describe_models tests/sdk/toy_profile.cc)
+endif()
+add_executable(dio_describe tools/dio_describe.cc ${describe_models})
+set_target_properties(dio_describe PROPERTIES OUTPUT_NAME dio-describe)
+target_link_libraries(dio_describe PRIVATE diollama_npu)
 
 if(DIOLLAMA_NPU_BUILD_TESTS)
     enable_testing()
@@ -110,6 +136,13 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
     add_executable(npu_device_profile tests/npu_device_profile.cc tests/test_profile.cc)
     target_link_libraries(npu_device_profile PRIVATE diollama_npu)
     add_test(NAME npu_device_profile COMMAND npu_device_profile)
+
+    # The SDK contract on the toy model, and dio-describe on the same fixtures.
+    add_executable(sdk_contract tests/sdk/sdk_contract.cc tests/sdk/toy_profile.cc)
+    target_link_libraries(sdk_contract PRIVATE diollama_npu)
+    add_test(NAME sdk_contract
+             COMMAND sdk_contract "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk/toy.json"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk/cycle.json" "$<TARGET_FILE:dio_describe>")
 
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_library(npu_ff_profile SHARED tests/test_profile.cc ../../workloads/llama/ffgemmini.cc)
