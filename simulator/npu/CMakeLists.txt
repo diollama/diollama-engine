@@ -26,6 +26,8 @@ target_compile_definitions(diollama_softfloat PRIVATE SOFTFLOAT_FAST_INT64)
 target_include_directories(diollama_softfloat PUBLIC "${softfloat_dir}")
 set_target_properties(diollama_softfloat PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS sdk-sources.txt)
+file(STRINGS sdk-sources.txt sdk_sources)
 add_library(diollama_npu STATIC
     src/ChromeTrace.cc
     src/Device.cc
@@ -53,16 +55,7 @@ add_library(diollama_npu STATIC
     src/profiles/gemmini/LoopWsEmitter.cc
     src/profiles/gemmini/Decoder.cc
     src/profiles/potal/Decoder.cc
-    src/sdk/Json.cc
-    src/sdk/Sha256.cc
-    src/sdk/Type.cc
-    src/sdk/Hardware.cc
-    src/sdk/Command.cc
-    src/sdk/Elaborate.cc
-    src/sdk/Memory.cc
-    src/sdk/Describe.cc
-    src/sdk/ModelDevice.cc
-    src/sdk/Registry.cc
+    ${sdk_sources}
 )
 
 target_include_directories(diollama_npu PUBLIC
@@ -144,6 +137,11 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
              COMMAND sdk_contract "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk/toy.json"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk/cycle.json" "$<TARGET_FILE:dio_describe>")
 
+    add_executable(sdk_examples tests/sdk/examples.cc)
+    target_link_libraries(sdk_examples PRIVATE diollama_npu)
+    add_executable(sdk_native tests/sdk/bound.cc tests/sdk/bind_pe.cc)
+    target_link_libraries(sdk_native PRIVATE diollama_npu)
+
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_library(npu_ff_profile SHARED tests/test_profile.cc ../../workloads/llama/ffgemmini.cc)
     target_link_libraries(npu_ff_profile PRIVATE diollama_npu)
@@ -180,6 +178,11 @@ if(DIOLLAMA_NPU_BUILD_TESTS)
     # Behaviour fingerprints: every model change must reproduce these exactly.
     add_executable(npu_trace_replay tests/npu_trace_replay.cc ${DIOLLAMA_PROFILE_CC})
     target_link_libraries(npu_trace_replay PRIVATE diollama_npu)
+    add_test(NAME sdk_examples
+             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk/examples.sh"
+                     "$<TARGET_FILE:sdk_examples>" "$<TARGET_FILE:sdk_native>"
+                     "$<TARGET_FILE:npu_trace_replay>" ${gemmini_golden_files})
+    set_tests_properties(sdk_examples PROPERTIES FAIL_REGULAR_EXPRESSION "SKIPPED [1-9][0-9]*")
     add_test(NAME npu_trace_replay
              COMMAND npu_trace_replay --check
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay/baseline.sha256"

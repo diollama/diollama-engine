@@ -15,6 +15,11 @@ softfloat_sources = """
     s_countLeadingZeros8.c s_countLeadingZeros16.c
     s_countLeadingZeros32.c s_countLeadingZeros64.c
     s_shiftRightJam32.c s_shiftRightJam64.c s_shortShiftRightJam64.c
+    f64_mulAdd.c f64_lt_quiet.c f64_to_f32.c s_mulAddF64.c s_commonNaNToF64UI.c
+    s_propagateNaNF64UI.c s_normSubnormalF64Sig.c s_roundPackToF64.c s_normRoundPackToF64.c
+    s_mul64To128.c s_add128.c s_sub128.c s_shiftRightJam128.c s_shortShiftLeft128.c
+    s_shortShiftRightJam128.c s_shortShiftRightJam128Extra.c s_shiftRightJam64Extra.c
+    s_f64UIToCommonNaN.c s_commonNaNToF32UI.c
     softfloat_raiseFlags.c softfloat_state.c
 """.split()
 for name in softfloat_sources:
@@ -36,8 +41,9 @@ for src in ['ChromeTrace.cc', 'Device.cc', 'FloatFormat.cc', 'LocalMemory.cc',
             'profiles/gemmini/DatapathHelpers.cc',
             'profiles/gemmini/Emitter.cc',
             'profiles/gemmini/LoopWsEmitter.cc',
-            'profiles/gemmini/Decoder.cc', 'profiles/potal/Decoder.cc',
-            'sdk/Json.cc', 'sdk/Sha256.cc', 'sdk/Type.cc', 'sdk/Hardware.cc', 'sdk/Command.cc',
-            'sdk/Elaborate.cc', 'sdk/Memory.cc', 'sdk/Describe.cc',
-            'sdk/ModelDevice.cc', 'sdk/Registry.cc']:
+            'profiles/gemmini/Decoder.cc', 'profiles/potal/Decoder.cc']:
     Source('src/' + src)
+
+with open(File('sdk-sources.txt').srcnode().abspath, encoding='utf-8') as models:
+    for src in models.read().split():
+        Source(src)

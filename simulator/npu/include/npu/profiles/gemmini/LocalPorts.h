@@ -33,6 +33,20 @@ public:
         return ends_.empty() ? uint32_t(row / run_ % count_)
                              : uint32_t(std::upper_bound(ends_.begin(), ends_.end(), row) - ends_.begin());
     }
+    /* Equal-bank layouts only. LocalMemory stores logical rows, so the
+     * inverse is also the index from a physical address into that store. */
+    uint64_t local(uint64_t logical) const
+    {
+        if (!run_ || !count_)
+            throw std::invalid_argument("local address requires uniform banks");
+        return logical / run_ / count_ * run_ + logical % run_;
+    }
+    uint64_t row(uint32_t bank, uint64_t local_row) const
+    {
+        if (!run_ || bank >= count_)
+            throw std::invalid_argument("invalid uniform bank address");
+        return (local_row / run_ * count_ + bank) * run_ + local_row % run_;
+    }
     /* The first row after @row that is in another bank. */
     uint64_t end(uint64_t row) const
     {

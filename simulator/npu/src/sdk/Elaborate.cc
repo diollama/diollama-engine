@@ -287,9 +287,10 @@ std::vector<std::size_t> evaluation_order(const std::vector<std::unique_ptr<Modu
 
 } // anonymous namespace
 
-Elaborated Elaborated::of(const Model &model, const Hardware &hardware)
+Elaborated Elaborated::of(const Model &model, const Hardware &hardware, const Timing *host)
 {
     Design design;
+    design.host_ = host;
     model.build(design, hardware);
 
     Elaborated out;

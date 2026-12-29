@@ -64,6 +64,9 @@ fast_sources=(
     simulator/npu/src/profiles/gemmini/LoopConvEmitter.cc \
     simulator/npu/src/profiles/gemmini/Decoder.cc simulator/npu/src/profiles/potal/Decoder.cc
 )
+while IFS= read -r src || [[ -n $src ]]; do
+    fast_sources+=("simulator/npu/$src")
+done < simulator/npu/sdk-sources.txt
 if [[ -n ${DIOLLAMA_PROFILE_CC:-} ]]; then
     fast_sources+=("$DIOLLAMA_PROFILE_CC")
     cache=$root/.model/ff

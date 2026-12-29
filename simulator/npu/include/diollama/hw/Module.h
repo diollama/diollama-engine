@@ -223,6 +223,7 @@ public:
     const std::string &kind() const noexcept { return kind_; }
     const Source      &where() const noexcept { return where_; }
     const UnitTiming  &timing() const noexcept { return timing_; }
+    bool host_latency() const noexcept { return host_latency_; }
     const std::optional<Coordinate> &coordinate() const noexcept { return coordinate_; }
     const std::vector<Parameter>    &parameters() const noexcept { return parameters_; }
     const std::vector<std::unique_ptr<Port>> &ports() const noexcept { return ports_; }
@@ -261,6 +262,7 @@ protected:
     Port &in(std::string name, Type type, uint32_t lanes, Source where);
     Port &out(std::string name, Type type, uint32_t lanes, Source where);
     void  set_timing(uint32_t latency, uint32_t ii);
+    void  defer_latency() { host_latency_ = true; }
     void  use(npu::runtime::Reservation claim);
     void  set_coordinate(Coordinate coordinate);
     void  parameter(std::string name, Value value, std::string binding = {});
@@ -275,6 +277,7 @@ private:
     std::string                        kind_;
     Source                             where_;
     UnitTiming                         timing_{0, 1, {}};
+    bool                               host_latency_ = false;
     std::optional<Coordinate>          coordinate_;
     std::vector<Parameter>             parameters_;
     std::vector<std::unique_ptr<Port>> ports_;

@@ -66,7 +66,8 @@ json::Value module_json(const Module &module)
     } else {
         out.emplace_back("coordinate", nullptr);
     }
-    out.emplace_back("latency", int64_t(module.timing().latency));
+    out.emplace_back("latency", module.host_latency() ? json::Value(nullptr)
+                                                       : json::Value(int64_t(module.timing().latency)));
     out.emplace_back("ii", int64_t(module.timing().ii));
     out.emplace_back("source", source_json(module.where()));
     json::Array parameters;
@@ -129,9 +130,15 @@ json::Value command_json(const Command &command)
 
 } // anonymous namespace
 
-std::string describe(const Model &model, const Hardware &hardware)
+std::string describe(const Model &model, const Hardware &hardware, const Timing *host)
 {
-    const Elaborated design = Elaborated::of(model, hardware);
+    return describe(Elaborated::of(model, hardware, host));
+}
+
+std::string describe(const Elaborated &design)
+{
+    const auto &model = *design.model;
+    const auto &hardware = design.hardware;
 
     json::Object hardware_json;
     for (const auto &[key, value] : hardware.values())

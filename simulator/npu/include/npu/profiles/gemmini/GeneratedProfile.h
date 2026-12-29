@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <map>
 #include <optional>
 #include <vector>
@@ -80,7 +81,7 @@ struct MemoryUnit
     uint32_t state = 0;                 /* words   */
     bool reduces = false;               /* one row out, after the last one in */
     /* nullptr, or why the command faults. */
-    const char *(*apply)(const UnitRow &) = nullptr;
+    std::function<const char *(const UnitRow &)> apply{};
 };
 
 /* A row at a place in the data path, for the duration of the stage call.
@@ -154,7 +155,7 @@ struct PeStage
 {
     std::string unit;
     uint32_t hop_latency = 0;  /* cycles added between neighbouring PEs */
-    void (*apply)(const PeRow &) = nullptr;
+    std::function<void(const PeRow &)> apply{};
     bool always = false;       /* setting 0 selects it too */
     int32_t extra_cycles = 0;  /* added once to a pass: its depth beyond the base array's */
     /* WS: a sum goes on to the PE this many rows down. That many run in a column, the

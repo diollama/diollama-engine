@@ -1,0 +1,15 @@
+src/sdk/Json.cc
+src/sdk/Sha256.cc
+src/sdk/Type.cc
+src/sdk/Hardware.cc
+src/sdk/Command.cc
+src/sdk/Elaborate.cc
+src/sdk/Memory.cc
+src/sdk/Describe.cc
+src/sdk/ModelDevice.cc
+src/sdk/Registry.cc
+examples/hw/baseline.cc
+examples/hw/Graph.cc
+examples/hw/pe-round.cc
+examples/hw/bank-interleave.cc
+examples/hw/shift-command.cc

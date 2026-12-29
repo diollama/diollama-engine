@@ -1,7 +1,7 @@
 /*
  * dio-describe - print the structure of a registered SDK model as JSON.
  *
- *   dio-describe --profile ID --hardware FILE
+ *   dio-describe --profile ID --hardware FILE [--timing FILE]
  *   dio-describe --list
  *
  * The output is what Studio draws and what a build records as
@@ -27,8 +27,10 @@ int usage(const char *why)
 {
     if (why)
         std::cerr << "dio-describe: " << why << "\n";
-    std::cerr << "usage: dio-describe --profile ID --hardware FILE\n"
+    std::cerr << "usage: dio-describe --profile ID --hardware FILE [--timing FILE]\n"
                  "       dio-describe --list\n"
+                 "Gemmini timing: flat JSON with clock (ticks), memory_capacity and host parameters.\n"
+                 "Without it, host inputs are marked \"host\" and dependent PE latency is null.\n"
                  "JSON: {schemaVersion, profile, profileVersion, sdkVersion, hardwareDigest, hardware,\n"
                  "       modules[{id, kind, coordinate, latency, ii, source{path,line}|null, parameters[], uses[]}],\n"
                  "       ports[{module, name, direction, type, bits, lanes}],\n"
@@ -42,7 +44,7 @@ int usage(const char *why)
 
 int main(int argc, char **argv)
 {
-    std::string profile, hardware;
+    std::string profile, hardware, timing;
     bool list = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -51,8 +53,8 @@ int main(int argc, char **argv)
         } else if (arg == "--help" || arg == "-h") {
             usage(nullptr);
             return 0;
-        } else if ((arg == "--profile" || arg == "--hardware") && i + 1 < argc) {
-            (arg == "--profile" ? profile : hardware) = argv[++i];
+        } else if ((arg == "--profile" || arg == "--hardware" || arg == "--timing") && i + 1 < argc) {
+            (arg == "--profile" ? profile : arg == "--hardware" ? hardware : timing) = argv[++i];
         } else {
             return usage(("unknown or incomplete option " + arg).c_str());
         }
@@ -84,7 +86,25 @@ int main(int argc, char **argv)
     bytes << file.rdbuf();
 
     try {
-        std::cout << diollama::hw::describe(*model, diollama::hw::Hardware::parse(bytes.str()));
+        using namespace diollama::hw;
+        Timing host;
+        if (!timing.empty()) {
+            std::ifstream input(timing);
+            if (!input)
+                throw std::invalid_argument("cannot read timing " + timing);
+            std::ostringstream text;
+            text << input.rdbuf();
+            auto values = Hardware::parse(text.str());
+            auto period = values.integer("clock");
+            if (period < 0)
+                throw std::invalid_argument("negative clock period");
+            host.clock.period = period;
+            host.memory_capacity = values.integer("memory_capacity");
+            host.parameters = values.values();
+            host.parameters.erase("clock");
+            host.parameters.erase("memory_capacity");
+        }
+        std::cout << describe(*model, Hardware::parse(bytes.str()), timing.empty() ? nullptr : &host);
     } catch (const diollama::hw::ElaborationError &e) {
         std::cerr << "dio-describe: " << profile << " refuses this hardware: " << e.what() << "\n";
         if (!e.modules().empty()) {

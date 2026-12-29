@@ -44,6 +44,8 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -132,13 +134,42 @@ struct GemminiTiming
 
 struct GeneratedProfile;
 
+/* Resolve before allocating any local memory or command slots. Only a
+ * hardware-only description may leave inputs for the host to supply. */
+class GemminiSetup
+{
+public:
+    GemminiSetup(const NpuConfig &, GemminiTiming, std::shared_ptr<const GeneratedProfile>,
+                 std::set<std::string> pending = {});
+
+    bool known(const char *field) const { return !pending_.count(field); }
+    const GemminiTiming &timing() const { return timing_; }
+    std::optional<int64_t> pass_latency() const
+    {
+        if (!known("mesh_hop_cycles") || !known("mesh_output_delay") || !known("ex_latency_cycles"))
+            return std::nullopt;
+        return timing_.ex_latency_cycles + extra_;
+    }
+
+private:
+    friend class GemminiDevice;
+    NpuConfig config_;
+    GemminiTiming timing_;
+    std::shared_ptr<const GeneratedProfile> additions_;
+    std::set<std::string> pending_;
+    int64_t extra_ = 0;
+};
+
 class GemminiDevice final : public Device
 {
 public:
+    GemminiDevice(DeviceHost &host, const GemminiSetup &setup);
     GemminiDevice(DeviceHost &host, const NpuConfig &config, const GemminiTiming &timing,
                   std::shared_ptr<const GeneratedProfile> additions = {});
 
     const GeneratedProfile *extensions() const noexcept { return additions_.get(); }
+    const GemminiTiming &timing() const noexcept { return timing_; }
+    int64_t pass_latency() const noexcept { return pass_latency_; }
 
     /* Read-only view of SPAD/ACC, for tests and debugging. */
     const LocalMemory &local_memory() const noexcept { return mem_; }
@@ -276,7 +307,7 @@ private:
     std::shared_ptr<const GeneratedProfile> additions_;
     NpuConfig               config_;
     GemminiTiming           timing_;
-    int64_t                 mesh_extra_cycles_;
+    int64_t                 pass_latency_;
     isa::LocalAddressLayout layout_;
     LocalMemory             mem_;
 

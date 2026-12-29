@@ -118,6 +118,9 @@ private:
 class Design
 {
 public:
+    // Only valid during build(). Null for a hardware-only description.
+    const Timing *host_timing() const { return host_; }
+
     template<class M, class... Args>
     M &add(Args &&...args)
     {
@@ -132,6 +135,7 @@ public:
 
 private:
     friend struct Elaborated;
+    const Timing *host_ = nullptr;
     void adopt(std::unique_ptr<Module> module);
 
     std::vector<std::unique_ptr<Module>> modules_;
@@ -153,7 +157,7 @@ struct Elaborated
     std::vector<Command>                 commands;
     std::vector<std::size_t>             order;
 
-    static Elaborated of(const Model &model, const Hardware &hardware);
+    static Elaborated of(const Model &model, const Hardware &hardware, const Timing *host = nullptr);
     const Module *module(std::string_view id) const noexcept;
 };
 
@@ -168,7 +172,13 @@ public:
     virtual npu::ProfileCapabilities capabilities() const { return {npu::HostInterface::RoCC}; }
 
     virtual void build(Design &design, const Hardware &hardware) const = 0;
+    // Native controllers can own the edge loop instead of the token scheduler.
+    virtual std::unique_ptr<npu::Device> realize(Elaborated design, npu::DeviceHost &host,
+                                                 const Timing &timing) const;
 };
+
+// During DeviceFactory construction, before the singleton is available.
+void register_adapter(npu::DeviceFactory &factory, std::unique_ptr<Model> model, npu::DeviceProfile profile);
 
 /* Also adds the model to DeviceFactory::instance() under its id. Its
  * construct() takes a hw::Timing as the profile timing and reads the
@@ -183,6 +193,7 @@ std::unique_ptr<npu::Device> instantiate(const Model &model, const Hardware &har
 
 /* The structure of @model for @hardware as JSON; identical input gives
  * identical bytes. Schema: dio-describe --help. */
-std::string describe(const Model &model, const Hardware &hardware);
+std::string describe(const Model &model, const Hardware &hardware, const Timing *host = nullptr);
+std::string describe(const Elaborated &design);
 
 } /* namespace diollama::hw */

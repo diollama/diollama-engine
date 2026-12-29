@@ -49,37 +49,101 @@ NpuConfig validated_config(const NpuConfig &config)
     return config;
 }
 
-/* The passes the array holds at once. */
-uint32_t in_flight(const GemminiTiming &timing, const GeneratedProfile *additions)
-{
-    return additions && additions->pe && additions->pe->in_flight ? additions->pe->in_flight : timing.ex_in_flight;
-}
-
 } /* anonymous namespace */
+
+GemminiSetup::GemminiSetup(const NpuConfig &config, GemminiTiming timing,
+                           std::shared_ptr<const GeneratedProfile> additions, std::set<std::string> pending)
+    : config_(validated_config(config)), timing_(timing), additions_(std::move(additions)),
+      pending_(std::move(pending))
+{
+    if (known("clock") && !timing.clock.period)
+        throw std::invalid_argument("Device clock period must be positive");
+    const auto capacity = [&](const char *key, uint32_t value) {
+        if (known(key) && !value)
+            throw std::invalid_argument(std::string(key) + " must be positive");
+    };
+    capacity("rs_entries_load", timing.rs_entries_load);
+    capacity("rs_entries_execute", timing.rs_entries_execute);
+    capacity("rs_entries_store", timing.rs_entries_store);
+    capacity("dma_requests_in_flight", timing.dma_requests_in_flight);
+    capacity("xacts_per_stream", timing.xacts_per_stream);
+    capacity("ex_in_flight", timing.ex_in_flight);
+
+    if (additions_)
+        for (const auto *runs : {&additions_->spad_rows, &additions_->acc_rows})
+            if (!runs->empty() && (runs->front().first || !std::is_sorted(runs->begin(), runs->end())))
+                throw std::invalid_argument("the rows of a memory are in runs from its first on");
+    if (additions_)
+        for (const auto &[sizes, rows] : {std::pair{&additions_->spad_banks, config_.spad_rows()},
+                                         std::pair{&additions_->acc_banks, uint64_t(config_.acc_rows)}}) {
+            const auto uneven = [this](uint32_t size) { return !size || size % config_.dim; };
+            if (!sizes->empty() && (std::any_of(sizes->begin(), sizes->end(), uneven) ||
+                                    std::accumulate(sizes->begin(), sizes->end(), uint64_t{0}) != rows))
+                throw std::invalid_argument("banks are of whole tiles, and have the rows of their memory between them");
+        }
+    const bool fp = config_.is_float();
+    if (additions_ && additions_->memory && additions_->memory->dim != config_.dim)
+        throw std::invalid_argument("a memory unit requires its compiled DIM");
+
+    if (!fp || timing_.mesh_hop_cycles == 0)
+        timing_.mesh_hop_cycles = fp ? 3 : 1;
+    if (!fp || timing_.mesh_output_delay == UINT32_MAX)
+        timing_.mesh_output_delay = fp ? 0 : 1;
+    if (!fp) {
+        pending_.erase("mesh_hop_cycles");
+        pending_.erase("mesh_output_delay");
+    }
+    if (known("mesh_hop_cycles") && known("mesh_output_delay")) {
+        extra_ = timing_.mesh_extra_cycles(config_.dim, fp);
+        if (additions_ && additions_->pe) {
+            extra_ += (2 * int64_t(config_.dim) - 1) * additions_->pe->hop_latency + additions_->pe->extra_cycles;
+            if (pass_latency().value_or(0) < 0)
+                throw std::invalid_argument(additions_->pe->unit + ": a pass cannot end before it starts");
+        }
+    }
+    if (additions_ && additions_->pe && additions_->pe->in_flight)
+        timing_.ex_in_flight = additions_->pe->in_flight;
+    const auto commands = timing.xacts_per_stream / config_.dim + 1;
+    auto slots = [&](const char *key, uint32_t &value) {
+        if (known(key) && !value) {
+            if (known("xacts_per_stream"))
+                value = commands;
+            else
+                pending_.insert(key);
+        }
+    };
+    slots("load_commands_in_flight", timing_.load_commands_in_flight);
+    slots("store_commands_in_flight", timing_.store_commands_in_flight);
+}
 
 GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
                              const GemminiTiming &timing,
                              std::shared_ptr<const GeneratedProfile> additions)
-    : Device(host, timing.clock, timing.dma_requests_in_flight),
-      additions_(std::move(additions)),
-      config_(validated_config(config)),
-      timing_(timing),
-      layout_(isa::LocalAddressLayout::from(config)),
-      mem_(config, AccumulatePolicy::Wrap),
+    : GemminiDevice(host, GemminiSetup(config, timing, std::move(additions)))
+{}
+
+GemminiDevice::GemminiDevice(DeviceHost &host, const GemminiSetup &setup)
+    : Device(host, setup.timing_.clock, setup.timing_.dma_requests_in_flight),
+      additions_(setup.additions_),
+      config_(setup.config_),
+      timing_(setup.timing_),
+      pass_latency_(setup.pass_latency().value()),
+      layout_(isa::LocalAddressLayout::from(config_)),
+      mem_(config_, AccumulatePolicy::Wrap),
       load_(additions_ ? StageChain(additions_->dma_to_local, config_.dim) : StageChain(),
             additions_ && additions_->load_scale ? &*additions_->load_scale : nullptr),
-      store_(timing.clock, config_.dim, timing.sp_read_delay + (additions_ ? additions_->spad_read_latency : 0),
-             timing.acc_scale_latency, timing.acc_scale_units,
+      store_(timing_.clock, config_.dim, timing_.sp_read_delay + (additions_ ? additions_->spad_read_latency : 0),
+             timing_.acc_scale_latency, timing_.acc_scale_units,
              additions_ ? StageChain(additions_->acc_to_store, config_.dim) : StageChain(),
              additions_ ? StageChain(additions_->store_to_dma, config_.dim) : StageChain(),
              additions_ && additions_->output_scale ? &*additions_->output_scale : nullptr,
              additions_ && additions_->pool ? &*additions_->pool : nullptr),
-      rs_({timing.rs_entries_load, timing.rs_entries_execute, timing.rs_entries_store,
+      rs_({timing_.rs_entries_load, timing_.rs_entries_execute, timing_.rs_entries_store,
            additions_ && additions_->memory ? additions_->memory->entries : 0}),
-      execute_(config_, mem_, layout_, rs_, timing.ex_min_rows, timing.serial, additions_.get()),
-      issue_(timing.serial, in_flight(timing, additions_.get()), additions_ && additions_->memory),
-      dma_(timing.clock, timing.xacts_per_stream, config_.dma_bus_bits / 8),
-      local_ports_(timing.clock, config_,
+      execute_(config_, mem_, layout_, rs_, timing_.ex_min_rows, timing_.serial, additions_.get()),
+      issue_(timing_.serial, timing_.ex_in_flight, additions_ && additions_->memory),
+      dma_(timing_.clock, timing_.xacts_per_stream, config_.dma_bus_bits / 8),
+      local_ports_(timing_.clock, config_,
                    additions_ && !additions_->spad_rows.empty() ? BankMap(additions_->spad_rows)
                    : additions_ && !additions_->spad_banks.empty() ? BankMap(additions_->spad_banks)
                    : BankMap(additions_ && additions_->spad_interleaved ? config_.dim : config_.spad_bank_rows, config_.spad_banks),
@@ -89,34 +153,8 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
                    additions_ ? additions_->spad_wires : std::vector<SpadWires>{}),
       loop_ws_(additions_ && additions_->loop_ws_apart)
 {
-    if (timing.rs_entries_load == 0 || timing.rs_entries_execute == 0 ||
-        timing.rs_entries_store == 0 || timing.dma_requests_in_flight == 0 ||
-        timing.xacts_per_stream == 0 || timing.ex_in_flight == 0)
-        throw std::invalid_argument("GemminiTiming queue sizes must be positive");
-
-    if (additions_)
-        for (const auto *runs : {&additions_->spad_rows, &additions_->acc_rows})
-            if (!runs->empty() && (runs->front().first || !std::is_sorted(runs->begin(), runs->end())))
-                throw std::invalid_argument("the rows of a memory are in runs from its first on");
-    if (additions_)
-        for (const auto &[sizes, rows] : {std::pair{&additions_->spad_banks, mem_.spad_rows()}, std::pair{&additions_->acc_banks, mem_.acc_rows()}}) {
-            const auto uneven = [this](uint32_t size) { return !size || size % config_.dim; };
-            if (!sizes->empty() && (std::any_of(sizes->begin(), sizes->end(), uneven) ||
-                                    std::accumulate(sizes->begin(), sizes->end(), uint64_t{0}) != rows))
-                throw std::invalid_argument("banks are of whole tiles, and have the rows of their memory between them");
-        }
-    const bool fp = config_.is_float();
-    if (timing_.mesh_hop_cycles == 0)
-        timing_.mesh_hop_cycles = fp ? 3 : 1;
-    if (timing_.mesh_output_delay == UINT32_MAX)
-        timing_.mesh_output_delay = fp ? 0 : 1;
-    mesh_extra_cycles_ = timing_.mesh_extra_cycles(config_.dim, fp);
-    if (additions_ && additions_->pe) {
-        mesh_extra_cycles_ += (2 * int64_t(config_.dim) - 1) * additions_->pe->hop_latency + additions_->pe->extra_cycles;
-        if (timing_.ex_latency_cycles + mesh_extra_cycles_ < 0)
-            throw std::invalid_argument(additions_->pe->unit + ": a pass cannot end before it starts");
-    }
-
+    if (!setup.pending_.empty())
+        throw std::invalid_argument("incomplete Gemmini host timing");
     if (additions_) {
         const auto path = [](const std::vector<BankStage> &stages, auto bank_of) -> LocalMemory::Path {
             if (stages.empty())
@@ -146,13 +184,12 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
                         path(additions_->acc_read, acc), std::move(keep), additions_->accumulator_bits});
     }
 
-    const uint32_t dma_commands = timing.xacts_per_stream / config_.dim + 1;
     const std::pair<Queue, uint32_t> slots[] = {
-        {Queue::Load,    timing.load_commands_in_flight ? timing.load_commands_in_flight : dma_commands},
+        {Queue::Load,    timing_.load_commands_in_flight},
         // MeshWithDelays counts matmul tags, not the two command records
         // (COMPUTE and its PRELOAD) making up a mul_pre pass.
-        {Queue::Execute, 2 * in_flight(timing, additions_.get())},
-        {Queue::Store,   timing.store_commands_in_flight ? timing.store_commands_in_flight : dma_commands},
+        {Queue::Execute, 2 * timing_.ex_in_flight},
+        {Queue::Store,   timing_.store_commands_in_flight},
         {Queue::Memory,  additions_ && additions_->memory ? additions_->memory->slots : 0},
     };
     for (const auto &[queue, count] : slots)
@@ -175,8 +212,6 @@ GemminiDevice::GemminiDevice(DeviceHost &host, const NpuConfig &config,
         writebacks_.resize(units_.size());
     if (additions_ && additions_->memory) {
         const auto &stage = *additions_->memory;
-        if (stage.dim != config_.dim)
-            throw std::invalid_argument("a memory unit requires its compiled DIM");
         const auto &name = additions_->descriptors.at(stage.funct).name;
         bad_operands_ = name + " invalid operands";
         not_finite_ = name + " non-finite scale";
@@ -1105,7 +1140,7 @@ void GemminiDevice::start_unit(Slot &unit)
 void GemminiDevice::advance_mesh(Slot &unit)
 {
     auto &x = unit.cur;
-    const auto tail = uint64_t(timing_.ex_latency_cycles + mesh_extra_cycles_);
+    const auto tail = uint64_t(pass_latency_);
     if (!x.mesh_rows) { // PRELOAD consumed on preceding mul_pre
         schedule_finish(unit, tail);
         if (staged_inputs_)

@@ -1,4 +1,5 @@
 #include <set>
+#include "../../../examples/hw/Adapter.h"
 #include "npu/FloatFormat.h"
 #include "npu/profiles/gemmini/Commands.h"
 #include "npu/profiles/gemmini/GemminiDevice.h"
@@ -81,7 +82,7 @@ void register_profile(DeviceFactory &factory)
         insertion_edges(),
         true,
         true};
-    factory.add("gemmini", {caps, configure, construct});
+    examples::register_examples(factory, {caps, configure, construct});
 }
 
 void register_generated(DeviceFactory &factory, const std::string &digest,

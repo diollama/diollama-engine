@@ -48,12 +48,18 @@ void register_model(std::unique_ptr<Model> model)
             hardware.set(key, value);
         return instantiate(*raw, hardware, host, *given);
     };
-    npu::DeviceFactory::instance().add(id, std::move(profile));
+    register_adapter(npu::DeviceFactory::instance(), std::move(model), std::move(profile));
+}
+
+void register_adapter(npu::DeviceFactory &factory, std::unique_ptr<Model> model, npu::DeviceProfile profile)
+{
+    factory.add(std::string(model->id()), std::move(profile));
     models().push_back(std::move(model));
 }
 
 const Model *find_model(std::string_view id) noexcept
 {
+    npu::DeviceFactory::instance();
     for (const auto &model : models())
         if (model->id() == id)
             return model.get();
@@ -62,6 +68,7 @@ const Model *find_model(std::string_view id) noexcept
 
 std::vector<std::string> model_ids()
 {
+    npu::DeviceFactory::instance();
     std::vector<std::string> ids;
     for (const auto &model : models())
         ids.emplace_back(model->id());
@@ -71,7 +78,13 @@ std::vector<std::string> model_ids()
 std::unique_ptr<npu::Device> instantiate(const Model &model, const Hardware &hardware,
                                          npu::DeviceHost &host, const Timing &timing)
 {
-    return std::make_unique<ModelDevice>(host, Elaborated::of(model, hardware), timing);
+    return model.realize(Elaborated::of(model, hardware, &timing), host, timing);
+}
+
+std::unique_ptr<npu::Device> Model::realize(Elaborated design, npu::DeviceHost &host,
+                                            const Timing &timing) const
+{
+    return std::make_unique<ModelDevice>(host, std::move(design), timing);
 }
 
 } /* namespace diollama::hw */

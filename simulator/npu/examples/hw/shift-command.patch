@@ -1,0 +1,56 @@
+diff --git a/ggml/src/ggml-gemmini/api/encode.c b/ggml/src/ggml-gemmini/api/encode.c
+--- a/ggml/src/ggml-gemmini/api/encode.c
++++ b/ggml/src/ggml-gemmini/api/encode.c
+@@ -4,2 +4,3 @@
+ #include "gemmini_command.h"
++#include "dio_shift.h"
+ #include "gemmini_isa.h"
+@@ -71,3 +72,4 @@
+ int gemmini_funct_is_supported(uint32_t funct) {
+     switch (funct) {
++        case DIO_SAT_SHIFT:
+         case GEMMINI_FUNCT_CONFIG:
+diff --git a/ggml/src/ggml-gemmini/api/transport/rocc.c b/ggml/src/ggml-gemmini/api/transport/rocc.c
+--- a/ggml/src/ggml-gemmini/api/transport/rocc.c
++++ b/ggml/src/ggml-gemmini/api/transport/rocc.c
+@@ -1,1 +1,2 @@
++#include "dio_shift.h"
+ #include "gemmini.h"
+@@ -32,3 +33,4 @@
+     const uint64_t rs2 = command->rs2;
+     switch (command->funct) {
++        GEMMINI_CASE_0_R_R(DIO_SAT_SHIFT);
+         GEMMINI_CASE_0_R_R(GEMMINI_FUNCT_CONFIG);
+diff --git a/ggml/src/ggml-gemmini/matmul.cpp b/ggml/src/ggml-gemmini/matmul.cpp
+--- a/ggml/src/ggml-gemmini/matmul.cpp
++++ b/ggml/src/ggml-gemmini/matmul.cpp
+@@ -4,3 +4,4 @@
+ #include "matmul/tiling.hpp"
+ #include "npu_config.h"
++#include "dio_shift.h"
+ #include <algorithm>
+@@ -251,4 +252,24 @@
+             if (tiling::run_ws(transport, cfg, mm, tiles) != GEMMINI_OK) { return false; }
+             issue.end();
+ #ifndef GGML_GEMMINI_FP32_READOUT
++            // Test kernel: requantize the first full vector of the real INT32 result.
++            if (J >= cfg.dim) {
++                alignas(64) int8_t narrow[NPU_D] = {};
++                const gemmini_config_ld_desc_t ld{cfg.dim*4u, 0x3f800000, false, cfg.dim, 1, 0};
++                const gemmini_config_st_desc_t st{cfg.dim, 0, 0x3f800000};
++                const gemmini_mvin_desc_t in{0, uintptr_t(c.data()), 0x80000000u, cfg.dim, 1};
++                const gemmini_mvout_desc_t out_row{uintptr_t(narrow), 0, cfg.dim, 1};
++                dio_shift_words words;
++                gemmini_command_t ops[5] = {};
++                if (!dio_encode_shift(&words, 0, 0, 1, 4) ||
++                    gemmini_encode_config_ld(&ld, ops) != GEMMINI_OK ||
++                    gemmini_encode_config_st(&st, ops+1) != GEMMINI_OK ||
++                    gemmini_encode_mvin(&in, ops+2) != GEMMINI_OK ||
++                    gemmini_encode_mvout(&out_row, ops+4) != GEMMINI_OK) { return false; }
++                ops[3] = {DIO_SAT_SHIFT, 0, 1, 1, words.rs1, words.rs2};
++                if (gemmini_issue_all(transport, ops, 5) != GEMMINI_OK ||
++                    gemmini_drain(transport) != GEMMINI_OK) { return false; }
++                for (size_t j = 0; j < cfg.dim; ++j)
++                    c[j] = int32_t(narrow[j])*16;
++            }
+             DIO_SPAN("npu.dequant");
