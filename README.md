@@ -6,6 +6,99 @@ segmentation tools, profiler and model build recipe. The parent owns
 Studio, runtime packaging and the separate `llama.cpp/diollama-sdk/`.
 Paths below are relative to this repository unless stated otherwise.
 
+## Build without Studio
+
+Start in a trusted **Git checkout** of the engine with its `gem5` submodule
+populated. Verify `git rev-parse HEAD:gem5` against `git -C gem5 rev-parse HEAD`.
+Only that exact commit works; a public project page is not evidence that the
+object can be fetched. For disconnected development obtain both repositories
+from an approved local mirror. No Studio, guest SDK, llama.cpp, weights or
+calibration directory is needed for the following check.
+
+Use Bash, Git, tar, GNU `timeout`, Docker with BuildKit, and a **local**
+`ubuntu:24.04` image. Only the development image's apt step uses networking.
+For a completely offline build, set `LOCAL_TOOLCHAIN=diollama-gem5-dev:latest`
+to reuse a trusted toolchain built from `docker/gem5-dev.Dockerfile`. This
+checks each installed package instead of running apt. Do not use an engine
+builder as the development base. Budget space for two Git mirrors, a working
+copy, the build tree and a private volume, in addition to 5 GiB free.
+
+```bash
+export TMPDIR=$(mktemp -d)
+export PYTHONDONTWRITEBYTECODE=1
+bash tools/verify-standalone.sh --dest "$TMPDIR/clean" --evidence "$TMPDIR/proof"
+```
+
+The verifier first tests a missing submodule object. It clones through local
+bare mirrors, checks both revisions, and overlays only the named packaging
+scripts, recipes and test inputs for pre-commit QA. The engine and gem5
+compilation units come from Git archives. `proof-*` tags are local and never
+stand for a release revision. The proof ignores `BUILDER_SEED`, disables the
+builder layer cache and checks for an empty build context before compiling.
+It leaves the private image pair and output directory for inspection. Record
+their IDs from the log and remove only your own resources when finished.
+
+For a committed release, `bash tools/build-builder.sh` builds the development
+and builder images tagged with the engine commit. It archives HEAD, not
+unstaged edits. The parent wrapper instead passes its recorded pair and
+uses the local `diollama-gem5-dev` toolchain. Do not overwrite a builder
+in use. Never publish a proof image.
+
+The offline test runs in a writable private copy of `/dyn` with a read-only
+root and empty `/out`. The SDK command there is:
+
+```bash
+tools/build-sdk.sh --profile gemmini --hardware tests/hardware.json --out /out
+```
+
+`tests/hardware.json` is a **test case**, not a hardware default. The API
+is under `simulator/npu/include/diollama/hw`, examples under
+`simulator/npu/examples/hw` and contract tests under `simulator/npu/tests/sdk`.
+Check `manifest.json` against the image ID and file hashes. Both Gemmini
+replays must pass without skips. The RISC-V smoke runs the resulting
+`gem5.fast` on gem5's own hello program, checking guest output, normal exit
+and retired instructions. It does not test guest SDK preflight or LLM timing.
+
+## Source release boundary
+
+`tools/standalone.paths` is a Git pathspec list for reviewing a **new source
+snapshot**, not authorization to expose repository history. From a clean,
+reviewed commit, use Bash to record the exact selection and gitlink:
+
+```bash
+paths=()
+while IFS= read -r path || [[ -n $path ]]; do paths+=("$path"); done < tools/standalone.paths
+git ls-files --stage -- "${paths[@]}"
+git rev-parse HEAD:gem5
+```
+
+Keep `gem5` as a mode `160000` entry at that SHA with `.gitmodules`. A tar
+export alone loses the link and is not a substitute for a recursive clone.
+Review every selected path and retain LICENSE, NOTICE, LICENSE.ggml and the
+file-level notices. The submodule, its bundled libraries and any Docker
+images require separate review. Exclude material with unresolved origin or
+redistribution rights. Do not distribute `.git`, Studio, measurements, model
+weights, checkpoints, local SDKs, VM resources or image layers with the
+source selection. Obtain separate approval for remote creation, visibility
+changes, Git publication and registry transfers.
+
+Reference environment: Ubuntu 24.04 arm64, GCC 13.3.0 (C++20), Python 3.12,
+SCons 4.5.2 and CMake 3.28.3. Record exact package versions, image ID, engine
+commit, gitlink, profile, hardware digest and output hashes with each proof.
+The apt repository is not frozen. gem5 embeds build time; compare inputs for
+reproduction and binary hashes for artifact integrity.
+
+Optional experiments need their own inputs. For RTL comparisons obtain
+Gemmini `185293e`, Chipyard 1.10 (`SocmGemminiCalibConfig`) and the matching
+500 MHz reference from the calibration owner. For inference obtain the
+guest Software SDK from the selected llama.cpp-diollama revision and GGUF
+from its authorized provider. Record the original URI, full revision,
+license and independently supplied SHA-256 for each file outside this tree.
+Before use, verify `printf '%s  %s\n' "$EXPECTED_SHA256" "$FILE" | shasum -a 256 -c -`
+and reject any mismatch. Never regenerate a baseline to fit a new result.
+
+## Models
+
 Studio can use the builder's bundled sources or a local engine workspace.
 The design compiler emits a C++ profile, not HDL. It may hold stages on the
 load, array, PE, accumulator read-out and store paths, in order, and one unit

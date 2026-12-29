@@ -13,5 +13,11 @@ under the Apache License, Version 2.0 (see LICENSE), with these exceptions:
 - The submodules gem5, llama.cpp and PytorchSim-aisa are separate projects
   under their own licenses.
 
-Third-party software included in the DioLlama engine image is listed in
-docker/engine-licenses/THIRD_PARTY_NOTICES.md.
+For the standalone source selection (tools/standalone.paths), retain
+LICENSE.ggml with the command streams and example patch, and
+workloads/llama/ffriscv/SoftFloat-LICENSE with the SoftFloat integration.
+The gem5 gitlink is a separate dependency: preserve gem5/COPYING, gem5/LICENSE
+and the individual notices, including those under gem5/ext.
+
+The Studio runtime image is a separate distribution. Its third-party
+software is listed in the parent's docker/engine-licenses/THIRD_PARTY_NOTICES.md.

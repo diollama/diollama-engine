@@ -1,0 +1,15 @@
+{
+  "mode": "se",
+  "cpu": {"model":"minor","clock":"500MHz","cores":1,"rocket":true},
+  "memory": {"caches":true,"iocache_latency":2,"size":"4GiB"},
+  "npu": {
+    "model":"gemmini", "precision":"int8", "dataflow":"ws",
+    "geometry": {
+      "dim":16, "input_bits":8, "array_output_bits":20, "accumulator_bits":32,
+      "spad_banks":4, "spad_bank_rows":4096, "acc_banks":2, "acc_rows":1024,
+      "dma_max_bytes":64, "dma_bus_bits":128, "rs_entries_load":8,
+      "rs_entries_execute":16, "rs_entries_store":4, "sp_read_delay":4,
+      "acc_scale_latency":8, "xacts_per_stream":16
+    }
+  }
+}
