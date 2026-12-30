@@ -12,6 +12,7 @@
 #pragma once
 
 #include <deque>
+#include <list>
 #include <map>
 #include <optional>
 #include <string_view>
@@ -63,22 +64,16 @@ private:
     struct LinkState
     {
         const Link         *link;
-        std::size_t         producer, consumer;
+        std::size_t         consumer;
         std::deque<Queued>  queue;
-        bool                wire_pending = false; // payload stays in producer.pipe.front()
-    };
-
-    struct Accepted
-    {
-        DecodedCommand command;
-        Tick           at;
+        const Token        *wire_pending = nullptr; // borrowed from a stable pipe node
     };
 
     struct ModuleState
     {
         Module                  *module;
-        std::deque<Held>         pipe;
-        std::deque<Accepted>     commands;
+        std::list<Held>          pipe;
+        std::deque<DecodedCommand> commands;
         std::optional<Tick>      last_admit;
         bool                     blocked  = false;
         std::vector<std::size_t> ins, outs;
@@ -127,7 +122,7 @@ private:
     bool ports_available(std::size_t index, Tick edge) const;
     bool basic_admission(std::size_t index, Tick edge) const;
     bool poppable(const LinkState &link, Tick edge) const;
-    bool release(ModuleState &state, Tick edge);
+    bool release(ModuleState &state, Tick edge, bool bypass_waiting = false);
     bool admit(std::size_t index, Tick edge);
     void pass(Tick edge);
     std::optional<Tick> next_edge() const;
@@ -151,7 +146,7 @@ private:
     std::optional<Tick>             last_pass_;
     std::optional<Tick>             scheduled_;
     bool                            faulted_ = false;
-    uint64_t passes_ = 0, stalls_ = 0, retries_ = 0, resumes_ = 0, faults_ = 0;
+    uint64_t passes_ = 0, stalls_ = 0, resumes_ = 0, faults_ = 0;
 };
 
 } /* namespace diollama::hw */

@@ -1,6 +1,7 @@
 #include "ModelDevice.h"
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 
 namespace diollama::hw
@@ -21,7 +22,7 @@ ModelDevice::ModelDevice(npu::DeviceHost &host, Elaborated design, const Timing 
     for (std::size_t k = 0; k < design_.links.size(); ++k) {
         const Link &link = design_.links[k];
         const std::size_t from = index.at(link.from->module), to = index.at(link.to->module);
-        links_.push_back({&link, from, to, {}});
+        links_.push_back({&link, to, {}});
         modules_[from].outs.push_back(k);
         modules_[to].ins.push_back(k);
     }
@@ -61,7 +62,7 @@ npu::Accept ModelDevice::accept(const npu::RawCommand &command)
         return npu::Accept::Stall;
     }
 
-    state.commands.push_back({{&spec.spec, command, spec.spec.decode(command)}, now()});
+    state.commands.push_back({&spec.spec, command, spec.spec.decode(command)});
     outstanding_[command.command_id] = {&spec.spec, command.hart_id, now(), command.post_tick};
     npu::CommandEvent event;
     event.command_id = command.command_id;
@@ -137,8 +138,6 @@ uint64_t ModelDevice::diagnostic(std::string_view name) const noexcept
         return passes_;
     if (name == "sdk.stalls")
         return stalls_;
-    if (name == "sdk.retries")
-        return retries_;
     if (name == "sdk.resumes")
         return resumes_;
     if (name == "sdk.faults")
@@ -188,43 +187,54 @@ bool ModelDevice::ports_available(std::size_t index, Tick edge) const
     return true;
 }
 
-/* Reserve real queue slots once. A wire has no slot: its branch still
- * owns the producer's front until that reader wins arbitration. */
-bool ModelDevice::release(ModuleState &s, Tick edge)
+/* Reserve all buffered branches together. Wire readers borrow the same
+ * token until each has won arbitration, even if another port drains. */
+bool ModelDevice::release(ModuleState &s, Tick edge, bool bypass_waiting)
 {
     bool progress = false;
-    while (!s.pipe.empty() && s.pipe.front().ready <= edge) {
-        Held &front = s.pipe.front();
+    std::set<const Port *> waiting;
+    for (auto it = s.pipe.begin(); it != s.pipe.end() && it->ready <= edge;) {
+        Held &front = *it++;
+        if (waiting.count(front.port))
+            continue;
         if (!front.dispatched) {
-            for (const auto k : s.outs) {
+            const bool full = std::any_of(s.outs.begin(), s.outs.end(), [&](auto k) {
                 const auto &link = links_[k];
-                if (link.link->from == front.port && link.link->spec.depth &&
-                    link.queue.size() >= link.link->spec.depth)
-                    return progress;
+                return link.link->from == front.port && link.link->spec.depth &&
+                       link.queue.size() >= link.link->spec.depth;
+            });
+            if (full) {
+                waiting.insert(front.port);
+                continue;
             }
             for (const auto k : s.outs) {
                 auto &link = links_[k];
                 if (link.link->from != front.port)
                     continue;
                 if (link.link->spec.kind == LinkKind::Wire)
-                    link.wire_pending = true;
+                    link.wire_pending = &front.token;
                 else
                     link.queue.push_back({front.token, edge});
             }
             front.dispatched = true;
             progress = true;
+            bypass_waiting = false;
         }
-        for (const auto k : s.outs)
-            if (links_[k].wire_pending)
+        if (std::any_of(s.outs.begin(), s.outs.end(), [&](auto k) {
+                return links_[k].wire_pending == &front.token;
+            })) {
+            if (!bypass_waiting)
                 return progress;
-        if (s.blocked) {
-            s.blocked = false;
-            ++retries_;
-            ++resumes_;
+            waiting.insert(front.port);
+            continue;
         }
         trace(npu::UnitSpan{s.module->id(), front.admitted, now(), front.token.command_id, 0});
-        s.pipe.pop_front();
+        s.pipe.erase(std::prev(it));
         progress = true;
+    }
+    if (s.blocked && waiting.empty()) {
+        s.blocked = false;
+        ++resumes_;
     }
     return progress;
 }
@@ -238,8 +248,8 @@ bool ModelDevice::admit(std::size_t i, Tick edge)
     for (const auto k : s.ins) {
         LinkState &link = links_[k];
         if (link.wire_pending) {
-            inputs.emplace(link.link->to, modules_[link.producer].pipe.front().token);
-            link.wire_pending = false;
+            inputs.emplace(link.link->to, *link.wire_pending);
+            link.wire_pending = nullptr;
         } else if (poppable(link, edge)) {
             inputs.emplace(link.link->to, std::move(link.queue.front().token));
             link.queue.pop_front();
@@ -247,7 +257,7 @@ bool ModelDevice::admit(std::size_t i, Tick edge)
     }
     std::optional<DecodedCommand> command;
     if (!s.commands.empty()) {
-        command = std::move(s.commands.front().command);
+        command = std::move(s.commands.front());
         s.commands.pop_front();
     }
     if (inputs.empty() && !command)
@@ -283,6 +293,11 @@ void ModelDevice::pass(Tick edge)
                 return;
             progress |= release(modules_[i], edge);
         }
+        // Give each wire its turn in registration order. Only after a
+        // sweep without progress do we know which readers are held.
+        if (!progress)
+            for (auto &s : modules_)
+                progress |= release(s, edge, true);
     } while (progress);
     for (auto &s : modules_) {
         if (!s.blocked && !s.pipe.empty() && s.pipe.front().ready <= edge) {
@@ -326,10 +341,12 @@ std::optional<Tick> ModelDevice::next_edge() const
 
     for (std::size_t i = 0; i < modules_.size(); ++i) {
         const ModuleState &s = modules_[i];
-        if (!s.pipe.empty()) {
-            const Held &held = s.pipe.front();
-            if (held.ready > now())
+        std::set<const Port *> seen;
+        for (const auto &held : s.pipe) {
+            if (seen.insert(held.port).second && held.ready > now()) {
                 consider(held.ready);
+                break;
+            }
         }
         if (!s.commands.empty())
             if (const auto t = admission(i))
@@ -357,7 +374,17 @@ void ModelDevice::emit(std::size_t index, const Port &port, Token token, Tick re
         fault_now(token.command_id, "token lane count differs from the port width");
         return;
     }
-    s.pipe.push_back({std::move(token), now(), ready, &port});
+    // Stable insertion by ready edge, never ahead of this port's tail.
+    auto pos = s.pipe.end();
+    while (pos != s.pipe.begin()) {
+        const auto &previous = *std::prev(pos);
+        if (previous.port == &port || previous.ready <= ready) {
+            ready = std::max(ready, previous.ready);
+            break;
+        }
+        --pos;
+    }
+    s.pipe.insert(pos, Held{std::move(token), now(), ready, &port});
 }
 
 void ModelDevice::finish(uint64_t command_id, const uint64_t *value)
@@ -402,7 +429,7 @@ void ModelDevice::fault_now(uint64_t command_id, const char *reason)
     }
     for (LinkState &link : links_) {
         link.queue.clear();
-        link.wire_pending = false;
+        link.wire_pending = nullptr;
     }
     outstanding_.clear();
     stalled_entry_.reset();

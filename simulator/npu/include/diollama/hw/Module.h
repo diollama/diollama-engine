@@ -242,7 +242,7 @@ public:
     }
 
     /* False while the module cannot take a token or command, e.g. until a
-     * memory response arrives. Checked before II and ports. */
+     * memory response arrives. Admission checks II, this gate, then ports. */
     virtual bool admits(const Cycle &cycle) const
     {
         (void)cycle;

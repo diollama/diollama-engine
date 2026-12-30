@@ -36,12 +36,14 @@
  *
  *   links     A Wire carries a token within the edge. A Register holds one
  *             token for at least one edge. A Fifo holds up to depth tokens,
- *             each for at least one edge. A full Register or Fifo refuses
- *             the token; the module keeps it and admits nothing new until
- *             it has left (backpressure). The refused module is retried
- *             exactly once per release of the link, when its consumer takes
- *             a token, not on every edge (diagnostics "sdk.retries" and
- *             "sdk.resumes" count both). A command the entry module cannot
+ *             each for at least one edge. Each output port releases tokens
+ *             in emission order. Independent port heads leave at their own
+ *             ready edges, in emission order for ties. A full buffer or a
+ *             waiting wire reader holds that port's head at the producer,
+ *             without replaying branches already served. This blocks new
+ *             admissions until all ready heads leave, not the release of
+ *             other ports. sdk.stalls and sdk.resumes count entry into and
+ *             exit from this blocked state. A command the entry module cannot
  *             queue is a Stall to the host, followed by one
  *             command_unstalled() when the queue has room again.
  *

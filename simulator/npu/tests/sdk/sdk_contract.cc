@@ -192,7 +192,7 @@ void pipeline(const Hardware &hardware)
  *   t=3  sink pops #1 and writes (done at 13)
  *   t=4  register holds #2, sink waits for memory: stage.1 cannot leave #3 (one stall)
  *        nothing is scheduled until the memory response
- *   t=13 response #1; the sink pops #2 (write done 23); stage.1 retries once and leaves #3
+ *   t=13 response #1; the sink pops #2 (write done 23); stage.1 releases #3
  *   t=23 response #2; the sink pops #3 (done 33)
  *   t=33 response #3
  */
@@ -211,13 +211,13 @@ void backpressure(const Hardware &hardware)
 
     host.run(4);
     CHECK(!device->next_event_tick() && !device->quiescent());
+    CHECK(device->diagnostic("sdk.stalls") == 1 && device->diagnostic("sdk.resumes") == 0);
 
     host.run();
     CHECK(host.faults.empty());
     CHECK(host.unstalls == std::vector<npu::Tick>({1}));
     CHECK(host.accepts == std::vector<npu::Tick>({0, 0, 1}));
     CHECK(device->diagnostic("sdk.stalls") == 1);
-    CHECK(device->diagnostic("sdk.retries") == 1);
     CHECK(device->diagnostic("sdk.resumes") == 1);
     CHECK(trace.ends["stage.1"] == std::vector<npu::Tick>({2, 3, 13}));
     CHECK(host.responses.size() == 3);
@@ -226,7 +226,7 @@ void backpressure(const Hardware &hardware)
     CHECK(host.responses[2].when == 33 && host.responses[2].value == 9);
     CHECK(word_at(host, 0x108) == 9);
     CHECK(device->quiescent());
-    std::cout << "backpressure: one Stall/unstall at the queue, one block of stage.1 and exactly one retry "
+    std::cout << "backpressure: one Stall/unstall at the queue, one block of stage.1 "
                  "and resume at the response (tick 13)\n";
 }
 
@@ -648,7 +648,7 @@ bool fanout()
         if (wire || fifo) {
             expected["b"] = wire ? std::vector<Tick>{0, 3} : std::vector<Tick>{1, 5, 9, 13};
             passed &= next == (wire ? 3 : 5) && device->diagnostic("sdk.stalls") == 1 &&
-                      device->diagnostic("sdk.retries") == 1 && device->diagnostic("sdk.resumes") == 1;
+                      device->diagnostic("sdk.resumes") == 1;
         } else {
             expected["a"] = {1};
             expected["b"] = {mode == "split" ? Tick{1} : Tick{2}};
@@ -660,8 +660,8 @@ bool fanout()
             for (Tick tick : ticks)
                 std::cout << " " << id << "@" << tick;
         std::cout << " next=" << next.value_or(0) << " replies=" << host.responses.size()
-                  << " stalls/retries/resumes=" << device->diagnostic("sdk.stalls") << "/"
-                  << device->diagnostic("sdk.retries") << "/" << device->diagnostic("sdk.resumes") << "\n";
+                  << " stalls/resumes=" << device->diagnostic("sdk.stalls") << "/"
+                  << device->diagnostic("sdk.resumes") << "\n";
         passed &= seen == expected && host.faults.empty() && host.responses.size() == count && device->quiescent();
     }
     return passed;
@@ -779,8 +779,8 @@ bool sustained_fanout()
             host.issue(toy_run(i, 0, 0), 0);
         host.run(2000);
         bool valid = host.faults.empty() && dev->quiescent() && sent.size() == burst.count &&
-                     host.responses.size() == burst.count && dev->diagnostic("sdk.stalls") == dev->diagnostic("sdk.resumes") &&
-                     dev->diagnostic("sdk.retries") == dev->diagnostic("sdk.resumes");
+                     host.responses.size() == burst.count &&
+                     dev->diagnostic("sdk.stalls") == dev->diagnostic("sdk.resumes");
         std::vector<Tick> used;
         for (unsigned j = 0; j < burst.readers; ++j) {
             const auto &times = seen[j];
@@ -806,6 +806,73 @@ bool sustained_fanout()
         ok &= valid;
     }
     return ok;
+}
+
+void output_order()
+{
+    struct Output { bool fast; Tick ready; int64_t value; };
+    using Events = std::vector<std::string>;
+    struct Entry final : Module
+    {
+        Port &slow = out("slow", Type::integer(32), 1, DIOLLAMA_HW_HERE);
+        Port &fast = out("fast", Type::integer(32), 1, DIOLLAMA_HW_HERE);
+        std::vector<Output> outputs;
+        Entry() : Module("entry", "Entry", DIOLLAMA_HW_HERE) {}
+        void evaluate(Cycle &c) override
+        {
+            const auto id = c.command()->raw.command_id;
+            if (id == 1)
+                for (const auto &o : outputs)
+                    c.emit_at(o.fast ? fast : slow, Token{{o.value}, id}, c.now() + o.ready);
+            c.respond(id, id);
+        }
+    };
+    struct Sink final : Module
+    {
+        Port &p = in("p", Type::integer(32), 1, DIOLLAMA_HW_HERE);
+        Events &seen;
+        Sink(std::string name, Events &events, unsigned ii)
+            : Module(name, "Sink", DIOLLAMA_HW_HERE), seen(events) { set_timing(0, ii); }
+        void evaluate(Cycle &c) override
+        {
+            const auto &t = *c.input(p);
+            CHECK(t.command_id == 1);
+            seen.push_back(id() + std::to_string(t.lanes[0]) + "@" + std::to_string(c.now()));
+        }
+    };
+    auto check = [](std::vector<Output> outputs, LinkSpec link, Events expected, Tick second) {
+        Events seen;
+        auto model = adhoc("edges", [&](Design &d, const Hardware &) {
+            auto &e = d.add<Entry>();
+            e.outputs = outputs;
+            d.connect(e.slow, d.add<Sink>("late", seen, 5).p, link, DIOLLAMA_HW_HERE);
+            d.connect(e.fast, d.add<Sink>("early", seen, 1).p, LinkSpec::wire(), DIOLLAMA_HW_HERE);
+            d.command(go(3), e, DIOLLAMA_HW_HERE);
+        });
+        npu::StandaloneHost host(64, 1);
+        auto dev = instantiate(model, {}, host, timing_for({}, 4));
+        host.attach(*dev);
+        host.issue(toy_run(1, 0, 0), 0);
+        host.issue(toy_run(2, 0, 0), 1);
+        host.run(40);
+        for (const auto &event : seen)
+            std::cout << event << " ";
+        std::cout << "admissions:";
+        for (const auto &response : host.responses)
+            std::cout << " " << response.when;
+        std::cout << std::endl;
+        CHECK(seen == expected && host.faults.empty() && dev->quiescent());
+        CHECK(host.responses.size() == 2 && host.responses[1].when == second);
+    };
+    const auto wire = LinkSpec::wire();
+    check({{false,9,1}, {true,2,2}}, wire, {"early2@2", "late1@9"}, 1);
+    check({{true,2,2}, {false,9,1}}, wire, {"early2@2", "late1@9"}, 1);
+    check({{false,2,1}, {true,2,2}}, wire, {"late1@2", "early2@2"}, 1);
+    check({{true,2,2}, {false,2,1}}, wire, {"early2@2", "late1@2"}, 1);
+    check({{false,9,1}, {false,2,2}}, wire, {"late1@9", "late2@14"}, 1);
+    check({{false,0,1}, {false,1,2}, {true,2,3}}, wire, {"late1@0", "early3@2", "late2@5"}, 5);
+    check({{false,0,1}, {false,0,2}, {false,1,3}, {true,2,4}}, LinkSpec::reg(),
+          {"late1@1", "early4@2", "late2@6", "late3@11"}, 6);
 }
 
 bool port_sets()
@@ -1174,6 +1241,7 @@ int main(int argc, char **argv)
     registers();
     dma_edges();
     entry_queue_retry();
+    output_order();
     const bool fanout_ok = fanout();
     invalid_designs_and_numbers();
     CHECK(fanout_ok);
