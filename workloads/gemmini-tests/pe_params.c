@@ -119,6 +119,35 @@ int main(void)
     for (int s = 0; s < 5; s++)
         measure("os", os_passes, sizes[s]);
     values("os");
+#ifdef PE_BOUNDARIES
+    // One nonzero product per dot. At four discarded bits, +/-8 tie
+    // toward zero and +/-24 away. Only the latter cross the acc_t limits
+    // after rounding. Keep this separate from the recorded passes above.
+    static const int products[] = {8, -8, 24, -24};
+    for (int i = 0; i < DIM; i++)
+        for (int j = 0; j < DIM; j++) {
+            A[0][i][j] = j == 0;
+            W[0][i][j] = i == 0 ? products[j % 4] : 0;
+            Out[0][i][j] = i == 0 ? 0 : (j % 2 ? INT32_MIN + 24 : INT32_MAX - 24);
+        }
+    config_ex(WEIGHT_STATIONARY);
+    gemmini_config_ld(DIM * sizeof(elem_t));
+    gemmini_mvin(A[0], 0);
+    gemmini_mvin(W[0], TILES * DIM);
+    gemmini_config_ld(DIM * sizeof(acc_t));
+    gemmini_mvin(Out[0], ACC);
+    gemmini_fence();
+    const uint64_t start = read_cycles();
+    gemmini_preload(TILES * DIM, ACC | ACCUMULATE);
+    gemmini_compute_preloaded(0, GARBAGE_ADDR);
+    gemmini_fence();
+    printf("CALIB boundary_1 %llu\n", (unsigned long long)(read_cycles() - start));
+    gemmini_mvout(Out[0], ACC | FULL);
+    gemmini_fence();
+    for (int i = 0; i < 2; i++)
+        printf("VALUE %s %ld %ld %ld %ld\n", i ? "overflow" : "tie",
+               (long)Out[0][i][0], (long)Out[0][i][1], (long)Out[0][i][2], (long)Out[0][i][3]);
+#endif
     printf("CALIB done 0\n");
     exit(0);
 }
