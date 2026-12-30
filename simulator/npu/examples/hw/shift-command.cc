@@ -12,7 +12,7 @@ void shift_command(Assembly &a, Inputs &)
         throw std::invalid_argument("SAT_SHIFT requires integer operands");
     static_assert(DIO_SAT_SHIFT != 31 && !potal::is_extension(potal::Funct(DIO_SAT_SHIFT)));
 #define FIELD(name, reg, low, width) {#name, reg, low, width},
-    a.shift = hw::CommandSpec{"SAT_SHIFT", DIO_SAT_SHIFT, {DIO_SHIFT_FIELDS(FIELD)}, 4, false};
+    a.shift = hw::CommandSpec{DIO_SHIFT_NAME, DIO_SAT_SHIFT, {DIO_SHIFT_FIELDS(FIELD)}, 4, DIO_SHIFT_RESPONDS};
 #undef FIELD
     const auto &spec = *a.shift;
     spec.validate();

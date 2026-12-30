@@ -53,6 +53,7 @@ test "$status" = 0
 awk '/Test +#[0-9]+: .* Passed/{print $4}' ./?/log | sort > actual
 diff -u expected actual
 cd - >/dev/null
+TMPDIR=/dyn/npu bash simulator/npu/tests/sdk/command-record.sh
 disk
 tools/build-sdk.sh --profile gemmini --hardware tests/hardware.json --out /out
 cat /out/replay.log

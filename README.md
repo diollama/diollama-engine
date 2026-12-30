@@ -111,6 +111,13 @@ from one build together. Use its SDK header for guest extensions. Check
 `accelerator.json` for the selected build and ISA decision, not the stock
 report schema. Functional fast-forward is not a timing reference.
 
+For a new SDK command, follow `simulator/npu/examples/hw/dio_shift.h`: share
+the name, funct7, response flag and ordered field list between the guest
+encoder and the model's `CommandSpec`. Expand that list into a NUL-terminated
+ASCII record `NAME FUNCT7 RESPONDS field:reg:low:width ...` in the non-allocated
+RISC-V ELF section `.diollama.commands` (reg 1 or 2, RESPONDS 0 or 1).
+Ship the header with the profile and rebuild both sides after layout changes.
+
 Check out the pinned `gem5` submodule before building. Run these commands
 from the repository root to test the standalone model with CMake and Python 3:
 
