@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-BASE = "e3d88b8f0202c63631f1548209f7aecd2c2a2225"
+BASE = "7fecc4ea53f2629a5df31449352a51ee70bfdd61"  # e3d88b8f of SoCmulator, before the calibration
 IMAGE = "sha256:434ea50d3f462fe44c851e19b558c1608945f8495187699af66fb189b6e931a1"
 SCOPES = ("gem5", "llama.cpp", "sdk", "simulator", "configs", "docker", "workloads",
           "CMakeLists.txt", "run.py", ".gitmodules")
