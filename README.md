@@ -1,18 +1,21 @@
 # DioLlama engine
 
-This repository is the `engine/` gitlink in SoCmulator. It owns the C++
-model, gem5 bridge and pinned `gem5/`, SoC configs, fast-forward and
-segmentation tools, profiler and model build recipe. The parent owns
-Studio, runtime packaging and the separate `llama.cpp/diollama-sdk/`.
+```bash
+git clone --recurse-submodules https://github.com/code0-god/diollama-engine.git
+```
+
+This repository holds the C++ NPU model, gem5 bridge and pinned `gem5/`, SoC
+configs, fast-forward and segmentation tools, profiler and model build
+recipe. DioLlama Studio, its runtime packaging and the guest SDK
+(`llama.cpp/diollama-sdk/`) are separate; "the parent" below is the
+repository that joins them and has this one at `engine/`.
 Paths below are relative to this repository unless stated otherwise.
 
 ## Build without Studio
 
 Start in a trusted **Git checkout** of the engine with its `gem5` submodule
 populated. Verify `git rev-parse HEAD:gem5` against `git -C gem5 rev-parse HEAD`.
-Only that exact commit works; a public project page is not evidence that the
-object can be fetched. For disconnected development obtain both repositories
-from an approved local mirror. No Studio, guest SDK, llama.cpp, weights or
+Only that exact commit works. No Studio, guest SDK, llama.cpp, weights or
 calibration directory is needed for the following check.
 
 Use Bash, Git, tar, GNU `timeout`, Docker with BuildKit, and a **local**
@@ -59,28 +62,15 @@ replays must pass without skips. The RISC-V smoke runs the resulting
 `gem5.fast` on gem5's own hello program, checking guest output, normal exit
 and retired instructions. It does not test guest SDK preflight or LLM timing.
 
-## Source release boundary
+## License
 
-`tools/standalone.paths` is a Git pathspec list for reviewing a **new source
-snapshot**, not authorization to expose repository history. From a clean,
-reviewed commit, use Bash to record the exact selection and gitlink:
+Apache License 2.0, except where a file or NOTICE says otherwise. Keep
+LICENSE, NOTICE, LICENSE.ggml and the notices in the files when you pass on
+the source. `tools/standalone.paths` lists, as Git pathspecs, the files that
+a source snapshot without the calibration needs. An archive of these loses
+the `gem5` link; clone the repository to keep it.
 
-```bash
-paths=()
-while IFS= read -r path || [[ -n $path ]]; do paths+=("$path"); done < tools/standalone.paths
-git ls-files --stage -- "${paths[@]}"
-git rev-parse HEAD:gem5
-```
-
-Keep `gem5` as a mode `160000` entry at that SHA with `.gitmodules`. A tar
-export alone loses the link and is not a substitute for a recursive clone.
-Review every selected path and retain LICENSE, NOTICE, LICENSE.ggml and the
-file-level notices. The submodule, its bundled libraries and any Docker
-images require separate review. Exclude material with unresolved origin or
-redistribution rights. Do not distribute `.git`, Studio, measurements, model
-weights, checkpoints, local SDKs, VM resources or image layers with the
-source selection. Obtain separate approval for remote creation, visibility
-changes, Git publication and registry transfers.
+## Reproducing results
 
 Reference environment: Ubuntu 24.04 arm64, GCC 13.3.0 (C++20), Python 3.12,
 SCons 4.5.2 and CMake 3.28.3. Record exact package versions, image ID, engine

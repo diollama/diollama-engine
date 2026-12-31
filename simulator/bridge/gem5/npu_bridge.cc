@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #include "bridge/gem5/npu_bridge.hh"
 
 #include <algorithm>

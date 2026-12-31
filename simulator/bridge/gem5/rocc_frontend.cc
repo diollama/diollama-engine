@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 #include "bridge/gem5/rocc_frontend.hh"
 
 #include "base/trace.hh"

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 from m5.objects.NpuBridge import NpuBridge
 from m5.params import *
 
