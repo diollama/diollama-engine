@@ -17,10 +17,13 @@ class RoccFrontend : public NpuBridge, public RiscvISA::RoccAccelerator
   public:
     explicit RoccFrontend(const GemminiRoccParams &p);
     DrainState drain() override;
+    void serialize(CheckpointOut &cp) const override;
+    void unserialize(CheckpointIn &cp) override;
     std::optional<uint64_t> issue(ThreadContext *tc, uint32_t inst,
                                   uint64_t rs1, uint64_t rs2) override;
     void parkUntilReady(ThreadContext *tc) override;
     bool busy() const override;
+    bool fenceBlocked(ThreadContext *tc) override;
     void observeFenceWait(ThreadContext *tc) override;
     void suspendUntilIdle(ThreadContext *tc) override;
     bool attachedTo(ThreadContext *tc) const override;
@@ -60,6 +63,9 @@ class RoccFrontend : public NpuBridge, public RiscvISA::RoccAccelerator
     EventFunctionWrapper dispatchEvent;
     std::vector<std::pair<ThreadContext *, Tick>> fenced;   /* hart, since */
     std::unordered_map<ThreadContext *, Tick> interlocked;
+    // Only hostContext can wait. A checkpoint may replace its C++ object.
+    Tick fenceReady = 0;
+    const Cycles fenceRelease;
 
     EventFunctionWrapper waitersEvent;
 };

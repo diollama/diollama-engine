@@ -54,6 +54,7 @@ RoccFrontend::RoccFrontend(const GemminiRoccParams &p)
     : NpuBridge(p),
       hostContext(p.host_context),
       dispatchEvent([this] { dispatchPosted(); }, name() + ".router"),
+      fenceRelease(p.fence_release_cycles),
       waitersEvent([this] { wakeWaiters(); }, name() + ".waiters")
 {
     RiscvISA::registerRocc(p.system, this);
@@ -110,6 +111,8 @@ RoccFrontend::issue(ThreadContext *tc, uint32_t inst,
         posted.push_back({command, captureRiscvAddressSpace(tc)});
         ++nextCommandId;
         ++stats.commands;
+        DPRINTF(GemminiRocc, "cmd %d funct %d rs1 %#x rs2 %#x\n",
+                command.command_id, command.funct7(), rs1, rs2);
         // QA only: cut the run while this post is still in the queue,
         // before its dispatch is scheduled.
         if (!params().qa_stop_after_post.empty() &&
@@ -188,9 +191,40 @@ RoccFrontend::busy() const
     return !posted.empty() || deviceBusy();
 }
 
+/*
+ * A FENCE that waited keeps the host core's interlock-to-retirement
+ * distance after the device went idle: RocketCore.scala:354-358,905 stall
+ * the fence in ID on io.rocc.busy, so busy falling at X retires the fence
+ * at X+3 and the next instruction at X+4. Fences that never waited and
+ * configurations with fence_release_cycles=0 see busy() alone.
+ */
+bool
+RoccFrontend::fenceBlocked(ThreadContext *)
+{
+    return busy() || curTick() < fenceReady;
+}
+
+void
+RoccFrontend::serialize(CheckpointOut &cp) const
+{
+    NpuBridge::serialize(cp);
+    if (fenceRelease)
+        SERIALIZE_SCALAR(fenceReady);
+}
+
+void
+RoccFrontend::unserialize(CheckpointIn &cp)
+{
+    NpuBridge::unserialize(cp);
+    if (fenceRelease)
+        optParamIn(cp, "fenceReady", fenceReady, false);
+}
+
 void
 RoccFrontend::observeFenceWait(ThreadContext *tc)
 {
+    if (!busy())
+        return;
     if (interlocked.emplace(tc, curTick()).second)
         ++stats.fences;
 }
@@ -233,6 +267,8 @@ RoccFrontend::onDeviceProgress()
 {
     if (busy())
         return signalIfDrained();
+    if (fenceRelease && (!interlocked.empty() || !fenced.empty()))
+        fenceReady = clockEdge(fenceRelease);
     for (auto [tc, since] : interlocked) {
         stats.fenceWaitTicks += curTick() - since;
         traceWait(tc->contextId(), "FENCE_WAIT", since);

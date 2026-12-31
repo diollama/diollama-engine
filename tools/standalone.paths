@@ -22,6 +22,7 @@ tests/offline.sh
 simulator
 :!simulator/npu/tests/gates/perf_ab.sh
 :(glob)configs/soc/*.py
+:(glob)configs/soc/rocket_bootrom*
 :(glob)profiler/*.py
 :(glob)workloads/llama/*.py
 workloads/llama/ffgemmini.cc

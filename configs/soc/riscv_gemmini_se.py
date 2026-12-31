@@ -47,6 +47,7 @@ from struct import error as StructError
 import m5
 from gemmini_options import add_gemmini_options, add_npu_profile, gemmini_overrides
 from m5.objects import *
+from m5.params import NULL
 
 
 def dio_marker(text: str) -> tuple[int, int]:
@@ -176,6 +177,7 @@ parser.add_argument("--dio-qa-stop-after-post", default="", metavar="NAME",
                     help="QA: exit (code 0) right after the frontend queues a post of this command, "
                          "e.g. LOOP_WS")
 parser.add_argument("--clock", default="1GHz")
+parser.add_argument("--max-tick", type=int, help="absolute simulation tick limit")
 parser.add_argument("--rocket", action="store_true",
                     help="shape the Minor core like Rocket (needs --cpu minor)")
 parser.add_argument("--iocache-latency", type=int, default=50,
@@ -226,6 +228,19 @@ parser.add_argument("--serial", action="store_true",
 parser.add_argument("--bare-metal", action="store_true",
                     help="run a bare-metal ELF (semihosting I/O) instead of "
                          "an SE-mode Linux binary")
+parser.add_argument("--calibration-memory-trace", action="store_true",
+                    help="record accepted line requests and responses in HTIF calibration")
+parser.add_argument("--calibration-htif", action="store_true",
+                    help="use the Rocket boot ROM, timed tohost reads and functional console")
+parser.add_argument("--calibration-tsi", metavar="RTL_ELF",
+                    help="replay the paired RTL ELF load for Rocket BM calibration")
+parser.add_argument("--rocket-align", type=lambda text: int(text, 0), nargs=3,
+                    metavar=("PC", "BASE", "SIZE"),
+                    help="SE/BM comparison only: before the instruction at PC commits, empty the "
+                         "L1 caches and the IOCache, write back the L2, reset the Rocket "
+                         "predictor and the L1 and L2 victim selectors, and let the L2 hold the "
+                         "region at BASE. Other L2 lines are not invalidated, though the fills "
+                         "may evict some, and the DRAM keeps its state")
 parser.add_argument("--num-cores", type=int, default=1,
                     help="cores; the NPU is attached to core 0 only")
 parser.add_argument("--secondary-binary", default="",
@@ -238,6 +253,20 @@ add_gemmini_options(parser)
 parser.add_argument("binary")
 parser.add_argument("args", nargs=argparse.REMAINDER)
 args = parser.parse_args()
+if args.calibration_memory_trace and not args.calibration_htif:
+    parser.error("--calibration-memory-trace requires --calibration-htif")
+if args.calibration_htif and (not args.calibration_tsi or args.calibration_tsi != args.binary):
+    parser.error("--calibration-htif requires the executed ELF as --calibration-tsi")
+if args.calibration_tsi and not (
+        args.rocket and args.bare_metal and args.caches and args.cpu == "minor"
+        and args.num_cores == 1 and not args.switch_to and not args.restore):
+    parser.error("--calibration-tsi requires a fresh single-core cached Rocket BM run")
+if args.rocket_align and not (
+        args.rocket and args.caches and args.cpu == "minor" and args.num_cores == 1
+        and args.bare_metal == args.calibration_htif and args.instrumentation == "off"
+        and not (args.switch_to or args.restore or args.checkpoint_dir)):
+    parser.error("--rocket-align requires a fresh single-core cached Rocket run, "
+                 "SE or --calibration-htif, without instrumentation")
 gemmini_params = gemmini_overrides(args)
 args.dio_exit_at, exit_remaining = args.dio_exit_at or (None, 0)
 if args.num_cores < 1:
@@ -286,22 +315,133 @@ if args.dio_units and args.restore:
     unit_cores = [i for i in unit_cores if i not in halted]
     for i in halted:
         system.cpu[i].switched_out = True
+def rocket_fu_pool():
+    # ID to WB is three cycles even for ADD. EX forwards two cycles
+    # before WB; a load's returnCycle already denotes its bypass stage.
+    # Keep the original indices, append the scalar S and D pipes.
+    no_ex = [1, 2, 3, 4, 5, 6, 7]
+    # RISC-V getEMI keeps the instruction in the low bits. Restrict the
+    # byte/half rule to integer loads; AMOs use the same MemRead class.
+    def load(name, mask, match, assumed):
+        return MinorFUTiming(description=name, mask=mask, match=match,
+                             opClasses=minorMakeOpClassSet(["MemRead"]),
+                             srcRegsRelativeLats=[2], extraAssumedLat=assumed)
+
+    mem = MinorDefaultMemFU(opLat=1, cantForwardFromFUIndices=no_ex, timings=[
+        load("LB/LBU/LH/LHU", 0x207f, 0x03, 2),
+        load("LW/LWU/LD", 0x207f, 0x2003, 1),
+        load("C.LW/C.LD", 0xc003, 0x4000, 1),
+        load("C.LWSP/C.LDSP", 0xc003, 0x4002, 1),
+        load("LR/AMO", 0x7f, 0x2f, 1),
+        MinorFUTiming(description="FP load", srcRegsRelativeLats=[2],
+                      opClasses=minorMakeOpClassSet(["FloatMemRead"]),
+                      extraAssumedLat=3),
+        MinorFUTiming(description="Mem", srcRegsRelativeLats=[2],
+                      extraAssumedLat=2),
+    ])
+    mem.opClasses = minorMakeOpClassSet([
+        *(str(op.opClass) for op in mem.opClasses.opClasses),
+        "SimdUnitStrideSegmentedLoad", "SimdUnitStrideSegmentedStore",
+        "SimdUnitStrideSegmentedFaultOnlyFirstLoad",
+        "SimdStrideSegmentedLoad", "SimdStrideSegmentedStore",
+    ])
+
+    alu = MinorDefaultIntFU(opLat=3, issueLat=1, cantForwardFromFUIndices=no_ex, timings=[
+        MinorFUTiming(description="JALR", mask=0x707f, match=0x67,
+                      srcRegsRelativeLats=[2], extraAssumedLat=1),
+        MinorFUTiming(description="C.JALR", mask=0xf07f, match=0x9002,
+                      srcRegsRelativeLats=[2], extraAssumedLat=1),
+        MinorFUTiming(description="RoCC response", mask=0x707f, match=0x707b,
+                      srcRegsRelativeLats=[2], extraAssumedLat=2),
+        MinorFUTiming(description="Int", srcRegsRelativeLats=[2]),
+    ])
+    # Multiplier.scala: ID -> EX request, iterations, then done.
+    # MULW starts halfway through; division includes count == XLEN.
+    def iterative(name, match, iterations):
+        return MinorFUTiming(description=name, mask=0xfe00707f, match=match,
+                             srcRegsRelativeLats=[2], extraAssumedLat=iterations + 2 - 3)
+
+    md = MinorFU(opClasses=minorMakeOpClassSet(["IntMult", "IntDiv"]),
+                 opLat=3, issueLat=1, cantForwardFromFUIndices=no_ex,
+                 timings=[
+                     iterative("MUL", 0x02000033, 64 // 8),
+                     iterative("MULH", 0x02001033, 64 // 8),
+                     iterative("MULHSU", 0x02002033, 64 // 8),
+                     iterative("MULHU", 0x02003033, 64 // 8),
+                     iterative("MULW", 0x0200003b, 32 // 8),
+                     *[iterative(name + suffix, 0x02000000 | (fn << 12) | op, 64 + 1)
+                       for suffix, op in (("", 0x33), ("W", 0x3b))
+                       for fn, name in enumerate(("DIV", "DIVU", "REM", "REMU"), 4)],
+                 ])
+    fma = ["FloatAdd", "FloatMult", "FloatMultAcc"]
+    scalar = fma + ["FloatCmp", "FloatCvt", "FloatMisc", "FloatDiv", "FloatSqrt"]
+    simd = MinorDefaultFloatSimdFU(cantForwardFromFUIndices=[1, 4], timings=[
+        MinorFUTiming(description="Scalar S/D", mask=1 << 26, match=0, srcRegsRelativeLats=[],
+                      opClasses=minorMakeOpClassSet(scalar), suppress=True),
+        MinorFUTiming(description="FloatSimd", srcRegsRelativeLats=[2]),
+    ])
+
+    def floating(fmt, depth, precision):
+        # FPU.scala: EX starts the pipe one cycle after ID. Only pipes
+        # deeper than three stages need the extra scoreboard-clear cycle.
+        # All retire at scalar WB; extraAssumedLat describes RAW/WAW.
+        def rule(name, ops, interval):
+            return MinorFUTiming(description=name, mask=3 << 25, match=fmt << 25,
+                                 opClasses=minorMakeOpClassSet(ops),
+                                 srcRegsRelativeLats=[2], extraAssumedLat=interval - 3)
+
+        return MinorFU(opClasses=minorMakeOpClassSet(scalar), opLat=3, issueLat=1,
+                       cantForwardFromFUIndices=no_ex, timings=[
+            rule("FMA", fma, 1 + depth + int(depth > 3)),
+            # HardFloat normal iterations: request at MEM, then one
+            # bit/cycle, then scoreboard clear. No special-case speedup.
+            rule("Divide", ["FloatDiv"], 2 + precision + 2 + 1),
+            rule("Square root", ["FloatSqrt"], 2 + precision + 1),
+            # Only real FP destinations retain the fourth-cycle hazard.
+            rule("Fast", ["FloatCmp", "FloatCvt", "FloatMisc"], 4),
+            MinorFUTiming(description="Other format", srcRegsRelativeLats=[], suppress=True),
+        ])
+
+    return MinorFUPool(funcUnits=[
+        alu, md,
+        simd,
+        MinorDefaultPredFU(), mem, MinorDefaultMiscFU(),
+        floating(0, 3, 24), floating(1, 4, 53),
+    ])
+
+
 detailed_cpus = switch_cpus or system.cpu
 if args.rocket and (args.switch_to or args.cpu) != "minor":
     parser.error("--rocket requires --cpu minor or --switch-to minor")
 for cpu in detailed_cpus if args.rocket else []:
     # RocketCore.scala:63-66,293,932: two RVC halfwords can be fetched,
     # but IBuf delivers one decoded instruction; EX and WB are scalar.
-    # Frontend.scala:84-86 queues five *fetch responses*. Minor buffers
-    # cache-line fetches instead, so do not turn fetch2 into a one-entry
-    # queue (or equate a cache line with a 4-byte Rocket fetch packet).
+    # Frontend.scala:84-86 queues five 4-byte fetch responses. Only the
+    # physical refill owns a whole cache line; IBuf feeds a scalar ID.
     for width in ("decodeInputWidth", "executeInputWidth",
                   "executeIssueLimit", "executeCommitLimit",
                   "executeMemoryIssueLimit", "executeMemoryCommitLimit"):
         setattr(cpu, width, 1)
+    cpu.executeFuncUnits = rocket_fu_pool()
+    cpu.mmu.pmp.pmp_entries = system.cpu[int(cpu.cpu_id)].mmu.pmp.pmp_entries = 8  # RocketCore.scala:39
+    cpu.branchPred = BranchPredictor(
+        rocketPackets=True,
+        btb=RocketBTB(numEntries=28, associativity=28),
+        ras=ReturnAddrStack(numEntries=6, rocketStack=True),
+        conditionalBranchPred=RocketBHT(),
+        indirectBranchPred=NULL,
+    )
+    cpu.executeSetTraceTimeOnIssue = True
+    cpu.executeSetTraceTimeOnCommit = False
     # Frontend.scala:86,139-146; ICache.scala:354-378: redirect kills
     # the old fetch stream, not its cache refill. A hit may proceed.
     cpu.fetch1RedirectUnderMiss = True
+    # Frontend.scala: the request and response queue count fetch packets,
+    # not cache lines. The cache still allocates and refills 64-byte lines.
+    cpu.fetch1LineSnapWidth = 4
+    cpu.fetch1LineWidth = 4
+    cpu.fetch2InputBufferSize = 5
+    cpu.executeRocketMemory = args.caches
     cpu.fetch1ToFetch2BackwardDelay = 0  # S1 BTB selects next lookup
 system.membus = SystemXBar()
 if args.bare_metal:
@@ -314,8 +454,12 @@ if args.bare_metal:
 # exactly 12 cycles/transaction (calib_dma_counters, mvin_4/mvout_8).
 # DMA.scala:230-250,521-548 pipeline A before the TileLink D response.
 # This floor replaces unrealistically early IOCache hits, not memory misses.
+# RocketCore.scala:354-358,905: a FENCE waits for io.rocc.busy in ID, so
+# after busy falls it still passes EX and MEM before WB (3) and the next
+# instruction retires one cycle later (single retirement).
 system.gemmini = GemminiRocc(
                              dma_min_response_cycles=12 if args.rocket and args.caches else 0,
+                             fence_release_cycles=3 if args.rocket else 0,
                              trace_file=args.trace,
                              trace_dma_requests=args.trace_dma_requests,
                              togsim_trace_file=args.togsim_trace,
@@ -353,6 +497,21 @@ if instrumentation:
         dump_roi_end=args.dio_dump_at_roi_end,
     )
 
+def observed_port(name, downstream):
+    """Trace successful transfers, not rejected attempts, without pushing sender state."""
+    if not args.calibration_memory_trace:
+        return downstream
+    monitor = CommMonitor(disable_latency_hists=True)
+    setattr(system, "trace_" + name, monitor)
+    monitor.mem_side_port = downstream
+    for direction in ("Request", "Response"):
+        probe = MemTraceProbe(manager=[monitor], probe_name="Pkt" + direction,
+                              trace_file=f"{name}-{direction}.trc",
+                              trace_compress=False, with_pc=True)
+        setattr(monitor, "trace" + direction, probe)
+    return monitor.cpu_side_port
+
+
 if args.caches:
     for cpu in system.cpu:
         # SocmGemminiCalibConfig.dts: 64 sets, 64-byte lines, 16 KiB per L1.
@@ -364,17 +523,48 @@ if args.caches:
             cpu.icache.is_read_only = True
             cpu.icache.mshrs = 1
             cpu.icache.demand_mshr_reserve = 0
-        cpu.dcache = Cache(size="16KiB", assoc=4, tag_latency=1,
+            cpu.icache.replacement_policy = RocketTsiRP(instruction=True)
+            if args.calibration_tsi and not args.calibration_htif:
+                # Legacy paired-ELF replay omits the waiting ROM's first
+                # refill. Start one LFSR step after reset in that loader only.
+                cpu.icache.replacement_policy.initial_state = 2
+        dcache_class = RocketDCache if args.rocket else Cache
+        cpu.dcache = dcache_class(size="16KiB", assoc=4, tag_latency=1,
                            data_latency=1, response_latency=1,
                            mshrs=8, tgts_per_mshr=16)
         if args.rocket:
             # DCache.scala:311-354,455: lookup in S1, hit/data in S2.
             cpu.dcache.tag_latency = 2
             cpu.dcache.data_latency = 2
-    system.l2bus = L2XBar(width=16, header_latency=0)
-    system.l2cache = Cache(size="512KiB", assoc=8, tag_latency=1,
-                           data_latency=2, response_latency=1,
-                           mshrs=32, tgts_per_mshr=16)
+            # HellaCache.scala:254 selects the blocking DCache for nMSHRs=0.
+            # One allocated miss blocks the classic data port, not the hit
+            # pipeline. Minor's outstanding access limit also counts hits.
+            cpu.dcache.mshrs = 1
+            cpu.dcache.demand_mshr_reserve = 0
+            # ReleaseData streams on the same 16-byte link as GrantData.
+            cpu.dcache.release_beat_bytes = 16
+            cpu.dcache.wait_for_last_grant = True
+    # DMA, instruction fetches and the HTIF poll can also probe a lone hart.
+    if args.rocket:
+        system.l2bus = RocketProbeDomain(width=16, header_latency=0,
+                                         caches=[cpu.dcache for cpu in system.cpu])
+    else:
+        system.l2bus = L2XBar(width=16, header_latency=0)
+    # InclusiveCache Scheduler.scala:71-74,182: A can use 10 of 12 slots;
+    # BC and C reserve the rest. Only calibration replays TSI traffic.
+    l2_class = RocketTsiCache if args.rocket else Cache
+    system.l2cache = l2_class(size="512KiB", assoc=8, tag_latency=1,
+                              data_latency=2, response_latency=1,
+                              mshrs=10 if args.rocket else 32, tgts_per_mshr=16)
+    if args.rocket:
+        system.l2cache.clean_copies = True
+        # Directory.scala:103-111, MSHR.scala:539-541, SourceD.scala:96-110.
+        # The selected way is needed before SourceD can read the data banks.
+        # Keep the directory and data stages serial, not a parallel lookup.
+        system.l2cache.sequential_access = True
+    if args.calibration_tsi:
+        system.l2cache.tsi_image = args.calibration_tsi
+        system.l2cache.boot_rom = args.calibration_htif
     for cpu in system.cpu:
         if switch_cpus:
             # takeOverFrom() moves the table walker ports to the new core.
@@ -383,7 +573,7 @@ if args.caches:
         cpu.icache_port = cpu.icache.cpu_side
         cpu.dcache_port = cpu.dcache.cpu_side
         cpu.icache.mem_side = system.l2bus.cpu_side_ports
-        cpu.dcache.mem_side = system.l2bus.cpu_side_ports
+        cpu.dcache.mem_side = observed_port("dc", system.l2bus.cpu_side_ports)
     # Partial-line DMA writes must enter coherence through a cache (as
     # gem5's own IOCache does); a bare requestor on the L2 bus trips the
     # classic-cache check on Modified L1 lines.
@@ -404,7 +594,7 @@ if args.caches:
         system.gemmini.dma_put = system.l2bus.cpu_side_ports
         system.gemmini.put_directory = system.l2bus.snoop_filter
     system.iocache.mem_side = system.l2bus.cpu_side_ports
-    system.l2cache.cpu_side = system.l2bus.mem_side_ports
+    system.l2bus.mem_side_ports = observed_port("l2", system.l2cache.cpu_side)
     system.l2cache.mem_side = system.membus.cpu_side_ports
 else:
     for cpu in system.cpu:
@@ -423,9 +613,47 @@ for cpu in system.cpu + switch_cpus:
     cpu.createInterruptController()
 
 system.mem_ctrl = MemCtrl()
-system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
-system.mem_ctrl.port = system.membus.mem_side_ports
-system.system_port = system.membus.cpu_side_ports
+if args.rocket and args.caches:
+    # DRAMSim2 schedules a read transaction after the matching write;
+    # visibility in the backing store is not a timing shortcut.
+    system.mem_ctrl.write_queue_forwarding = False
+    # TestChipIP dramsim2_ini/{DDR3_micron_64M_8B_x4_sg15,system}.ini.
+    # Scheme 2 on one channel/rank: row, column, bank, burst offset.
+    # CommandQueue.cpp:485-528 closes an idle bank even in open_page
+    # mode. Native adaptive close approximates that decision at issue.
+    system.mem_ctrl.dram = DDR3_1600_8x8(
+        range=system.mem_ranges[0], device_size="256MiB",
+        device_bus_width=4, device_rowbuffer_size="1KiB",
+        devices_per_rank=16, ranks_per_channel=1, banks_per_rank=8,
+        burst_length=8, addr_mapping="RoCoRaBaCh",
+        read_buffer_size=32, write_buffer_size=32,
+        max_accesses_per_row=4, page_policy="close_adaptive",
+        enable_dram_powerdown=True, tCK="1.5ns", tBURST="6ns",
+        tCL="15ns", tCWL="13.5ns", tRCD="15ns", tRP="15ns",
+        tRAS="36ns", tRRD="6ns", tXAW="30ns", activation_limit=4,
+        tRFC="160.5ns", tREFI="7.8us", tWR="15ns", tRTP="7.5ns",
+        tWTR="7.5ns", tRTW="3ns", tCS="1.5ns",
+        # sg15: tCKE and tXP are 4 CK each. DRAMSim2 has no SREF.
+        tCKE="6ns", tXP="6ns", tXS="0ns",
+        IDD0="100mA", IDD2P1="10mA", IDD2N="70mA", IDD3P0="60mA",
+        IDD3P1="60mA", IDD3N="90mA", IDD4W="255mA", IDD4R="230mA",
+        IDD5="305mA", IDD6="9mA",
+    )
+    system.mem_ctrl.dramsim2_axi = True
+    system.mem_ctrl.command_window = "1.5ns"
+    system.mem_ctrl.static_frontend_latency = "0ns"
+    system.mem_ctrl.static_backend_latency = "0ns"
+    # SourceA already models the bridge to AR. SinkD sees a pair of
+    # 64-bit beats before it can provide a 128-bit bank word.
+    system.membus.width = 8
+    system.membus.frontend_latency = 0
+    system.membus.forward_latency = 0
+    system.membus.snoop_filter.lookup_latency = 0
+    system.membus.response_latency = 2
+else:
+    system.mem_ctrl.dram = DDR3_1600_8x8(range=system.mem_ranges[0])
+system.membus.mem_side_ports = observed_port("dram", system.mem_ctrl.port)
+system.system_port = (system.l2bus if args.calibration_htif else system.membus).cpu_side_ports
 dram_ranks = range(int(system.mem_ctrl.dram.ranks_per_channel))
 if instrumentation:
     # Counter protocol rows (docs/diollama-sdk.md section 5): stat path -> dio.counter.<name>.
@@ -453,6 +681,9 @@ else:
         cpu.workload = system.cpu[i].workload
 for cpu in system.cpu + switch_cpus:
     cpu.createThreads()
+    if args.rocket and cpu in detailed_cpus and cpu.branchPred.rocketPackets:
+        if any(isa._effective_riscv_type() != "RV64" for isa in cpu.isa):
+            parser.error("Rocket packet scanning requires RV64 (no RV32 C.JAL)")
 system.exit_on_work_items = True
 system.init_param = args.init_param
 # A restore leaves zero pages of the checkpointed memory untouched: the host keeps
@@ -461,10 +692,70 @@ system.is_sparse_restore = bool(args.restore)
 if args.checkpoint_raw:
     system.checkpoint_mem_raw = True
 
+if args.calibration_htif:
+    import rocket_htif
+    system.l2cache.tohost = rocket_htif.mailboxes(args.binary)[0]
+    system.l2cache.poll_port = system.l2bus.cpu_side_ports
+    rocket_htif.configure(system)
 root = Root(full_system=args.bare_metal, system=system)
 m5.instantiate(args.restore or None)
+if args.max_tick is not None:
+    if args.max_tick <= m5.curTick():
+        parser.error("--max-tick must follow the initial tick")
+    m5.setMaxTick(args.max_tick)
 if args.validate_only:
     print("DIOLLAMA_VALIDATE_OK")
+    sys.exit(0)
+aligned = not args.rocket_align
+
+
+def align() -> None:
+    """Give an SE and a bare-metal run the same L1, predictor and victim selectors,
+    and an L2 without dirty lines.
+
+    The classic L2 may have dropped a line that an L1 still holds. Rocket's is
+    inclusive, so the region it has warmed up must be there on both sides."""
+    global aligned
+    m5.drain()
+    cpu, = system.cpu
+    pc, base, size = args.rocket_align
+    cpu.restartHistory(pc)
+    for cache in (cpu.icache, cpu.dcache, system.iocache):
+        cache.memWriteback()
+        cache.memInvalidate()
+    # The HTIF loader leaves the image dirty in the L2, the SE loader does not.
+    # A dirty L2 line also denies the L1 a writable copy.
+    system.l2cache.memWriteback()
+    for state in (cpu.dcache, cpu.dcache.replacement_policy,
+                  cpu.icache.replacement_policy, system.l2bus):
+        state.restart()
+    lines = [cpu.physical(va) for va in range(base, base + size, 64)]
+    if args.calibration_htif:
+        lines.append(int(system.l2cache.tohost) & ~63)  # The host keeps polling it.
+    missing = [pa for pa in lines if not system.l2cache.hold(pa)]
+    for _ in range(100):  # A random victim can be another of these lines.
+        if all([system.l2cache.hold(pa) for pa in lines]):
+            break
+    else:
+        raise RuntimeError("the aligned region does not fit the L2")
+    system.l2cache.replacement_policy.restart()  # The fills above advanced it.
+    aligned = True
+    print(f"DIOLLAMA aligned at {pc:#x} with {len(missing)} L2 fills @ tick {m5.curTick()}",
+          file=sys.stderr, flush=True)
+
+
+def check_aligned() -> None:
+    if not aligned:
+        print("--rocket-align was never reached", file=sys.stderr)
+        sys.exit(2)
+
+
+if not aligned:
+    system.cpu[0].exitBefore(args.rocket_align[0])
+if args.calibration_htif:
+    import rocket_htif
+    rocket_htif.serve(system, args.binary, align)
+    check_aligned()
     sys.exit(0)
 if args.checkpoint_at_start and args.checkpoint_dir:
     m5.checkpoint(f"{args.checkpoint_dir}/cpt.0")
@@ -573,6 +864,9 @@ while True:
         continue
     if cause == "workend":
         continue
+    if cause == "rocket start pc":
+        align()
+        continue
     if cause == "checkpoint" and args.checkpoint_dir:
         m5.checkpoint(f"{args.checkpoint_dir}/cpt.{checkpoints}")
         print(f"DIOLLAMA checkpoint {checkpoints} @ tick {m5.curTick()}", flush=True)
@@ -582,6 +876,7 @@ while True:
         continue
     break
 cut(event.getCause())
+check_aligned()
 print(f"Exiting @ tick {m5.curTick()} because {event.getCause()} "
       f"(code {event.getCode()})")
 sys.exit(event.getCode())
