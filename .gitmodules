@@ -1,3 +1,3 @@
 [submodule "gem5"]
 	path = gem5
-	url = https://github.com/code0-god/gem5-diollama.git
+	url = https://github.com/diollama/gem5-diollama.git

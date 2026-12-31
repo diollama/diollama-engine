@@ -1,7 +1,7 @@
 # DioLlama engine
 
 ```bash
-git clone --recurse-submodules https://github.com/code0-god/diollama-engine.git
+git clone --recurse-submodules https://github.com/diollama/diollama-engine.git
 ```
 
 This repository holds the C++ NPU model, gem5 bridge and pinned `gem5/`, SoC
