@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "tsv": {"encoding":"UTF-8","header":true,"delimiter":"\t","exception":"historical TSV retains original format"},
+  "probes": ["id","group","C-row","operands","N","metric","gate","rtl_locator"],
+  "kernels": ["id","split","symbol","source_sha256","length","inputs_sha256","expected_sha256","flags"],
+  "gemmini": ["test","metric","ordinal","gate"],
+  "key": ["test","metric","ordinal"],
+  "ordinal_base": 0,
+  "record_path": "measure/NAME/SET/MODE/id/record.json",
+  "record": ["schema","group","split","mode","test","metric","ordinal","cycles","exit","clock_hz","commit","fast_sha256","config_sha256","elf_sha256","manifest_sha256","input_sha256","output_sha256","roi_sha256","counter_start","counter_stop","argv"],
+  "types": {
+    "schema": 1, "integer":["ordinal","cycles","exit","clock_hz","counter_start","counter_stop"],
+    "positive":["cycles","clock_hz"], "nonnegative":["ordinal","counter_start","counter_stop"],
+    "string":["group","split","mode","test","metric"], "commit":"^[0-9a-f]{40}$",
+    "*_sha256":"^[0-9a-f]{64}$", "argv":"nonempty array of strings",
+    "null":"Only inapplicable fields; supply a nonempty reason keyed by field in null_reasons."
+  },
+  "abi": {"signature":"void kernel(void *ctx)","buffers":["x","y","out","scratch"],"pointer_alignment_bytes":64,"length":"uint64_t","fp":"RNE"},
+  "output": {"once_each":["CALIB <id> <cycles>","CHECK <id> <digest>"],"outside_roi":true,"cycles":"positive decimal integer","repeated":"(cycles_128 - cycles_64) / 64","kernel":"fixed ROI"},
+  "repeated_probe": {
+    "origin": "contract-amendment",
+    "stdout_once_each": ["RAW <id> 64 <counter_start_64> <counter_stop_64> <cycles_64>","RAW <id> 128 <counter_start_128> <counter_stop_128> <cycles_128>","CALIB <id> <D>","CHECK <id> <digest>"],
+    "syntax": "Outside both ROIs, one line per template per manifest id, single spaces, decimal integers, CHECK digest = output_sha256. CALIB and CHECK instantiate output.once_each, not additional copies.",
+    "extra_fields": ["counter_start_64","counter_stop_64","cycles_64","counter_start_128","counter_stop_128","cycles_128"],
+    "storage": "N=64. For k=64,128: nonnegative integer counters, cycles_k = counter_stop_k - counter_start_k > 0. Base counter_start and counter_stop mirror the 64 body. D = cycles_128 - cycles_64 > 0; store D as cycles in record.json and reference TSV. Preserve both raw sets in the RTL record linked by reference manifest.",
+    "comparison": "output.repeated is report-only: exact rational D/64 per body. r = D_gem5 / D_rtl; compare by integer cross products without rounding. Missing, duplicate, inconsistent, nonintegral or nonpositive cycle evidence (including D<=0): exit 2.",
+    "other": "Rare single-event probes store the replicated-site aggregate ROI; kernels store the fixed ROI. CALIB cycles = counter_stop - counter_start, no RAW pair or division."
+  },
+  "program_run": {
+    "origin": "contract-amendment",
+    "path": "measure/NAME/SET/MODE/id/run.json",
+    "scope": "Paths relative to E. id identifies one program invocation (CPU manifest id or legacy test); NAME separates snapshots/builds. MODE=bm|se|plain for gem5, rtl for RTL. SET is the requested collection, not a replacement for row split.",
+    "fields": ["schema","id","mode","clock_hz","commit","argv","exit","elf_sha256","fast_sha256","config_sha256","manifest_sha256","stdout_sha256","functional","rows"],
+    "evidence": "Apply types and null_reasons. stdout_sha256 hashes unmodified guest stdout bytes at stdout.txt beside run.json. exit is process status; functional is boolean from original guest checks. Verify both, including RTL_EXIT for RTL or final simout.txt (code 0), normal cause, stats.txt, config.json and zero modelFaults for gem5. Keep original logs beside run.json.",
+    "rows": "Array of E-relative row paths in printed order. Check all runs and rows against the selected manifest in both directions, including ungated rows. Reject failed, missing, duplicate, extra or inconsistent evidence with exit 2."
+  },
+  "measurement_row": {
+    "origin": "contract-amendment",
+    "single": "measure/NAME/SET/MODE/id/record.json",
+    "multiple": "measure/NAME/SET/MODE/id/rows/test/metric/ordinal/record.json",
+    "binding": "Use single for one expected row, multiple for each of several. Preserve every record field; add run_ref (E-relative run.json path). Shared fields must equal the referenced run. Use null_reasons per types. Ordinal is the zero-based occurrence within (test,metric) before gate filtering.",
+    "identity": "CPU test = manifest id, metric = probe metric or cycles for kernels. Legacy test and metric retain reference names and printed integer differences. Join by key within each measurement set, never by line number or gate status."
+  },
+  "no_output": {
+    "origin": "contract-amendment",
+    "programs": ["mvin_mvout","mvin_mvout_acc","matmul_ws","matmul_os","global_average","matrix_add"],
+    "storage": "When selected, require program_run with original functional check and exit, rows = []; no record.json, cycle field, placeholder or synthetic timing."
+  },
+  "structure": {
+    "origin": "contract-amendment",
+    "path": "task-16/structure.tsv",
+    "columns": ["C-row","config_path","diff_hunk","rtl_path_line","transform","realized_setting","before","after","reason","counterexample","residual"],
+    "mapping": "Account for C1-C18. One row per config leaf change (config_path) or non-config code hunk (diff_hunk = file and hunk header). Use empty cells for inapplicable locators. Enumerate nonstructural differences separately with C-row=nonstructural and reason. No unmapped changes at freeze."
+  },
+  "config_diff": {
+    "origin": "contract-amendment",
+    "path": "judged/VERSION/config-diff.tsv",
+    "columns": ["before_config","after_config","config_path","before","after"],
+    "encoding": "VERSION identifies the judgment snapshot. Compare actual serialized config.json pairs (E-relative paths), same ELF for old/candidate. Emit all differing leaves including additions/removals and nonstructural changes. config_path = JSON Pointer with array indices; before/after = compact JSON, empty cell for absent (distinct from null). Use the same encoding in structure. Map each changed path once per pair to its structure row; retain all pairs."
+  },
+  "first_divergence": {
+    "origin": "contract-amendment",
+    "path": "judged/VERSION/first-divergence.jsonl",
+    "fields": ["test","metric","ordinal","stage","minor","rtl"],
+    "side_fields": ["record_ref","trace_ref","pc","pc_ordinal","instruction","operand_ready","issue","memory_response","wb","branch_history","events"],
+    "alignment": "One object per diagnosed first divergence. Each side references E-relative record and source trace. Align corresponding ROI PCs by zero-based dynamic occurrence at that PC, preserving actual PCs. stage identifies first differing observation in instruction, operand_ready, issue, memory_response, wb order. Retain branch history and event order; distinguish absent events from zero.",
+    "events": "Use ROI-relative integer cycles for timestamps, arrays for multiple operands or responses, null with null_reasons for inapplicable observations. events is an ordered array of [cycle,signal,value] from Minor issue/LSQ/commit or RTL ID/Grant/WB including relevant replay, refill, resource, prediction, update and redirect signals. Diagnostic traces do not replace untraced fast measurements."
+  },
+  "parity": {
+    "origin": "contract-amendment",
+    "path": "judged/VERSION/parity-SPLIT.jsonl",
+    "fields": ["test","metric","ordinal","bm","se","delta_cycles","first_difference"],
+    "side_fields": ["record_ref","cycles","input_sha256","output_sha256","roi_sha256","seed","warmup","instruction_count","regions_ref"],
+    "difference_fields": ["pc","branch_history","i_miss","d_miss","physical_page_color","dynamic_call","pseudo_op_boundary"],
+    "comparison": "One object per kernel (train 8, held 12). E-relative record_ref and regions_ref link measurements and runtime mappings. Match fast, clock, seed, single Minor, warmup, measured instruction count, digests, corresponding VA and PA mod 65536, branch PC bits and indices. Invalid pairing: 2. Signed delta_cycles = se.cycles - bm.cycles must equal 0 per row; nonzero: 1. No RTL errors in parity.",
+    "diagnosis": "first_difference = {} on agreement; otherwise record each first differing observation as a difference_fields key with [bm,se] values, including dynamic location. Omit unchanged observations."
+  },
+  "ws_comparison": {
+    "origin": "contract-amendment",
+    "path": "judged/VERSION/ws.jsonl",
+    "fields": ["test","mode","ws","both","timed_rows"],
+    "side_fields": ["run_ref","commands","output","modelFaults"],
+    "timed_fields": ["metric","ordinal","ws_cycles","both_cycles"],
+    "comparison": "One object per program per mode. Pair candidate ws with gem-train in bm and ws-control in se. E-relative run_ref links functional evidence. Compare ordered commands as [kind,arguments] including configuration, DMA and fence in one stream, original functional output and exact timed row cycles; require modelFaults=0. Reject OS mixing (2).",
+    "coverage": "Per mode: calib_micro 18 WS rows plus tiled_matmul_ws, tiled_matmul_ws_At and tiled_matmul_ws_perf one each; mvin_mvout and matmul_ws have empty timed_rows. Report ws_cycles(se) - ws_cycles(bm) by key for 21 rows only, outside CPU parity. Keep the 28-key both gate separate."
+  },
+  "access": {
+    "origin": "contract-amendment",
+    "path": "access.jsonl",
+    "fields": ["stage","argv","input_sha256","split","mode","verdict","exit","output_sha256","control"],
+    "append": "Single coordinator appends one UTF-8 JSON object per q/c invocation in order, including refusals and failures. stage identifies the step, verdict records outcome/reason, exit is integer status. Digest actual input and output evidence; use types.null for inapplicable fields. control is replica name or null for production. Log held access separately from control attempts; no held gem5 before valid freeze and 17/18 passes, no held judgment before held parity."
+  },
+  "node": {
+    "origin": "contract-amendment",
+    "path": "nodes/N.json",
+    "fields": ["status","receipt","sha256","inputs"],
+    "receipt": "receipt is absolute path to E/task-N-rocket-cpu-calibration.json; sha256 hashes its bytes. inputs maps named inputs to digests or source commit IDs. Verify adopted status, receipt and input identities before use; missing or mismatched evidence fails.",
+    "receipt_fields": ["task","status","base","head","happy","failure"],
+    "cases": "happy and failure are arrays of objects with path, expected, actual, exit and sha256 for each QA artifact. Raw evidence under task-N/. Preserve prior receipts; new retry evidence only under retries/N/<uuid>/ with matching relative layout. Use adopted receipt list for lineage."
+  },
+  "control": {
+    "origin": "contract-amendment",
+    "path": "task-N/controls/NAME/CASE/",
+    "replica": "For --control NAME use this isolated E-relative replica as root with the same internal paths. CASE separates independent injections under one name. Copy actual stage evidence; inject exactly one specified defect per case. Keep access.jsonl distinct and identify control invocations. Never mutate production evidence or freeze state.",
+    "verification": "Run configuration controls with separate P and real signals; mutate trace copies only. q returns 0 for valid control collection, 2 for prescribed collection refusal. c applies ordinary checks, never branches verdict on NAME. Match specified exit and reason (including large-error success), verify original hashes unchanged; retain expected/actual in failure QA receipt."
+  }
+}

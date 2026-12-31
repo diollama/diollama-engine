@@ -36,8 +36,8 @@ PATTERNS = [
 STARTING = re.compile(r"Starting (.*)", re.IGNORECASE)
 
 
-def parse_output(text):
-    found = defaultdict(list)
+def parse_output(text: str) -> dict[str, list[int]]:
+    found: defaultdict[str, list[int]] = defaultdict(list)
     side = "gemmini"
     for line in text.replace("\r", "").splitlines():
         start = STARTING.search(line)
@@ -77,6 +77,12 @@ def parse_reference(path):
 
 
 def main():
+    if sys.argv[1:2] == ["--rocket"]:
+        # Keep isolated (-I) historical invocations independent of the new judge.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from runpy import run_path
+
+        _ = run_path(str(Path(__file__).with_name("rocket_gate.py")), run_name="__main__")
     if len(sys.argv) == 3 and sys.argv[1] == "--emit-reference":
         emit_reference(sys.argv[2])
         return 0

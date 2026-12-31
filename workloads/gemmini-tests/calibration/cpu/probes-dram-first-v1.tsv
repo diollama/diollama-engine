@@ -1,0 +1,3 @@
+id	group	C-row	operands	N	metric	gate	rtl_locator
+dram_first_ld	cache	C12	first_touch_dependent	128	aggregate	1	rocket/DCache.scala:585
+dram_first_sd	cache	C12	first_touch_fenced	128	aggregate	1	rocket/DCache.scala:585

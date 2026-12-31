@@ -1,0 +1,27 @@
+{
+  "version": "dram-first-v1",
+  "frozen_ns": 1798288651716409000,
+  "freeze_sha256": "da4167e3945d4ad33fa7f68a4831b891b4199e95a9778a46879649cdc12c2461",
+  "design_sha256": "77219f42b33778b11cba498b7dd0a8fdc6e0b61c2856d13c72faf22ad35d8010",
+  "manifest_sha256": "a16ec15cf2a05cf40bae4485f11d69956d8f840e31c560742d2e9894b874e90b",
+  "source_sha256": "33ad3537a4b9de470166aeeabe35c81c2ccea075fa480e1d8f5a1637387b05ec",
+  "simulator_sha256": "adcce4cdabefd7c91cceff7ef67da21e733e8cc922ec2e377d18162d8b9d4afa",
+  "ini_sha256": "d0f762e31ad4f66ecf68c32a1abfbe6dabb8810dbbe54aa22544548c46d81b44",
+  "seed": 1,
+  "dram_first_ld": {
+    "cycles": 9573,
+    "d_misses": 128,
+    "l2_hits": 0,
+    "dram_reads": 128,
+    "elf_sha256": "a4a5bb53dce3cff188a2cf4e10ebe9783ce9e9c59a1b94504125504a774c2433",
+    "validation_sha256": "cf1a01ef97632efca442c3a3a3b226af1cf1172a1b787cfaa8dd0fe85d243fd2"
+  },
+  "dram_first_sd": {
+    "cycles": 10618,
+    "d_misses": 128,
+    "l2_hits": 0,
+    "dram_reads": 128,
+    "elf_sha256": "4bf254f24959ac2f8795428dc299ffed4d03943fcfedbcc1724307b99475475e",
+    "validation_sha256": "9fcc0211a72b8fec199154f430982f4889e94c5405e92acab504aed4672aa25e"
+  }
+}

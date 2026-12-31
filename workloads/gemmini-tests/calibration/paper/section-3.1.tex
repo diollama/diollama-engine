@@ -1,0 +1,35 @@
+The 1\,GHz profile targets a single Rocket core in syscall emulation
+(SE) only. We use bare-metal runs as controls.
+Table~\ref{tab:rocket_shape} distinguishes hardware properties
+from modeling choices. For example, the integer ALU has three stages,
+but independent operations can issue one cycle apart. Of
+95 gated structure probes, 95 met the 5\%
+timing criterion; 17 further probe rows are reported
+without a gate.
+The geometric mean of the model-to-RTL cycle ratios differed from unity
+by +0.36\% on 8 training kernels and
++0.67\% on 12 held-out kernels. The respective
+maximum absolute errors were 0.83\% (\texttt{ggml\_\allowbreak{}vec\_\allowbreak{}soft\_\allowbreak{}max\_\allowbreak{}f32\_\allowbreak{}2048}) and
+6.26\% (\texttt{ggml\_\allowbreak{}compute\_\allowbreak{}forward\_\allowbreak{}rope\_\allowbreak{}flt\_\allowbreak{}896}). Of the latter's 1328 extra cycles, our
+accounting attributes 951 to the L1 data cache: a permission upgrade advances
+the pseudo-random replacement state of the RTL data cache but not that of
+the model, so the two caches enter the measured region with different
+contents. Compressed returns predicted late or with a wrong target account for
+347 cycles. A further 19 cycles remain unexplained,
+and several smaller parts are only partly confirmed.
+SE and bare-metal runs enter a kernel with different cache and predictor
+contents. We therefore compared them from an aligned start: empty L1 caches,
+a reset predictor, and the measured region present in the L2.
+From this state, 20 of 20 kernels took the
+same number of cycles in both modes. Without the alignment, the counts
+differed by at most 3.78\% of the bare-metal count over all
+20 kernels.
+At 1\,GHz, the \texttt{-{}-rocket} profile as it was before this
+calibration met the Gemmini timing criterion on 23 of
+28 cases, and the calibrated model on 28
+of the same cases.
+SE omits hardware page walks, and the memory model approximates queue
+contention and the timing of row closure. The accelerator model also
+reuses a DMA response floor and a compute completion delay measured at
+500\,MHz. These instruction and kernel measurements do not establish the
+accuracy of time to first token (TTFT) or time per output token (TPOT).

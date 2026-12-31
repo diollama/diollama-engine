@@ -1,0 +1,64 @@
+Historical comparison only (full_C=false). Expand @SP29@ and @SP1@
+to reproduce the original trailing spaces and therefore the exact blob.
+
+--- a/bareMetalC/tiled_matmul_ws_full_C.c
++++ b/bareMetalC/tiled_matmul_ws_full_C.c
+@@ -32,4 +32,4 @@
+ #endif
+-
+-void full_matmul(elem_t A[MAT_DIM_I][MAT_DIM_K], elem_t B[MAT_DIM_K][MAT_DIM_J], ACC_T D[MAT_DIM_I][MAT_DIM_J], acc_t C[MAT_DIM_I][MAT_DIM_J]) {
++// [HS] I changed acc_t C to full_t C
++void full_matmul(elem_t A[MAT_DIM_I][MAT_DIM_K], elem_t B[MAT_DIM_K][MAT_DIM_J], ACC_T D[MAT_DIM_I][MAT_DIM_J], full_t C[MAT_DIM_I][MAT_DIM_J]) {
+   for (size_t r = 0; r < MAT_DIM_I; r++)
+@@ -42,2 +42,17 @@
+
++void full_matscale(full_t full[MAT_DIM_I][MAT_DIM_J], elem_t out[MAT_DIM_I][MAT_DIM_J], acc_scale_t scale) {
++  for (size_t r = 0; r < MAT_DIM_I; r++)@SP29@
++    for (size_t c = 0; c < MAT_DIM_J; c++) {
++      // Scale element
++      full_t scaled = ACC_SCALE(full[r][c], scale);
++
++      // Saturate and cast element
++#ifndef ELEM_T_IS_FLOAT
++      full_t elem = scaled > elem_t_max ? elem_t_max : (scaled < elem_t_min ? elem_t_min : scaled);
++      out[r][c] = elem;
++#else
++      out[r][c] = scaled; // TODO should we also saturate when using floats?
++#endif
++    }
++}@SP1@
+ void full_printMatrix(acc_t m[MAT_DIM_I][MAT_DIM_J]) {
+@@ -73,3 +88,6 @@
+
+-    static acc_t gold[MAT_DIM_I][MAT_DIM_J];
++    // [HS] also chaged acc_t gold to full_t gold
++    // static acc_t gold[MAT_DIM_I][MAT_DIM_J];
++    static full_t gold[MAT_DIM_I][MAT_DIM_J];
++    static acc_t gold_acc[MAT_DIM_I][MAT_DIM_J];
+
+@@ -122,5 +140,5 @@
+     unsigned long start = read_cycles();
+-
++    // [HS] full_C true->false
+     tiled_matmul_auto(MAT_DIM_I, MAT_DIM_J, MAT_DIM_K,
+-            (elem_t*)full_A, (elem_t*)full_B, NO_BIAS ? NULL : &full_D[0][0], full_C,
++            (elem_t*)full_A, (elem_t*)full_B, NO_BIAS ? NULL : &full_D[0][0], (acc_t*)full_C,
+             MAT_DIM_K, MAT_DIM_J, MAT_DIM_J, MAT_DIM_J,
+@@ -129,3 +147,3 @@
+             false, false,
+-            true, !FULL_BIAS_WIDTH,
++            false, !FULL_BIAS_WIDTH,
+             0,
+@@ -135,5 +153,6 @@
+     printf("Cycles taken: %u\n", end-start);
++    full_matscale(gold, gold_acc, ACC_SCALE_IDENTITY);
+
+ #if CHECK_RESULT == 1
+-    if (!full_is_equal(full_C, gold)) {
++    if (!full_is_equal(full_C, gold_acc)) {
+       printf("C:\n");
+@@ -141,3 +160,3 @@
+       printf("Gold:\n");
+-      full_printMatrix(gold);
++      full_printMatrix(gold_acc);
+       printf("\n");

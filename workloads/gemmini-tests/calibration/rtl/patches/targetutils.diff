@@ -1,0 +1,25 @@
+Build targetutils directly: Verilator does not need FireSim's publishing plugins.
+
+--- a/build.sbt
++++ b/build.sbt
+@@ -143,3 +143,4 @@
+ // introducing a circular dependency between RC and MIDAS
+-lazy val midasTargetUtils = ProjectRef(firesimDir, "targetutils")
++lazy val midasTargetUtils = (project in file("sims/firesim/sim/midas/targetutils"))
++  .settings(chiselSettings, commonSettings)
+
+@@ -290,14 +291,2 @@
+
+-// Library components of FireSim
+-lazy val midas      = ProjectRef(firesimDir, "midas")
+-lazy val firesimLib = ProjectRef(firesimDir, "firesimLib")
+-
+-lazy val firechip = (project in file("generators/firechip"))
+-  .dependsOn(chipyard, midasTargetUtils, midas, firesimLib % "test->test;compile->compile")
+-  .settings(
+-    chiselSettings,
+-    commonSettings,
+-    Test / testGrouping := isolateAllTests( (Test / definedTests).value ),
+-    Test / testOptions += Tests.Argument("-oF")
+-  )
+ lazy val fpga_shells = (project in file("./fpga/fpga-shells"))
